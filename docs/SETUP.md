@@ -82,6 +82,12 @@ It first asks which model to set up:
   `maya-hy4-flash-maya-xs.json`, with Tencent's sampling (temperature 0.9, top-p 1.0) and thinking level High. Its
   settings: [SETTINGS.md](SETTINGS.md#hy4-flash).
 
+For a local GLM model added through **Add downloaded model**, the detected-files screen shows
+**Drafter: Built-in MTP (from model)** when no external drafter is selected. If a DFlash file was detected,
+open **Drafter** and select **Built-in MTP (from model)** to use the model's own block instead. No separate
+MTP file is needed when that block is included in the model. `--draft mtp` also selects MTP for a local
+model even when a DFlash file was detected; an explicitly selected external MTP file is kept.
+
 GLM-5.3-Flash's first run takes 20-40 minutes plus the download:
 
 1. checks the PC (GPUs, driver, CUDA toolkit, compiler, RAM, CPU);

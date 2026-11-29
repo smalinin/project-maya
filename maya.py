@@ -3988,7 +3988,10 @@ def review_pick_file(src: Path, role: str, candidates: list[dict], current: dict
         rows = [(review_path(c["path"], src), None, None) for c in candidates]
         rows.append(("Browse files...", None, "Browse folders and search for a file, or enter its path."))
         if role != "model":
-            rows.append(("None", None, "Do not add this optional file."))
+            builtin_mtp = role == "drafter" and family in ("glm", "glm53")
+            rows.append(("Built-in MTP (from model)" if builtin_mtp else "None", None,
+                         "Use the model's own MTP block, if present; no external drafter file."
+                         if builtin_mtp else "Do not add this optional file."))
         default = next((i for i, c in enumerate(candidates) if current and c["path"] == current["path"]),
                        len(candidates) if current else len(rows) - 1 if role != "model" else len(candidates))
         pick = choose(f"{role.title()} file?", [f"Directory: {src}"], rows, default, False)
@@ -4028,7 +4031,8 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
     while True:
         def shown(role):
             c = chosen[role]
-            return review_path(c["path"], src) if c else "None"
+            return review_path(c["path"], src) if c else (
+                "Built-in MTP (from model)" if role == "drafter" and family in ("glm", "glm53") else "None")
         rows = [(f"Model: {shown('model')}", None, "Choose or edit the first model file."),
                 (f"Drafter: {shown('drafter')}", None, "Choose an MTP, DFlash, DFlash2 or other draft file."),
                 (f"Vision: {shown('vision')}", None, "Choose a vision file, if present."),
@@ -5682,6 +5686,10 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
     # out (the AMD settings, written or left out by the GPUs chosen now) and the tuning's are its own, and an --env
     # given now wins
     own = set(GLM_SETUP_ENV) | set(CAL.KEYS)
+    if linked_files is not None:
+        # The selected local drafter replaces the previous setup's companion and disable switch.
+        # Explicit --env values given now still win; an absent file uses the embedded MTP.
+        own.update(("MAYA_GLM_NO_MTP", "MAYA_GLM_MTP_GGUF"))
     forced, env = env, {**{k: v for k, v in (old_cfg.get("env") or {}).items() if N.shown(str(k)) not in own}, **env}
     if env:
         cfg["env"] = env
@@ -8442,6 +8450,9 @@ def _set_up(a, prev: dict) -> Path | None:
             ctx = choose_context(a, prev_ctx, GLM_FLASH_CONTEXTS, recommended=rec_ctx)
     ok(f"context: {ctx} tokens")
     draft = linked_glm_draft(linked) if linked is not None else choose_draft(a, pc, inst)
+    if linked is not None and getattr(a, "draft", None) == "mtp" and draft == "dflash2":
+        linked = {**linked, "drafter": None, "drafter_kind": None}
+        draft = "mtp"
     if linked is not None and linked.get("drafter"):
         ok(f"drafting: selected {'DFlash2' if draft == 'dflash2' else 'MTP'} drafter {linked['drafter'].name}")
     else:

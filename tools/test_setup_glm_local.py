@@ -114,6 +114,88 @@ class LocalGlm(unittest.TestCase):
         self.assertEqual(linked["drafter"].name, self.draft.name)
         self.assertEqual(linked["vision"].name, self.vision.name)
 
+    def test_review_can_select_builtin_mtp_with_a_downloaded_dflash(self):
+        screens = []
+
+        def choose(title, lines, rows, default, yes):
+            screens.append((title, [row[0] for row in rows]))
+            if title == "Drafter file?":
+                return next(i for i, row in enumerate(rows) if row[0] == "Built-in MTP (from model)")
+            return 1 if len(screens) == 1 else 3
+
+        with patch.object(maya, "choose", choose):
+            linked = maya.review_downloaded_model(SimpleNamespace(), self.source, self.models, "glm")
+        self.assertIsNone(linked["drafter"])
+        self.assertIn(self.draft.name, screens[1][1])
+        self.assertIn("Drafter: Built-in MTP (from model)", screens[-1][1])
+        self.assertTrue(self.draft.is_file())
+
+    def test_review_labels_builtin_mtp_when_no_drafter_file_exists(self):
+        self.draft.unlink()
+        with patch.object(maya, "choose", return_value=3) as choose:
+            linked = maya.review_downloaded_model(SimpleNamespace(), self.source, self.models, "glm")
+        self.assertIsNone(linked["drafter"])
+        self.assertIn("Drafter: Built-in MTP (from model)", [r[0] for r in choose.call_args.args[2]])
+
+    def test_setup_uses_embedded_mtp_without_downloading_a_drafter(self):
+        for cli_mtp in (False, True):
+            with self.subTest(cli_mtp=cli_mtp):
+                linked = self.link()
+                if not cli_mtp:
+                    linked = {**linked, "drafter": None, "drafter_kind": None}
+                pack = linked["folder"] / "pack"
+                (pack / "tokenizer").mkdir(parents=True, exist_ok=True)
+                (pack / "index.txt").write_text("output.weight 0 0 0 0 0 0 4096 154880 8 0 32 0 0 0 0 0 0 0\n")
+                a = SimpleNamespace(backend="cuda", models_dir=str(self.models), gguf_dir=None, model=None,
+                                    model_dir=None, parallel=None, yes=True, no_start=True, context=32768,
+                                    calibrate=False, no_vision=True, env=[], port=None, host=None, api_key=None,
+                                    rebuild=False, repack=False, draft="mtp" if cli_mtp else None)
+                pc = {"backend": "cuda", "gpus": [{"index": i, "vram_gb": 48} for i in range(6)],
+                      "archs": [89] * 6}
+                replacements = {
+                    "ROOT": self.root, "choose_family": lambda *_: "glm", "configs": lambda: [],
+                    "choose_with_add": lambda *args: linked, "check_pc": lambda *_: pc,
+                    "choose_context": lambda *args, **kwargs: 32768, "tools_step": lambda *_: self.root / "llama",
+                    "build_step": lambda *_: {}, "pack_step": lambda *args: pack,
+                    "saved_calibration": lambda *args, **kwargs: None, "profile_fits": lambda *_: False,
+                    "mem_gb": lambda: (256, 200), "setup_gpus": lambda *_: [],
+                    "ablate_step": lambda *args: None, "write_run_script": lambda *args: self.root / "run-test.sh",
+                    "local_vision_step": lambda *args: None,
+                }
+                with patch.multiple(maya, **replacements), patch.object(maya.S, "gpus", return_value=[]), \
+                        patch.object(maya, "drafter_step", side_effect=AssertionError("drafter downloaded")), \
+                        patch.object(maya, "choose_draft", side_effect=AssertionError("catalog draft choice")), \
+                        patch.object(maya, "calibrate_config", return_value=True), \
+                        patch.object(maya, "glm_draft_length_wanted", return_value=False):
+                    path = maya.set_up(a, {})
+                cfg = json.loads(path.read_text())
+                self.assertNotIn("--dflash", cfg["args"])
+                self.assertEqual(cfg["installer"]["draft"], "mtp")
+                self.assertIsNone(cfg["installer"]["local_drafter"])
+                self.assertNotIn("MAYA_GLM_NO_MTP", cfg.get("env", {}))
+                self.assertNotIn("MAYA_GLM_MTP_GGUF", cfg.get("env", {}))
+
+    def test_builtin_mtp_replaces_stale_local_drafter_environment(self):
+        linked = {**self.link(), "drafter": None, "drafter_kind": None}
+        pack = linked["folder"] / "pack"
+        pack.mkdir()
+        a = SimpleNamespace(port=None, env=[], host=None, api_key=None, gguf_dir=None, parallel=None)
+        pc = {"backend": "cuda", "gpus": [{"index": 0}]}
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "profile_fits", return_value=False), \
+                patch.object(maya, "write_run_script"), patch.object(maya, "saved_calibration", return_value=None):
+            path = maya.glm_setup_config_path(pc, "UD-Q5_K_XL", linked)
+            path.write_text(json.dumps({"env": {"MAYA_GLM_NO_MTP": "1", "MAYA_GLM_MTP_GGUF": "/old/mtp.gguf",
+                                                "MAYA_GLM_CPU_LANE": "7"}}))
+            path = maya.write_config(a, pc, {}, pack, "UD-Q5_K_XL", 32768, self.models, None,
+                                     ("local", linked["model"]), linked_files=linked)
+            cfg = json.loads(path.read_text())
+            self.assertNotIn("MAYA_GLM_NO_MTP", cfg.get("env", {}))
+            self.assertNotIn("MAYA_GLM_MTP_GGUF", cfg.get("env", {}))
+            a.env = ["MAYA_GLM_NO_MTP=1"]
+            path = maya.write_config(a, pc, {}, pack, "UD-Q5_K_XL", 32768, self.models, None,
+                                     ("local", linked["model"]), linked_files=linked)
+            self.assertEqual(json.loads(path.read_text())["env"]["MAYA_GLM_NO_MTP"], "1")
+
     def test_add_accepts_quant_types_and_architecture_aliases_without_a_catalog(self):
         # These are GGUF header/link tests. They do not claim GPU inference support for every encoding.
         quants = {"Q2_0": 41, "Q2_K": 10, "UD-Q2_K_XL": 10, "Q3_K_S": 11, "UD-Q3_K_XL": 12,
