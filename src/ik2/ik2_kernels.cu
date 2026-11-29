@@ -2864,20 +2864,6 @@ __host__ __device__ __forceinline__ uint32_t iq3xxs_grid_at(int i) {
     return ik2_iq::host::iq3xxs_grid[i];
 #endif
 }
-__host__ __device__ __forceinline__ uint64_t iq2s_grid_at(int i) {
-#ifdef __CUDA_ARCH__
-    return __ldg(ik2_iq::dev::iq2s_grid + i);
-#else
-    return ik2_iq::host::iq2s_grid[i];
-#endif
-}
-__host__ __device__ __forceinline__ uint32_t iq3s_grid_at(int i) {
-#ifdef __CUDA_ARCH__
-    return __ldg(ik2_iq::dev::iq3s_grid + i);
-#else
-    return ik2_iq::host::iq3s_grid[i];
-#endif
-}
 __host__ __device__ __forceinline__ int iq4nl_at(int i) {
 #ifdef __CUDA_ARCH__
     return ik2_iq::dev::kvalues_iq4nl[i];

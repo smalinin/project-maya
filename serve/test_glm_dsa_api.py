@@ -536,7 +536,7 @@ class MonitorFigures(_Glm53Api):
         js = (Path(__file__).resolve().parents[1] / "serve/web/monitor.js").read_text(encoding="utf-8")
         read = set(re.findall(r"\beng\.([a-z_0-9]+)", js))
         self.assertTrue(read)
-        self.assertFalse(read - set(REAL_INFO) - NOT_GLM_INFO - {"dflash"}, read)
+        self.assertFalse(read - set(REAL_INFO) - NOT_GLM_INFO - {"dflash", "drafter_format", "drafter_name", "experts_per_layer"}, read)
         glm_tiles = re.search(r"glm: \[(.*?)\n  \],", js, re.S).group(1)
         for key in re.findall(r'key: "(\w+)"', glm_tiles) + ["vram_hit", "ms_tok"]:
             self.assertIn(key, REAL_STAT)

@@ -1733,8 +1733,11 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
                       len(opts) - 1, a.yes or a.check)
         return opts[pick]
     if family == "ik2_small_official":
+        limit = IK2F.max_gpus("cuda", WIN, "small")
+        if kept and len(kept) <= limit:
+            return [byid[i] for i in kept]
         cards = sorted(usable, key=lambda g: (-float(g["vram_gb"]), g["index"]))
-        return cards[:1] if WIN else cards[:IK2F.MAX_GPUS]
+        return [g for g in cards if IK2F.small_gpu(g)][:limit] or cards[:1]
     if family == "ik2":
         # (Inkling-2-Mini: one GPU, or two on Linux - the larger first, it holds the dense weights and the cache; the
         #  second takes the experts the first does not hold.  Recommended: one where the largest holds every expert
@@ -2292,8 +2295,14 @@ def choose_family(a, prev: dict) -> str:
     rows.append((HY4_FULL, None, "Tencent's full Hy4. Add local hy_v4 GGUFs and an optional hy_v4_vl image projector."))
     rows.append((IK2, None, ik2_about() + " Add downloaded model accepts compatible Inkling-2-Mini GGUFs."))
     rows.append((IK2_SMALL, None, ik2_about(small=True) + " Add downloaded model accepts local GGUFs."))
-    rows.append((LING_SHOWN, None, ling_about()))
-    return FAMILIES[choose("Model?", ["Which model to set up:"], rows, FAMILIES.index(default), a.yes)]
+    keys = FAMILIES[:-1]
+    if default == "ling" or any(map(ling_published, LING_QUANTS)):
+        rows.append((LING_SHOWN, None, ling_about()))
+        keys += ("ling",)
+    pick = keys[choose("Model?", ["Which model to set up:"], rows, keys.index(default), a.yes)]
+    if pick == "ik2_small":
+        a.ik2_quant = Q.IK2_SMALL_QUANT
+    return pick
 
 
 # The quant the setup's lists recommend (fit_recommendation): RAM the engines leave the OS (MAYA_GLM_RAM_HEADROOM_GB's
@@ -13248,7 +13257,6 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     old = read_json(cfg_path)
     args = ["--model", str(gguf), "--max-context", str(ctx)]
     ngpu = len(pc.get("gpus") or []) if pc.get("backend") != "hip" else 1
-    two = ngpu == 2
     args += ["--gpus", str(ngpu)] if ngpu >= 2 else []   # (the split: the config's GPUs, the larger first; Small: N)
     how = ik2_drafting(a)
     args += (["--draft", str(drafter)] if drafter and how != "off" else []) + ["--drafting", how]
@@ -13277,13 +13285,12 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     # (a card that does not hold every expert: the offload path's VRAM tier starts from Maya's profile of the
     #  experts Inkling-2-Mini picks most - data/expert-profile-ik2mini.bin; where every expert fits, none)
     vram = float(pc["gpus"][0].get("vram_gb") or 0) if pc.get("gpus") else 0.0
-    vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if two else 0.0
     profile = IK2_SMALL_PROFILE if small else IK2_PROFILE   # (Inkling-2-Small: its own, where Maya has one)
     seed = str(profile)
     vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if ngpu >= 2 else [vram]
     # (Inkling-2-Small on a Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all 18,432
     #  of them again, from the files, at the start; Inkling-2-Mini's as in v1.1.84)
-    apu_small = small and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
+    apu_small = small and pc.get("backend") == "hip" and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
     if not local and not apu_small and IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], "small" if small else "mini")["layout"] != "resident" and \
             profile.is_file():
         env.setdefault("IK2_WARM", seed)
@@ -13994,9 +14001,6 @@ def model_option(a) -> str | None:
         return None
     if a.model.casefold() == "hy4-full":
         a.model = HY4_FULL
-        return None
-    if a.model.casefold() in (IK2_SMALL.casefold(), "ik2-small"):
-        a.model = IK2_SMALL
         return None
     hit = Q.resolve(a.model, list(glm_downloads()))   # (GLM-5.3's downloads included)
     if hit is None:

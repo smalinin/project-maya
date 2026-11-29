@@ -38,8 +38,8 @@ class Names(unittest.TestCase):
             self.assertEqual(Q.resolve(name), ("ik2", Q.IK2_SMALL_QUANT), name)
         a = args(model="inkling-2-small")
         self.assertIsNone(maya.model_option(a))
-        self.assertEqual((a.model, a.ik2_quant), (maya.IK2, Q.IK2_SMALL_QUANT))   # (the family's, Small's files)
-        self.assertEqual(maya.choose_family(a, {}), "ik2")
+        self.assertEqual((a.model, a.ik2_quant), (maya.IK2_SMALL, Q.IK2_SMALL_QUANT))   # (the family's, Small's files)
+        self.assertEqual(maya.choose_family(a, {}), "ik2_small")
         self.assertEqual(Q.shown("ik2", Q.IK2_SMALL_QUANT, 150.0), "Inkling 2 Small · IQ2_XXS-mix (150 GB)")
         self.assertEqual(Q.config_stem("ik2", Q.IK2_SMALL_QUANT), "maya-inkling-2-small")
         self.assertIn("inkling-2-small = Inkling 2 Small", maya.model_option(args(model="nope")))
@@ -253,8 +253,8 @@ class Picker(unittest.TestCase):
 
     def test_its_row_before_minis(self):
         got, fam, a = self.rows({})
-        self.assertEqual(got["rows"][-2:], ["Inkling 2 Small", "Inkling 2 Mini"])   # (Mini's still the last)
-        about = got["about"]["Inkling 2 Small"]
+        self.assertEqual([row for row in got["rows"] if row != maya.LING_SHOWN][-2:], [maya.IK2, maya.IK2_SMALL])
+        about = got["about"][maya.IK2_SMALL]
         for part in ("thinkingmachines' Inkling-2-Small", "594B", "IQ2_XXS-mix", "150 GB", "12 GB or more",
                      "192 GB", "1M context", "MTP drafter", "pictures"):
             self.assertIn(part, about)
@@ -262,11 +262,11 @@ class Picker(unittest.TestCase):
     def test_picked_and_kept(self):
         prev = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_QUANT}}
         got, fam, a = self.rows(prev)
-        self.assertEqual(got["rows"][got["default"]], "Inkling 2 Small")    # (set up before: its row the default)
-        self.assertEqual((fam, a.ik2_quant), ("ik2", Q.IK2_SMALL_QUANT))
+        self.assertEqual(got["rows"][got["default"]], maya.IK2_SMALL)    # (set up before: its row the default)
+        self.assertEqual((fam, a.ik2_quant), ("ik2_small", Q.IK2_SMALL_QUANT))
         mini = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}
         got, fam, a = self.rows(mini)
-        self.assertEqual(got["rows"][got["default"]], "Inkling 2 Mini")     # (Mini's as before)
+        self.assertEqual(got["rows"][got["default"]], maya.IK2)     # (Mini's as before)
         self.assertEqual((fam, getattr(a, "ik2_quant", None)), ("ik2", None))
 
 
@@ -401,12 +401,12 @@ class Steps(unittest.TestCase):
                 patch.object(maya.S, "gpus", return_value=[card(24, arch="86")]):
             # (no SSD tier: 64 GB of RAM beside a 24 GB card cannot hold it - said before anything is downloaded)
             self.assertIn("Inkling 2 Small needs about 150 GB of RAM and VRAM together",
-                          refusal(lambda: maya.check_pc(small(), "ik2")))
+                          refusal(lambda: maya.check_pc(small(), "ik2_small_official")))
         with patch.object(maya, "WIN", False), patch.object(maya.sys, "platform", "linux"), \
                 patch.object(maya.S, "is_wsl", return_value=False), patch.object(maya, "mem_gb", return_value=(12.0, 10.0)), \
                 patch.object(maya.S, "gpus", return_value=[card(8, arch="86", name="NVIDIA GeForce RTX 3050")]):
             self.assertIn("Inkling 2 Small needs one NVIDIA GPU with 12 GB of VRAM or more",
-                          refusal(lambda: maya.check_pc(small(), "ik2")))
+                          refusal(lambda: maya.check_pc(small(), "ik2_small_official")))
 
 
 class Gpus(unittest.TestCase):
@@ -422,20 +422,19 @@ class Gpus(unittest.TestCase):
         found = [card(32, i, "70", "Tesla V100-PCIE-32GB") for i in range(3)]
         with patch.object(maya, "choose", pick), patch.object(maya, "WIN", False), \
                 patch.object(maya.IK2F, "max_gpus", lambda *x, **k: n_engine), patch.object(maya, "ok", lambda *x: None):
-            got = maya.choose_gpus(a, found, 70, "ik2")
+            got = maya.choose_gpus(a, found, 70, "ik2_small_official" if maya.ik2_small(a) else "ik2")
         return [g["index"] for g in got], seen
 
     def test_small_on_three(self):
         got, seen = self.ask(small(gpus=None, gpu=None), 3)
-        self.assertEqual((got, len(seen["rows"])), ([0, 1, 2], 3))   # (recommended: more of its experts in VRAM)
-        self.assertIn("each next one", seen["intro"][1])
-        got, seen = self.ask(small(gpus=None, gpu=None), 2)             # (the engine on this branch: two)
-        self.assertEqual((got, len(seen["rows"])), ([0, 1], 2))
+        self.assertEqual((got, seen), ([0, 1, 2], {}))
+        got, seen = self.ask(small(gpus=None, gpu=None), 2)
+        self.assertEqual((got, seen), ([0, 1], {}))
 
     def test_mini_as_before(self):
         got, seen = self.ask(args(gpus=None, gpu=None), 3)
         self.assertEqual((got, len(seen["rows"])), ([0], 2))           # (every expert on one 32 GB card)
-        self.assertIn("three or more: not yet", " ".join(seen["intro"]))
+        self.assertIn("runs on one GPU, or on two", " ".join(seen["intro"]))
 
 
 class ModelsPage(unittest.TestCase):

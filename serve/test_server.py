@@ -1755,7 +1755,8 @@ class LiveRate(unittest.TestCase):
         self.svc.status["busy"] = False
         src = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
         body = src[src.index("const int cached = (int) L;"):src.index("if (cancelled) {", src.index("const int cached = (int) L;"))]
-        self.assertEqual(body.count('std::printf("PP '), 2)       # the layer-major pass and the chunk loop
+        self.assertEqual(body.count('std::printf("PP '), 1)
+        self.assertEqual(body.count("report_prefill(p0 + n)"), 2)
 
     def test_the_live_number_is_a_rate(self):
         live_samples, stop = [], threading.Event()

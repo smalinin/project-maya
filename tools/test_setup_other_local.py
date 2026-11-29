@@ -223,7 +223,7 @@ class LocalOther(unittest.TestCase):
         pc = {"backend": "cuda", "gpus": [{"index": i, "vram_gb": 48} for i in range(n_gpu)]}
         exe = self.root / "maya-ik2"
         exe.touch()
-        choose = picks if picks is not None else [] if batch else [1 if family == "ik2" else 0, 3]  # 0) Add downloaded model, then Link files
+        choose = picks if picks is not None else [] if batch else [1, 3]  # 0) Add downloaded model, then Link files
         with patch.multiple(maya, ROOT=self.root, IK2_EXE=exe), \
                 patch.object(maya, "choose", side_effect=choose), \
                 patch.object(maya.S, "ask_text", return_value=str(source)), \

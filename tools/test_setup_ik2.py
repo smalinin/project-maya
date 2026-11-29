@@ -560,14 +560,14 @@ class Steps(unittest.TestCase):
         self.assertEqual(cfg["gpu"], list(range(6)))
         self.assertEqual(cfg["args"][4:], ["--gpus", "6", "--draft", str(d / "dspark.gguf"), "--drafting", "on"])
         profile = str(d / "maya-ik2" / "expert-profile.bin")
-        self.assertEqual(cfg["env"], {"IK2_KV": "fp8", "IK2_WARM": profile, "IK2_POP_OUT": profile})
+        self.assertEqual(cfg["env"], {"IK2_KV": "fp8", "IK2_WARM": profile, "IK2_POP_OUT": profile, "IK2_LAYER_SPLIT": "1"})
         with patch.object(maya, "ROOT", self.root):
             path = maya.write_config_ik2(args(drafting="off"), {"gpus": gpus, "backend": "cuda"}, {}, gguf,
                                          d / "tokenizer", 32768, self.root, d, drafter=d / "dspark.gguf",
                                          local={"variant": "small"})
         cfg = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["args"][4:], ["--gpus", "6", "--drafting", "off"])
-        self.assertEqual(cfg["env"], {"IK2_KV": "fp8", "IK2_WARM": profile, "IK2_POP_OUT": profile})
+        self.assertEqual(cfg["env"], {"IK2_KV": "fp8", "IK2_WARM": profile, "IK2_POP_OUT": profile, "IK2_LAYER_SPLIT": "1"})
 
     def test_small_setup_reuses_an_existing_expert_profile_path(self):
         d = self.root / "Inkling-2-Small-local-UD-IQ3_XXS"
@@ -587,7 +587,8 @@ class Steps(unittest.TestCase):
                         path = maya.write_config_ik2(args(env=options), pc, {}, gguf, d / "tokenizer",
                                                      32768, self.root, d, local={"variant": "small"})
                     self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["env"],
-                                     {"IK2_KV": "fp8", "IK2_WARM": str(profile), "IK2_POP_OUT": str(profile)})
+                                     {"IK2_KV": "fp8", "IK2_WARM": str(profile), "IK2_POP_OUT": str(profile),
+                                         "IK2_LAYER_SPLIT": "1"})
                     self.assertEqual(profile.read_bytes(), b"existing profile")
 
     def test_drafter_step(self):

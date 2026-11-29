@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -202,13 +203,13 @@ class Picker(unittest.TestCase):
         with p1, p2:
             got, _ = self.rows()
         self.assertNotIn("Ling-3.2-air", got["rows"])
-        self.assertEqual(got["rows"][-1], "Inkling 2 Mini")
+        self.assertEqual(got["rows"][-1], maya.IK2_SMALL)
 
     def test_its_row_once_published_and_picked(self):
         p1, p2 = with_manifest(manifest("0" * 40))
         with p1, p2:
             got, _ = self.rows()
-            self.assertEqual(got["rows"][-3:], ["Ling-3.2-air", "Inkling 2 Small", "Inkling 2 Mini"])
+            self.assertEqual(got["rows"][-3:], [maya.IK2, maya.IK2_SMALL, "Ling-3.2-air"])
             for part in ("inclusionAI's Ling-3.2-air", "Ling-3.2-air-Maya-S (37 GB)", "Linux and Windows", "thinking on or off",
                          "one answer at a time"):
                 self.assertIn(part, got["about"]["Ling-3.2-air"])
@@ -306,7 +307,10 @@ class Steps(unittest.TestCase):
         with p1, p2:
             (d / S_NAME).write_bytes(body)
             self.assertEqual(maya.ling_model_step(args(), d, "maya-s"), d / S_NAME)
-            (d / S_NAME).write_bytes(b"GGUF" + b"\2" * 252)   # (the same size, other bytes)
+            file = d / S_NAME
+            st = file.stat()
+            file.write_bytes(b"GGUF" + b"\2" * 252)   # (the same size, other bytes)
+            os.utime(file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
             with self.assertRaises(SystemExit):
                 maya.ling_model_step(args(), d, "maya-s")
 
