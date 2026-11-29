@@ -389,12 +389,12 @@ class Picker(unittest.TestCase):
 
     def test_local_setup_is_listed_before_publication(self):
         got = self.rows()
-        self.assertEqual(got["rows"][-3:], ["Hy4-Flash", "Hy4", "Inkling 2 (experimental)"])
+        self.assertEqual(got["rows"][-4:], ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
         self.assertEqual(got["family"], "glm")
 
     def test_listed_once_published(self):
         got = self.rows(man=manifest())
-        self.assertEqual(got["rows"][-3:], ["Hy4-Flash", "Hy4", "Inkling 2 (experimental)"])
+        self.assertEqual(got["rows"][-4:], ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
         about = got["about"]["Hy4-Flash"]
         for part in ("Tencent's Hy4-flash", "Hy4-Flash-Maya-XS (108 GB)", "NVIDIA from V100 on", "Linux or Windows",
                      "pictures (its vision tower", "thinking High or Off", "tool calls", "Tencent's own Q4_K_M (AngelSlim",
@@ -1252,7 +1252,7 @@ class Config(unittest.TestCase):
         self.assertEqual(c["env"], {"HY4_HOT_LEARN": "1"})
         self.assertNotIn("backend", c)
 
-    def test_full_hy4_defaults_to_warming_lane_experts(self):
+    def test_full_hy4_expert_defaults_and_overrides(self):
         model = self.root / "Hy4-local-IQ3_S"
         pack = model / "maya-hy4"
         pack.mkdir(parents=True)
@@ -1264,12 +1264,20 @@ class Config(unittest.TestCase):
 
         path = write(args())
         config = maya.read_json(path)
-        self.assertEqual(config["env"]["HY4_LANE_WARM"], "1")
+        expected = {"HY4_HOT_LEARN": "1", "HY4_LANE_WARM": "1"}
+        self.assertEqual(config["env"], expected)
         del config["env"]["HY4_LANE_WARM"]
         path.write_text(json.dumps(config))
-        self.assertEqual(maya.read_json(write(args()))["env"]["HY4_LANE_WARM"], "1")
-        self.assertEqual(maya.read_json(write(args(env=["HY4_LANE_WARM=0"])))["env"]["HY4_LANE_WARM"], "0")
-        self.assertEqual(maya.read_json(write(args()))["env"]["HY4_LANE_WARM"], "0")
+        self.assertEqual(maya.read_json(write(args()))["env"], expected)
+        override = {"HY4_LANE_WARM": "0", "HY4_FETCH": "mix:1", "HY4_FETCH_GB": "16"}
+        assigned = args(env=[f"{key}={value}" for key, value in override.items()])
+        self.assertEqual(maya.read_json(write(assigned))["env"], {"HY4_HOT_LEARN": "1", **override})
+        self.assertEqual(maya.read_json(write(args()))["env"], {"HY4_HOT_LEARN": "1", **override})
+
+        config["args"] += ["--gpu-fetch", "lane"]
+        path.write_text(json.dumps(config))
+        rewritten = maya.read_json(write(args()))["args"]
+        self.assertEqual(rewritten[rewritten.index("--gpu-fetch") + 1], "lane")
 
     def test_small_card_layout(self):
         fit = maya.hy4_fit(XS, [card(8)], used={0: 400})
@@ -2255,7 +2263,7 @@ class Names(unittest.TestCase):
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]):
             self.assertEqual(maya.choose_family(a, {}), "hy4")
         self.assertEqual(len(rows), len(maya.FAMILIES))
-        label, note, about = rows[-3]
+        label, note, about = rows[maya.FAMILIES.index("hy4")]
         self.assertEqual(label, "Hy4-Flash")
         self.assertIn("Q4_K_M", about)
         self.assertIn("pictures", about)
@@ -2817,30 +2825,44 @@ class Q4xCheck(unittest.TestCase):
             self.assertNotIn("drafting", " ".join(maya.hy4_first_start_said(dict(cfg, args=["--mtp"]))))
 
     def test_the_hot_experts_file_is_kept_until_a_calibration(self):
-        """maya-hy4's HY4_HOT (on by default) places a start's experts in VRAM by scores the first start learns and
-        the starts after only read: a file a model in the data folder (not in the model's download), named by the
-        model's folder; --speed-calibration drops this model's file alone, so its run learns it again."""
+        """Read the model's pack-local scores, importing a legacy profile only when needed."""
         import serve.server as SV
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
-            c = self.cfg(root, args=["--pack", str(root / "Hy4-Flash-Maya-XS" / "maya-hy4"), "--max-context", "8192"])
-            self.assertEqual(SV.child_env(c)["HY4_HOT_FILE"],
-                             str(SV.ROOT / "data" / "hy4-expert-hot-Hy4-Flash-Maya-XS.bin"))
-            self.assertEqual(SV.hy4_hot_file({"args": ["--pack", "/m/My Pack!"]}).name, "hy4-expert-hot-My_Pack.bin")
+            pack = root / "Hy4-Flash-Maya-XS" / "maya-hy4"
+            pack.mkdir(parents=True)
+            mine = pack / "expert-hot.bin"
+            c = self.cfg(root, cwd=str(root), args=["--pack", str(pack.relative_to(root)), "--max-context", "8192"])
+            self.assertEqual(SV.hy4_hot_file(c), mine)
+            self.assertEqual(SV.hy4_hot_legacy_file({"args": ["--pack", "/m/My Pack!"]}).name, "hy4-expert-hot-My_Pack.bin")
             self.assertEqual(SV.hy4_hot_file({"args": []}).name, "hy4-expert-hot-model.bin")
             self.assertNotIn("HY4_HOT_FILE", SV.child_env({"exe": "/b/maya", "args": ["--glm-pack", "/p"]}))
             (root / "data").mkdir()
-            mine = root / "data" / "hy4-expert-hot-Hy4-Flash-Maya-XS.bin"
+            legacy = root / "data" / "hy4-expert-hot-Hy4-Flash-Maya-XS.bin"
             other = root / "data" / "hy4-expert-hot-Hy4-Flash-Maya-S.bin"
-            mine.write_bytes(b"HY4HOT1\0")
+            legacy.write_bytes(b"HY4HOT1\0")
             other.write_bytes(b"HY4HOT1\0")
             said = []
-            with patch.object(maya, "ROOT", root), patch.object(maya, "ok", said.append),                     patch.object(SV, "HY4_HOT_SEEDS", root / "no-seeds"):
+            with patch.object(SV, "ROOT", root), patch.object(SV, "HY4_HOT_SEEDS", root / "no-seeds"), \
+                    patch.object(maya, "ok", said.append):
+                alternate = root / "custom-experts.bin"
+                custom = dict(c, env={"HY4_HOT_FILE": str(alternate)})
+                self.assertEqual(SV.child_env(custom)["HY4_HOT_FILE"], str(alternate))
+                self.assertFalse(mine.exists())
+                self.assertEqual(SV.child_env(c)["HY4_HOT_FILE"], str(mine))
+                self.assertEqual(mine.read_bytes(), legacy.read_bytes())
+                mine.write_bytes(b"new scores")
+                self.assertEqual(SV.child_env(c)["HY4_HOT_FILE"], str(mine))
+                self.assertEqual(mine.read_bytes(), b"new scores")
+                maya.hot_forget(c)
+                self.assertEqual(SV.child_env(c)["HY4_HOT_FILE"], str(mine))
+                self.assertEqual(mine.read_bytes(), b"")
+                legacy.unlink()
                 maya.hot_forget(c)
                 maya.hot_forget(c)                             # (none left: nothing said)
             self.assertFalse(mine.exists())
             self.assertTrue(other.exists())
-            self.assertEqual(len(said), 1)
+            self.assertEqual(len(said), 2)
             # the scores Maya ships (data/hy4-hot-seed, a file a size): HY4_HOT_SEED where there is one - a layout's
             # folder takes its size's; --speed-calibration leaves an empty file (this PC's own: the seed is not read)
             seeds = root / "seeds"

@@ -137,6 +137,29 @@ class LocalOther(unittest.TestCase):
                 self.assertEqual(maya.review_downloaded_model(SimpleNamespace(), src, self.models, family), 0)
             catalog.assert_called_once()
 
+    def test_abliterated_links_its_own_engram_and_companions(self):
+        for quant in maya.DS4_ABL:
+            with self.subTest(quant=quant):
+                entry = maya.ds4_gguf_model(quant)
+                src = self.root / quant
+                shards = [gguf(src / name, "deepseek41") for name in sorted([*entry["files"], entry["table"]])]
+                draft = gguf(src / "dspark-local.gguf", "dflash", metadata={"dflash.hyper_connection.count": 4})
+                vision = gguf(src / "mmproj-local.gguf", "clip", metadata={"clip.projector_type": "deepseek41v"})
+                with patch.object(maya, "choose", return_value=3):
+                    linked = maya.review_downloaded_model(SimpleNamespace(), src, self.models, "deepseek")
+                self.assertEqual([p.name for p in linked["files"]], [p.name for p in shards])
+                for target, source in [*zip(linked["files"], shards), (linked["drafter"], draft),
+                                       (linked["vision"], vision)]:
+                    self.assertTrue(target.is_symlink())
+                    self.assertEqual(target.resolve(), source)
+                (src / entry["table"]).unlink()
+                with (
+                    patch.object(maya, "choose", return_value=3),
+                    patch.object(maya, "link_model", return_value=0) as catalog,
+                ):
+                    self.assertEqual(maya.review_downloaded_model(SimpleNamespace(), src, self.models, "deepseek"), 0)
+                catalog.assert_called_once()
+
     def test_local_deepseek_pack_does_not_take_unselected_companions(self):
         from tools.test_ds4_vision_pack import gguf as ds4_gguf
         d = self.root / "weights"
@@ -192,13 +215,15 @@ class LocalOther(unittest.TestCase):
                     self.assertIn(524288, context.call_args.args[2])
                 self.assertEqual(cfg["model_name"], f"custom-{family}-q3_k")
 
-    def local_setup(self, family, source):
-        a = SimpleNamespace(model=None, models_dir=str(self.models), yes=False, check=False, context=4096, backend="cuda",
+    def local_setup(self, family, source, *, batch=False):
+        a = SimpleNamespace(model=None, model_dir=str(source) if batch else None, models_dir=str(self.models),
+                            yes=batch, check=False, context=4096, backend="cuda",
                             no_vision=False, repack=False, env=[], port=None, host=None, api_key=None)
-        pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 48}]}
+        n_gpu = 6 if family == "ik2_small" else 1
+        pc = {"backend": "cuda", "gpus": [{"index": i, "vram_gb": 48} for i in range(n_gpu)]}
         exe = self.root / "maya-ik2"
         exe.touch()
-        choose = [0 if family == "hy4" else 1, 3]  # 0) Add downloaded model, then Link files
+        choose = [] if batch else [1 if family == "ik2" else 0, 3]  # 0) Add downloaded model, then Link files
         with patch.multiple(maya, ROOT=self.root, IK2_EXE=exe), \
                 patch.object(maya, "choose", side_effect=choose), \
                 patch.object(maya.S, "ask_text", return_value=str(source)), \
@@ -209,7 +234,7 @@ class LocalOther(unittest.TestCase):
                 patch.object(maya, "vision_encoder_ready", return_value=True), \
                 patch.object(maya, "ik2_tokenizer_step", return_value=self.root / "tokenizer") as tokenizer, \
                 patch.object(maya, "write_run_script", return_value=self.root / "run-test.sh"):
-            setup = maya.set_up_hy4 if family == "hy4" else maya.set_up_ik2
+            setup = {"hy4": maya.set_up_hy4, "ik2": maya.set_up_ik2, "ik2_small": maya.set_up_ik2_small}[family]
             path = setup(a, {})
         return path, json.loads(path.read_text()), tokenizer
 
@@ -243,17 +268,48 @@ class LocalOther(unittest.TestCase):
                 draft = gguf(source / "dspark-custom.gguf", "dflash", metadata={"dflash.embedding_length": width},
                              tensors=[("dspark_hidden_out.weight", [1, width])])
                 vision = gguf(source / "mmproj.gguf", "clip", metadata={"clip.vision.projector_type": "inkling2v"})
-                path, cfg, tokenizer = self.local_setup("ik2", source)
+                family = "ik2" if variant == "mini" else "ik2_small"
+                other = "ik2_small" if variant == "mini" else "ik2"
+                self.assertFalse(maya.review_candidates(source, other)["model"])
+                path, cfg, tokenizer = self.local_setup(family, source)
                 self.assertEqual(path.name, f"maya-inkling-2-{variant}-local-custom.json")
                 self.assertEqual(maya.Q.is_ik2_mini(cfg), variant == "mini")
+                self.assertEqual(maya.setup_family(cfg), family)
+                self.assertEqual(maya.config_family(cfg), "ik2")
                 linked = Path(maya.flag_value(cfg["args"], "--model"))
                 tokenizer.assert_called_once()
                 self.assertEqual(tokenizer.call_args.args[2], linked)
-                targets = [*maya.shard_set(linked), Path(maya.flag_value(cfg["args"], "--draft")),
-                           Path(cfg["vision"]["mmproj"])]
+                draft_arg = maya.flag_value(cfg["args"], "--draft")
+                self.assertEqual(draft_arg, str(linked.with_name(draft.name)))
+                self.assertEqual(maya.flag_value(cfg["args"], "--drafting"), "auto")
+                targets = [*maya.shard_set(linked), linked.with_name(draft.name), Path(cfg["vision"]["mmproj"])]
                 self.assertTrue(all(p.is_symlink() for p in targets))
                 self.assertEqual([p.resolve() for p in targets], [first, second, draft, vision])
         self.assertEqual(stock.read_text(), '{"preserve": true}')
+
+    def test_inkling_small_prefers_a_compatible_native_q8_drafter(self):
+        source = self.root / "small"
+        gguf(source / "custom.gguf", "inkling2", metadata={"inkling2.embedding_length": 4608})
+
+        def draft(name, width, tensor_type):
+            path = source / name
+            hy4_fixture.gguf(path, {"general.architecture": (8, "dflash"), "dflash.embedding_length": (4, width)},
+                             [("dspark_hidden_out.weight", 30, [32, width]),
+                              ("blk.0.attn_q.weight", tensor_type, [32, 1])])
+            return path
+
+        bf16 = draft("a-dspark-Q8_0-in-name-only.gguf", 4608, 30)
+        q8 = draft("z-renamed.gguf", 4608, 8)
+        draft("b-dspark-mini-Q8_0.gguf", 2304, 8)
+        candidates = maya.review_candidates(source, "ik2_small")
+        self.assertEqual([item["path"] for item in candidates["drafter"]], [q8, bf16])
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                _, cfg, _ = self.local_setup("ik2_small", source, batch=batch)
+                linked = Path(maya.flag_value(cfg["args"], "--draft"))
+                self.assertTrue(linked.is_symlink())
+                self.assertEqual(linked.resolve(), q8)
+                self.assertEqual(maya.flag_value(cfg["args"], "--drafting"), "auto")
 
     def test_inkling_rejects_an_unsupported_expert_type_before_linking(self):
         source = self.root / "inkling"

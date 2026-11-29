@@ -2844,6 +2844,16 @@ __host__ __device__ __forceinline__ uint32_t iq_signs8(uint32_t s7) {
 #endif
 }
 
+__host__ __device__ __forceinline__ void q5_scale_min(const uint8_t* q, int group, int& scale, int& minimum) {
+    if (group < 4) {
+        scale = q[group] & 63;
+        minimum = q[group + 4] & 63;
+    } else {
+        scale = (q[group + 4] & 0xF) | ((q[group - 4] >> 6) << 4);
+        minimum = (q[group + 4] >> 4) | ((q[group] >> 6) << 4);
+    }
+}
+
 __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, size_t v) {
     if (type == kBF16) {
         const uint8_t* p = blocks + 2 * v;
@@ -2921,11 +2931,7 @@ __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, s
         const uint8_t* q = b + 4;
         const int is = 2 * j64 + half;
         int sc, m;
-        if (is < 4) {
-            sc = q[is] & 63, m = q[is + 4] & 63;
-        } else {
-            sc = (q[is + 4] & 0xF) | ((q[is - 4] >> 6) << 4), m = (q[is + 4] >> 4) | ((q[is] >> 6) << 4);
-        }
+        q5_scale_min(q, is, sc, m);
         const uint8_t lo = b[48 + 32 * j64 + l];
         const int hb = (b[16 + l] >> (2 * j64 + half)) & 1;
         const int val = (half ? (lo >> 4) : (lo & 0xF)) + (hb ? 16 : 0);
@@ -3738,8 +3744,61 @@ __device__ __forceinline__ void unpack_u32_i8(uint32_t q4, float* wv) {
     wv[3] = (float) (int8_t) (q4 >> 24);
 }
 
+template <int Type>
+__device__ __forceinline__ float iqs_lane_weight(const uint8_t* b, float d, int group, int lane) {
+    if constexpr (Type == kIQ2_S) {
+        const int sub = lane / 8, index = 4 * group + sub, bit = lane % 8;
+        const int grid = __ldg(b + 2 + index) | (((__ldg(b + 66 + group) >> (2 * sub)) & 3) << 8);
+        const int scale = (__ldg(b + 74 + group) >> (4 * (sub / 2))) & 15;
+        const float v = (float) ((iq2s_grid_at(grid) >> (8 * bit)) & 255u);
+        return d * (0.5f + scale) * 0.25f * v * ((__ldg(b + 34 + index) >> bit) & 1 ? -1.0f : 1.0f);
+    } else {
+        const int sub = lane / 4, bit = lane % 8;
+        const int grid = __ldg(b + 2 + 8 * group + sub) | (((__ldg(b + 66 + group) >> sub) & 1) << 8);
+        const int scale = (__ldg(b + 106 + group / 2) >> (4 * (group % 2))) & 15;
+        const float v = (float) ((iq3s_grid_at(grid) >> (8 * (lane % 4))) & 255u);
+        return d * (1 + 2 * scale) * v * ((__ldg(b + 74 + 4 * group + lane / 8) >> bit) & 1 ? -1.0f : 1.0f);
+    }
+}
+
+// Each lane still accumulates the same columns in the same order as the scalar IQ fallback. A block's scale
+// is read once, and gate and up share the activation load for each token in the window.
+template <int Type, class X, int N_CAP, bool Pair>
+__device__ __forceinline__ void row_dot_iqs(const uint8_t* w, const uint8_t* up, const X* const* xs, int n, int K,
+                                          float* out, float* out_up) {
+    constexpr int bytes = Type == kIQ2_S ? 82 : 110;
+    const int lane = threadIdx.x & 31;
+    float acc[N_CAP] = {}, acc_up[N_CAP] = {};
+    for (int base = 0; base < K; base += 256, w += bytes) {
+        const float d = half_bits_to_float((uint16_t) (__ldg(w) | (__ldg(w + 1) << 8)));
+        float du = 0;
+        if constexpr (Pair) du = half_bits_to_float((uint16_t) (__ldg(up) | (__ldg(up + 1) << 8)));
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const float wt = iqs_lane_weight<Type>(w, d, g, lane);
+            float wu = 0;
+            if constexpr (Pair) wu = iqs_lane_weight<Type>(up, du, g, lane);
+#pragma unroll
+            for (int t = 0; t < N_CAP; ++t) {
+                if (t >= n) break;
+                const float x = xval(xs[t], base + g * 32 + lane);
+                acc[t] += wt * x;
+                if constexpr (Pair) acc_up[t] += wu * x;
+            }
+        }
+        if constexpr (Pair) up += bytes;
+    }
+#pragma unroll
+    for (int t = 0; t < N_CAP; ++t) {
+        out[t] = wsum(acc[t]);
+        if constexpr (Pair) out_up[t] = wsum(acc_up[t]);
+    }
+}
+
 template <class X, int N_CAP>
 __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, int n, int K, float* out) {
+    if (type == kIQ2_S) return row_dot_iqs<kIQ2_S, X, N_CAP, false>(w, nullptr, xs, n, K, out, nullptr);
+    if (type == kIQ3_S) return row_dot_iqs<kIQ3_S, X, N_CAP, false>(w, nullptr, xs, n, K, out, nullptr);
     const int lane = threadIdx.x & 31;
     float acc[N_CAP];
 #pragma unroll
@@ -3943,6 +4002,8 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
 template <int N_CAP>
 __device__ void row_dot_pair_multi(int type, const uint8_t* wg, const uint8_t* wu, const float* const* xs, int n,
                                    int K, float* og, float* ou) {
+    if (type == kIQ2_S) return row_dot_iqs<kIQ2_S, float, N_CAP, true>(wg, wu, xs, n, K, og, ou);
+    if (type == kIQ3_S) return row_dot_iqs<kIQ3_S, float, N_CAP, true>(wg, wu, xs, n, K, og, ou);
     const int lane = threadIdx.x & 31;
     float ag[N_CAP], au[N_CAP];
 #pragma unroll
@@ -5314,6 +5375,43 @@ __device__ __forceinline__ void store_f16x4(uint16_t* dst, float v0, float v1, f
     }
 }
 
+#ifndef MAYA_USE_HIP
+// Eight adjacent weights share a sign byte and either one IQ2_S grid or two IQ3_S grids.
+// Decode those together and write one aligned vector instead of reloading the block per value.
+template <int Type>
+__global__ void decode_f16_iqs_kernel(const uint8_t* blocks, size_t ntiles, uint4* out) {
+    const size_t tile = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (tile >= ntiles) return;
+    constexpr int bytes = Type == kIQ2_S ? 82 : 110;
+    const uint8_t* b = blocks + (tile / 32) * bytes;
+    const int i = tile % 32, group = i / 4, part = i % 4;
+    const unsigned high = b[66 + group];
+    const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+    unsigned signs;
+    uint64_t grid;
+    float scale;
+    if constexpr (Type == kIQ2_S) {
+        const unsigned index = b[2 + i] | (((high >> (2 * part)) & 3u) << 8);
+        grid = iq2s_grid_at(index);
+        signs = b[34 + i];
+        scale = d * (0.5f + ((b[74 + group] >> (4 * (part / 2))) & 15)) * 0.25f;
+    } else {
+        const unsigned hi = high >> (2 * part);
+        const unsigned lo_index = b[2 + 2 * i] | ((hi & 1u) << 8);
+        const unsigned hi_index = b[3 + 2 * i] | ((hi & 2u) << 7);
+        grid = iq3s_grid_at(lo_index) | ((uint64_t) iq3s_grid_at(hi_index) << 32);
+        signs = b[74 + i];
+        scale = d * (1 + 2 * ((b[106 + group / 2] >> (4 * (group % 2))) & 15));
+    }
+    float w[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        w[j] = scale * (float) ((grid >> (8 * j)) & 255u) * ((signs >> j) & 1u ? -1.0f : 1.0f);
+    out[tile] = make_uint4(f2_to_u32(w[0], w[1]), f2_to_u32(w[2], w[3]),
+                          f2_to_u32(w[4], w[5]), f2_to_u32(w[6], w[7]));
+}
+#endif
+
 // one thread per 32-value sub-block of IQ3_XXS / IQ4_XS -> 32 FP16 (ggml's dequantize_row_iq3_xxs / iq4_xs values)
 __global__ void decode_f16_iq_kernel(int type, const uint8_t* blocks, size_t nsub, uint16_t* out) {
     const size_t sb = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -5452,6 +5550,33 @@ __device__ __forceinline__ uint32_t q8_pair(uint32_t w) {
 }
 __device__ __forceinline__ uint32_t q8_h2(uint32_t w, uint32_t scale) { return h2_mul(q8_pair(w), scale); }
 
+template <int Splits>
+__device__ __forceinline__ void store_quant_tile(const float* acc, int N, int T, float* out, int ldy) {
+    const int lane = threadIdx.x % 32, split = threadIdx.x / 32;
+    __shared__ float4 part[Splits][32];
+    part[split][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    __syncthreads();
+    if (split) return;
+    float4 v = part[0][lane];
+#pragma unroll
+    for (int i = 1; i < Splits; ++i) {
+        const float4 z = part[i][lane];
+        v.x += z.x;
+        v.y += z.y;
+        v.z += z.z;
+        v.w += z.w;
+    }
+    const int row = 16 * blockIdx.x + lane / 4, token = 8 * blockIdx.y + 2 * (lane % 4);
+    if (token < T) {
+        if (row < N) out[(size_t) token * ldy + row] = v.x;
+        if (row + 8 < N) out[(size_t) token * ldy + row + 8] = v.z;
+    }
+    if (token + 1 < T) {
+        if (row < N) out[(size_t) (token + 1) * ldy + row] = v.y;
+        if (row + 8 < N) out[(size_t) (token + 1) * ldy + row + 8] = v.w;
+    }
+}
+
 #ifndef IK2_Q8_TILE_AHEAD
 #define IK2_Q8_TILE_AHEAD 2
 #endif
@@ -5504,28 +5629,70 @@ __global__ void q8_mma_tile(const int8_t* q, const uint16_t* scales, int N, int 
         a[3] = q8_h2(a1.y >> 16, s1);
         mma16816(acc, a, v.y, v.w);
     }
-    __shared__ float4 part[Splits][32];
-    part[split][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
-    __syncthreads();
-    if (split) return;
-    float4 v = part[0][lane];
-#pragma unroll
-    for (int i = 1; i < Splits; ++i) {
-        const float4 z = part[i][lane];
-        v.x += z.x;
-        v.y += z.y;
-        v.z += z.z;
-        v.w += z.w;
+    store_quant_tile<Splits>(acc, N, T, out, ldy);
+}
+
+__device__ __forceinline__ uint32_t q5_pair(uint32_t q, float scale, float minimum) {
+    const float lo = fmaf(scale, (float) (q & 31u), -minimum);
+    const float hi = fmaf(scale, (float) ((q >> 8) & 31u), -minimum);
+    return f2_to_u32(lo, hi);
+}
+
+__device__ __forceinline__ uint4 q5_fragment(const uint8_t* b, int group, int col) {
+    const uint32_t dm = __ldg((const uint32_t*) b);
+    int sc, mn;
+    q5_scale_min(b + 4, group, sc, mn);
+    const float scale = __half2float(__ushort_as_half((uint16_t) dm)) * sc;
+    const float minimum = __half2float(__ushort_as_half((uint16_t) (dm >> 16))) * mn;
+    const uint2 hi = __ldg((const uint2*) (b + 16 + col));
+    const uint2 lo = __ldg((const uint2*) (b + 48 + (group / 2) * 32 + col));
+    const int shift = 4 * (group & 1);
+    const uint32_t q0 = ((lo.x >> shift) & 0x0F0F0F0Fu) | (((hi.x >> group) & 0x01010101u) << 4);
+    const uint32_t q1 = ((lo.y >> shift) & 0x0F0F0F0Fu) | (((hi.y >> group) & 0x01010101u) << 4);
+    return make_uint4(q5_pair(q0, scale, minimum), q5_pair(q0 >> 16, scale, minimum),
+                      q5_pair(q1, scale, minimum), q5_pair(q1 >> 16, scale, minimum));
+}
+
+__device__ __forceinline__ uint32_t bf16_pair_to_f16(uint32_t b) {
+    const float lo = bits_to_float(b << 16), hi = bits_to_float(b & 0xFFFF0000u);
+    return f2_to_u32(lo, hi);
+}
+
+// Unpack the GGUF blocks straight into MMA registers. The mixed drafter shares its BF16 input with its BF16 matrices.
+template <int Splits>
+__global__ void q5_mma_tile(const uint8_t* w, int N, int K, const uint16_t* x, int T, float* out, int ldy) {
+    const int lane = threadIdx.x % 32, split = threadIdx.x / 32, g = lane / 4, col = (lane % 4) * 8;
+    const int row = 16 * blockIdx.x + g, token = min(8 * (int) blockIdx.y + g, T - 1);
+    const size_t row_bytes = (size_t) (K / 256) * 176;
+    const uint8_t* w0 = w + (size_t) min(row, N - 1) * row_bytes;
+    const uint8_t* w1 = w + (size_t) min(row + 8, N - 1) * row_bytes;
+    float acc[4] = {};
+    for (int i = split; i < K / 32; i += Splits) {
+        const size_t block = (i / 8) * 176;
+        const uint4 v = *(const uint4*) (x + (size_t) token * K + i * 32 + col);
+        const uint4 a0 = q5_fragment(w0 + block, i % 8, col), a1 = q5_fragment(w1 + block, i % 8, col);
+        const uint32_t a[4] = {a0.x, a1.x, a0.z, a1.z};
+        const uint32_t b[4] = {a0.y, a1.y, a0.w, a1.w};
+        mma16816(acc, a, bf16_pair_to_f16(v.x), bf16_pair_to_f16(v.z));
+        mma16816(acc, b, bf16_pair_to_f16(v.y), bf16_pair_to_f16(v.w));
     }
-    const int token0 = blockIdx.y * 8 + 2 * t;
-    if (token0 < T) {
-        if (row < N) out[(size_t)token0 * ldy + row] = v.x;
-        if (row + 8 < N) out[(size_t)token0 * ldy + row + 8] = v.z;
+    store_quant_tile<Splits>(acc, N, T, out, ldy);
+}
+
+// CUDA devices without the 16-wide MMA instruction can consume the same packed weights.
+__global__ void q5_tile_scalar(const uint8_t* w, int N, int K, const uint16_t* x, float* out, int ldy) {
+    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= N) return;
+    const uint8_t* wr = w + (size_t) row * (K / 256) * 176;
+    const uint16_t* xr = x + (size_t) blockIdx.y * K;
+    float acc = 0.0f;
+    for (int i = lane; i < K; i += 32) {
+        const float v = bits_to_float((uint32_t) xr[i] << 16);
+        acc = fmaf(__half2float(__ushort_as_half(f2h(decode_value(kQ5_K, wr, i)))),
+                   __half2float(__ushort_as_half(f2h(v))), acc);
     }
-    if (token0 + 1 < T) {
-        if (row < N) out[(size_t)(token0 + 1) * ldy + row] = v.y;
-        if (row + 8 < N) out[(size_t)(token0 + 1) * ldy + row + 8] = v.w;
-    }
+    for (int step = 16; step > 0; step /= 2) acc += __shfl_xor_sync(0xffffffffu, acc, step);
+    if (!lane) out[(size_t) blockIdx.y * ldy + row] = acc;
 }
 
 
@@ -8170,6 +8337,17 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
         check("decode_f16_iq");
         return;
     }
+#ifndef MAYA_USE_HIP
+    if ((type == kIQ2_S || type == kIQ3_S) && n % 256 == 0 && ((uintptr_t) out & 15) == 0) {
+        const size_t tiles = n / 8;
+        if (type == kIQ2_S)
+            decode_f16_iqs_kernel<kIQ2_S><<<grid(tiles), kBlk, 0, s>>>(blocks, tiles, (uint4*) out);
+        else
+            decode_f16_iqs_kernel<kIQ3_S><<<grid(tiles), kBlk, 0, s>>>(blocks, tiles, (uint4*) out);
+        check("decode_f16_iqs");
+        return;
+    }
+#endif
     if ((type == kQ5_K || type == kQ6_K) && n % 256 == 0) {
         decode_f16_k_kernel<<<grid(n / 256, kBlk / 32), kBlk, 0, s>>>(type, blocks, n / 256, out);
         check("decode_f16_k");
@@ -8193,6 +8371,14 @@ void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x
     need_class(75, "q8_tile");
     q8_mma_tile<4><<<dim3((N + 15) / 16, (T + 7) / 8), 128, 0, s>>>(q, d, N, K, x, T, y, ldy);
     check("q8_mma_tile");
+}
+
+void q5_tile(const uint8_t* w, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s) {
+    if (arch_class() >= 75)
+        q5_mma_tile<4><<<dim3((N + 15) / 16, (T + 7) / 8), 128, 0, s>>>(w, N, K, x, T, y, ldy);
+    else
+        q5_tile_scalar<<<dim3((N + 3) / 4, T), 128, 0, s>>>(w, N, K, x, y, ldy);
+    check("q5_tile");
 }
 
 
