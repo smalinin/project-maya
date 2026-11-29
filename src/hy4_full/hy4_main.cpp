@@ -1,6 +1,6 @@
 // src/hy4/hy4_main.cpp - maya-hy4-full: Tencent's Hy4-flash (a GGUF set) on NVIDIA GPUs (CUDA) and AMD GPUs (HIP, Linux).
 //
-//   maya-hy4-full --pack <model>/maya-hy4-full --serve [--gpus 0,1,...] [--max-context N] [--chunk N] [--eos id,id,...]
+//   maya-hy4-full --pack <model>/maya-hy4 --serve [--gpus 0,1,...] [--max-context N] [--chunk N] [--eos id,id,...]
 //            [--drafting auto|on|off|mtp|dfly2 | --mtp | --dfly2 [--draft N] [--draft-floor P]] [--vram-experts F]
 //            [--cpu-threads N] [--profile F] [--profile-out F]
 //            [--tp N|auto] [--main-gpu I] [--vision on|off] [--kv auto|f16|q8]
@@ -67,16 +67,16 @@
 // <ids>` - the file holds the prompt's pictures (see read_pics), each one's image tokens between its start and end of
 // image tokens taking its rows; the state is shared only where the same picture sits at the same place.
 //
-//   maya-hy4-full --pack <model>/maya-hy4-full --ids @prompt.txt [--gen N] [--gpus 0,1,...] [--max-context N] [--chunk N]
+//   maya-hy4-full --pack <model>/maya-hy4 --ids @prompt.txt [--gen N] [--gpus 0,1,...] [--max-context N] [--chunk N]
 //
 // --ids: comma- or whitespace-separated token ids, or @FILE holding them; --gen: greedy tokens after the prompt (their
 // ids printed, and the top 5 of each step's logits with --top); --images FILE: the prompt's pictures (GENI's file).
 //
-//   maya-hy4-full --pack <model>/maya-hy4-full --encode-image FILE.rgb --size WxH --dump-image OUT [--gpus I]
+//   maya-hy4-full --pack <model>/maya-hy4 --encode-image FILE.rgb --size WxH --dump-image OUT [--gpus I]
 //
 // The vision tower alone (no model loaded): a picture's raw RGB bytes -> its rows, F32 [tokens][3072], into OUT.
 //
-//   maya-hy4-full --pack <model>/maya-hy4-full --kld ref.kld [--chunks N] [--kld-save OUT]
+//   maya-hy4-full --pack <model>/maya-hy4 --kld ref.kld [--chunks N] [--kld-save OUT]
 //
 // The model against a reference's logits: ref.kld is a perplexity tool's --kl-divergence-base file (AngelSlim's
 // hy4-flash build); each chunk's tokens are fed from position 0 and every position the file scores compared - the mean
@@ -1823,7 +1823,7 @@ int main(int argc, char** argv) {
         }
     }
     if (o.pack.empty()) {
-        std::fprintf(stderr, "usage: maya-hy4-full --pack <model>/maya-hy4-full (--ids @file [--gen N] | --kld ref.kld)\n");
+        std::fprintf(stderr, "usage: maya-hy4-full --pack <model>/maya-hy4 (--ids @file [--gen N] | --kld ref.kld)\n");
         return 2;
     }
     if (bench_layer >= 0) return bench_lane(o.pack, bench_layer, bench_n, bench_t);
