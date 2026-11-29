@@ -811,6 +811,7 @@ HY4_FULL_PROJECTOR = "hy_v4_vl"
 HY4_FULL_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 128000]
 HY4_SHOWN = Q.SHOWN["hy4"]
 HY4_EXE = BUILD / ("maya-hy4.exe" if WIN else "maya-hy4")
+HY4_FULL_EXE = BUILD / ("maya-hy4-full.exe" if WIN else "maya-hy4-full")
 HY4_MANIFEST = ROOT / "tools" / "hy4" / "download.json"
 HY4_PACK_TOOLS = ("tools/hy4/pack_gguf.py", "tools/ds4/pack_gguf.py", "tools/strata_tokenizer.py")
 HY4_PACK = "maya-hy4"                              # (the pack's folder in the model's: hy4.txt, tensors.txt, tokenizer/)
@@ -909,7 +910,7 @@ def exe_for_target(target: str) -> Path:
     fresh on every call since select_build_backend() reassigns EXE/DS4_EXE once the backend (cuda/hip) is known."""
     if target == "maya-glm-helper":                    # (GLM's AMD helper program for the two-GPU mode: mixed_builds)
         return BUILD / ("maya-glm-helper.exe" if WIN else "maya-glm-helper")
-    return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, "maya-hy4": HY4_EXE, "maya-ik2": IK2_EXE}[target]
+    return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, "maya-hy4": HY4_EXE, "maya-hy4-full": HY4_FULL_EXE, "maya-ik2": IK2_EXE}[target]
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
 
 
@@ -1107,6 +1108,11 @@ def fix_config_names(cfg: dict) -> bool:
         new = q.with_name(OLD_NAMES[stem] + ext)
         return str(new) if (new if new.is_absolute() else ROOT / new).exists() else p
     done = False
+    if setup_family(cfg) == "hy4_full" and cfg.get("exe"):
+        previous = Path(cfg["exe"])
+        if previous.stem.lower() == "maya-hy4":
+            cfg["exe"] = str(HY4_FULL_EXE)
+            done = True
     if cfg.get("exe") and renamed(cfg["exe"]) != cfg["exe"]:
         cfg["exe"], done = renamed(cfg["exe"]), True
     v = cfg.get("vision")
@@ -1117,12 +1123,13 @@ def fix_config_names(cfg: dict) -> bool:
 
 def select_build_backend(backend: str) -> None:
     """Separate build folders and stamps prevent reusing a binary from the other backend."""
-    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE
+    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, HY4_FULL_EXE, IK2_EXE
     BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal"}.get(backend, "build")
     EXE = BUILD / ("maya-metal" if backend == "metal" else "maya.exe" if WIN else "maya")
     DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
     MM3_EXE = BUILD / ("maya-mm3.exe" if WIN else "maya-mm3")
     HY4_EXE = BUILD / ("maya-hy4.exe" if WIN else "maya-hy4")
+    HY4_FULL_EXE = BUILD / ("maya-hy4-full.exe" if WIN else "maya-hy4-full")
     IK2_EXE = BUILD / ("maya-ik2.exe" if WIN else "maya-ik2")
     STAMP = BUILD / "MAYA-BUILD.json"
 
@@ -2106,7 +2113,8 @@ def config_family(cfg: dict) -> str:
 def setup_family(cfg: dict) -> str:
     """The model's setup menu entry for an existing runtime config."""
     inst = cfg.get("installer") or {}
-    if inst.get("hy4_arch") == HY4_FULL_ARCH:
+    from serve.models import hy4_full
+    if hy4_full(cfg):
         return "hy4_full"
     if inst.get("quant") in G53_MODELS or G53.config_is_glm_dsa(cfg):
         return "glm53"
@@ -3233,7 +3241,7 @@ def compile_engine_metal(llama: Path, src: str, soft=False) -> dict | None:
     return meta
 
 
-ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2")
+ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2")
 
 
 def target_of_exe(exe) -> str | None:
@@ -3456,10 +3464,8 @@ def refresh_engine(cfg: dict) -> None:
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
     (the targets share one stamp), so this one is still the old build."""
     meta = read_json(STAMP)
-    exe = Path(cfg["exe"]).resolve()
-    target = "maya-ds4" if exe == DS4_EXE.resolve() else "maya-mm3" if exe == MM3_EXE.resolve() else \
-        "maya-hy4" if exe == HY4_EXE.resolve() else "maya-ik2" if exe == IK2_EXE.resolve() else "maya"
-    if not meta or exe not in (EXE.resolve(), DS4_EXE.resolve(), MM3_EXE.resolve(), HY4_EXE.resolve(), IK2_EXE.resolve()):
+    target = target_of_exe(cfg["exe"])
+    if not meta or target is None:
         return
     src = S.source_hash(S.ENGINE_SOURCES)
     if meta.get("src") == src and target in (meta.get("targets") or ["maya"]):
@@ -6119,7 +6125,7 @@ def busy_gpus(cfg: dict) -> list:
 DISPLAY_MIB = 1536
 
 # Maya's engines as the GPU's process list names them (and the names they had before the rename)
-ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-glm-helper", "strata", "strata-ds4")
+ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-glm-helper", "strata", "strata-ds4")
 
 
 def maya_engines_on(cfg: dict) -> list:
@@ -7755,7 +7761,7 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           r"^ds4: (?!copying experts |experts \d+ / |loading \d)|^ds4 (?:slots|cache):|^maya-ds4:|"
                           r"^(?:prompt|decode): \d+ tokens in |^decode per token:|^decode (?:reads|left out)|^dspark|"
                           # maya-mm3's: where the model went (its --serve start) and each answer's prompt / decode speed
-                          r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4:|"
+                          r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4(?:-full)?:|"
                           # the Monitor's GPU readings: a reading that failed, a reader that stopped and why
                           r"^\[maya\] (?:a GPU reading failed|the GPU readings)",
                           re.I)
@@ -7965,7 +7971,7 @@ BENCH_TOPICS = [
 def bench_exe(cfg: dict) -> Path:
     """Which engine binary a HIP config's --bench should relaunch - config_family(cfg)'s target, through the same
     exe_for_target every build step uses, so this can't drift out of sync with either."""
-    return exe_for_target({"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4",
+    return exe_for_target({"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4-full" if setup_family(cfg) == "hy4_full" else "maya-hy4",
                            "ik2": "maya-ik2"}.get(config_family(cfg), "maya"))
 
 
@@ -11647,7 +11653,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         inst["engine_room_gb"] = room
     inst.update(extra or {})                         # (draft_choice: auto = both fit, the speed calibration picks)
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
-    cfg = {"exe": str(HY4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+    cfg = {"exe": str(HY4_FULL_EXE if full else HY4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": local_name or HY4_MODEL_NAME, "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
@@ -11829,7 +11835,7 @@ def set_up_hy4_local(a, prev: dict, local: dict) -> Path:
     contexts = HY4_FULL_CONTEXTS if full else sorted(set(HY4_CONTEXTS[:3]) | set(hy4_q4_contexts(pc["gpus"])))
     ctx = choose_context(a, int(old_ctx) if old_ctx else None, contexts, hy4_recommended_context(pc, contexts))
     llama = tools_step(a)
-    meta = build_step(a, pc, llama, "maya-hy4")
+    meta = build_step(a, pc, llama, "maya-hy4-full" if full else "maya-hy4")
     step(5, "the local GGUF model and its selected files")
     mtp = local["drafter"] if local["draft_kind"] == "mtp" else None
     dfly = local["drafter"] if local["draft_kind"] == "dfly2" else None

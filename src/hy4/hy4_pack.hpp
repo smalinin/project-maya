@@ -92,9 +92,9 @@ struct Pack {
             const size_t sp = line.find(' ');
             if (sp != std::string::npos) kv[line.substr(0, sp)] = line.substr(sp + 1);
         }
-        g.full = str("arch") == "hy_v4";
-        if (!g.full && str("arch") != "hy_v4_flash") {
-            err = dir + "/hy4.txt: expected hy_v4 or hy_v4_flash, found " + str("arch");
+        g.full = false;
+        if (str("arch") != "hy_v4_flash") {
+            err = dir + "/hy4.txt: expected hy_v4_flash (use maya-hy4-full for hy_v4), found " + str("arch");
             return false;
         }
         model_dir = str("model_dir");

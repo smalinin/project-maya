@@ -35,9 +35,10 @@ ENGINES = {
     "maya-ds4": (("src/ds4",), ("DeepSeek",)),
     "maya-mm3": (("src/mm3",), ("MiniMax",)),
     "maya-hy4": (("src/hy4",), ("Hy4",)),
+    "maya-hy4-full": (("src/hy4_full",), ("Hy4",)),
     "maya-ik2": (("src/ik2",), ("Inkling",)),
 }
-MODELS = tuple(m for _, ms in ENGINES.values() for m in ms)
+MODELS = tuple(dict.fromkeys(m for _, ms in ENGINES.values() for m in ms))
 # how a file or folder name names a model: a word starting with one of these (tools/hy4/pack.py,
 # serve/ds4_vision.py, data/expert-profile-ik2mini.bin)
 NAME_TOKENS = (("DeepSeek", ("ds4", "deepseek")), ("MiniMax", ("mm3", "minimax")), ("Hy4", ("hy4",)),
@@ -220,7 +221,7 @@ def plan(paths, built: dict) -> dict:
 
 def plan_text(pl: dict, base: str) -> list:
     """The plan as lines."""
-    engine_of = {m: e for e, (_, ms) in ENGINES.items() for m in ms}
+    engine_of = {m: ", ".join(e for e, (_, ms) in ENGINES.items() if m in ms) for m in MODELS}
     out = [f"changed against {base}: {pl['files']} file(s)"]
     for m, files in pl["full"].items():
         shown = ", ".join(files[:3]) + (f" (+{len(files) - 3} more)" if len(files) > 3 else "")

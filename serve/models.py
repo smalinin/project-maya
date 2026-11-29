@@ -1064,7 +1064,22 @@ def hy4_plain(cfg: dict) -> bool:
 
 
 def hy4_full(cfg: dict) -> bool:
-    return (cfg.get("installer") or {}).get("hy4_arch") == "hy_v4"
+    """Identify full Hy4, including pre-split profiles without an installer architecture."""
+    if (cfg.get("installer") or {}).get("hy4_arch") == "hy_v4" or \
+            Path(str(cfg.get("exe") or "")).stem.lower() == "maya-hy4-full":
+        return True
+    args = cfg.get("args") or []
+    pack = flag(args, "--pack")
+    if not pack:
+        return False
+    try:
+        path = Path(pack).expanduser()
+        if not path.is_absolute():
+            path = Path(cfg.get("cwd") or ".") / path
+        return any(line.split() == ["arch", "hy_v4"] for line in
+                   (path / "hy4.txt").read_text(encoding="utf-8").splitlines())
+    except OSError:
+        return False
 
 
 _HY4_BEFORE = {}                                    # {GPU index: MiB in use before this server started its engine}
