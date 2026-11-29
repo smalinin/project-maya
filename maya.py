@@ -11657,6 +11657,8 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     if full:
         env.setdefault("HY4_LANE_WARM", "1")
         env.setdefault("HY4_PREFILL_RAM_GB", "auto")
+        env.setdefault("HY4_PREFILL_PIPELINE", "1")
+        env.setdefault("HY4_ROUTE", "stream")
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     cfg["env"] = env

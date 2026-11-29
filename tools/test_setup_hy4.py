@@ -1264,12 +1264,15 @@ class Config(unittest.TestCase):
 
         path = write(args())
         config = maya.read_json(path)
-        expected = {"HY4_HOT_LEARN": "1", "HY4_LANE_WARM": "1", "HY4_PREFILL_RAM_GB": "auto"}
+        expected = {"HY4_HOT_LEARN": "1", "HY4_LANE_WARM": "1", "HY4_PREFILL_RAM_GB": "auto",
+                    "HY4_PREFILL_PIPELINE": "1", "HY4_ROUTE": "stream"}
         self.assertEqual(config["env"], expected)
-        del config["env"]["HY4_LANE_WARM"]
+        for key in ("HY4_LANE_WARM", "HY4_PREFILL_PIPELINE", "HY4_ROUTE"):
+            del config["env"][key]
         path.write_text(json.dumps(config))
         self.assertEqual(maya.read_json(write(args()))["env"], expected)
-        override = {"HY4_LANE_WARM": "0", "HY4_FETCH": "mix:1", "HY4_FETCH_GB": "16", "HY4_PREFILL_RAM_GB": "16"}
+        override = {"HY4_LANE_WARM": "0", "HY4_FETCH": "mix:1", "HY4_FETCH_GB": "16", "HY4_PREFILL_RAM_GB": "16",
+                    "HY4_PREFILL_PIPELINE": "0", "HY4_ROUTE": "lane"}
         assigned = args(env=[f"{key}={value}" for key, value in override.items()])
         self.assertEqual(maya.read_json(write(assigned))["env"], {"HY4_HOT_LEARN": "1", **override})
         self.assertEqual(maya.read_json(write(args()))["env"], {"HY4_HOT_LEARN": "1", **override})

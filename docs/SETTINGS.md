@@ -2498,6 +2498,10 @@ not an exhaustive benchmark of every placement. `HY4_PREFILL_BALANCE=0` or an ex
 memory-based or requested boundaries. Measurements are keyed by the model, GPU/driver and start settings; drafting
 trials and warm-up do not write them.
 
+Full Hy4 setup writes `HY4_PREFILL_PIPELINE=1` and `HY4_ROUTE=stream` by default for new profiles.
+A repeated setup adds missing defaults and keeps explicit values already in the profile or supplied with `--env`.
+These defaults apply to full Hy4; Hy4-Flash keeps its own prompt settings.
+
 Full Hy4's `HY4_PREFILL_RAM_GB=auto` (the setup default) tests 8, 16, 32 and 64 GB of pinned expert-cache memory.
 It excludes the first cold prompt, then compares two samples per budget with the same chunk count and similar
 tail fullness, using pipeline time per input token. Cache preparation is outside that measurement. Growth can
