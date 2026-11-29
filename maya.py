@@ -3982,13 +3982,31 @@ def review_candidates(src: Path, family: str) -> dict[str, list[dict]]:
     return found
 
 
-def review_pick_file(src: Path, role: str, candidates: list[dict], current: dict | None, family: str = "") -> dict | None:
+def embedded_mtp_file(files: list[Path], arch: str) -> Path | None:
+    """Find a supported embedded NextN block from GGUF headers only (no weights or checksums)."""
+    if arch not in ("qwen4exp", "hy_v4_flash"):
+        return None
+    from gguf_reader import GGUFFile
+    for path in files:
+        try:
+            g = GGUFFile(path)
+            if g.metadata.get("general.architecture") != arch or not g.metadata.get(arch + ".nextn_predict_layers"):
+                continue
+            if arch == "hy_v4_flash" or any(t.name.endswith(".nextn.eh_proj.weight") for t in g.tensors):
+                return path
+        except (OSError, TypeError, ValueError, KeyError, IndexError, struct.error):
+            continue
+    return None
+
+
+def review_pick_file(src: Path, role: str, candidates: list[dict], current: dict | None, family: str = "",
+                     *, embedded_mtp: bool = False) -> dict | None:
     """Choose a detected file or browse for one, including outside src; optional roles can be cleared."""
     while True:
         rows = [(review_path(c["path"], src), None, None) for c in candidates]
         rows.append(("Browse files...", None, "Browse folders and search for a file, or enter its path."))
         if role != "model":
-            builtin_mtp = role == "drafter" and family in ("glm", "glm53")
+            builtin_mtp = role == "drafter" and (family in ("glm", "glm53") or embedded_mtp)
             rows.append(("Built-in MTP (from model)" if builtin_mtp else "None", None,
                          "Use the model's own MTP block, if present; no external drafter file."
                          if builtin_mtp else "Do not add this optional file."))
@@ -4029,10 +4047,13 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
                 break
     chosen = {role: options[0] if options else None for role, options in found.items()}
     while True:
+        model = chosen["model"]
+        embedded = bool(model and family in ("hy4", "qwen") and embedded_mtp_file(
+            sorted(model["files"]), "hy_v4_flash" if family == "hy4" else "qwen4exp"))
         def shown(role):
             c = chosen[role]
             return review_path(c["path"], src) if c else (
-                "Built-in MTP (from model)" if role == "drafter" and family in ("glm", "glm53") else "None")
+                "Built-in MTP (from model)" if role == "drafter" and (family in ("glm", "glm53") or embedded) else "None")
         rows = [(f"Model: {shown('model')}", None, "Choose or edit the first model file."),
                 (f"Drafter: {shown('drafter')}", None, "Choose an MTP, DFlash, DFlash2 or other draft file."),
                 (f"Vision: {shown('vision')}", None, "Choose a vision file, if present."),
@@ -4042,7 +4063,7 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
                       rows, 3, False)
         if pick < 3:
             role = ("model", "drafter", "vision")[pick]
-            chosen[role] = review_pick_file(src, role, found[role], chosen[role], family)
+            chosen[role] = review_pick_file(src, role, found[role], chosen[role], family, embedded_mtp=embedded)
             continue
         selected = set().union(*(c["files"] for c in chosen.values() if c))
         if pick == 3:
@@ -4371,7 +4392,7 @@ def link_hy4_or_ik2(models: Path, chosen: dict, family: str) -> dict | None:
                 if not draft_kind:
                     raise ValueError(f"{drafter.name}: select a Hy4-Flash MTP or DFly2 GGUF")
                 if embedded_mtp and draft_kind == "mtp":
-                    raise ValueError("this model has built-in MTP; choose None or a DFly2 drafter")
+                    raise ValueError("this model has built-in MTP; choose Built-in MTP (from model) or a DFly2 drafter")
         elif full_hy4:
             if any(g.metadata.get("split.no", i) != i for i, g in enumerate(ggufs)):
                 raise ValueError("the GGUF parts have inconsistent shard numbers")
@@ -12575,7 +12596,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     if files is None:
         return None
     ud = quant == QWEN_UD
-    mtp = local.get("drafter") if local else d / m["mtp"] if ud else None
+    mtp = (local.get("drafter") or embedded_mtp_file(files, "qwen4exp")) if local else d / m["mtp"] if ud else None
     pack = qwen_pack_step(a, d, files, llama, mtp, build_mtp=bool(mtp) if local else True)  # 6
     vision = qwen_local_vision_step(a, pc, meta, llama, local) if local else \
         qwen_vision_step(a, pc, meta, llama, d, files[0], models)             # 7

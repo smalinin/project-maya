@@ -497,6 +497,36 @@ class UnslothUD(unittest.TestCase):
         self.assertEqual(configured.call_args.args[3:8], (d / "pack", first, 65536, self.d, d))
         self.assertEqual(configured.call_args.args[9:11], ("local", ple))
 
+    def test_local_embedded_mtp_is_built_without_a_separate_head(self):
+        from test_setup_glm_local import gguf
+        d = self.d / "Qwen-local-embedded"
+        d.mkdir()
+        first = gguf(d / "model-00001-of-00002.gguf", "qwen4exp")
+        head = gguf(d / "model-00002-of-00002.gguf", "qwen4exp",
+                    metadata={"qwen4exp.nextn_predict_layers": 1, "qwen4exp.block_count": 49},
+                    tensors=[("blk.48.nextn.eh_proj.weight", [5120, 2560])])
+        local = {"folder": d, "model": first, "files": [first, head], "drafter": None, "vision": None}
+        a = SimpleNamespace(backend="cuda", models_dir=str(self.d), context=None, calibrate=False)
+        with patch.object(maya, "choose_qwen_quant", return_value=local), \
+                patch.object(maya, "configs", return_value=[]), \
+                patch.object(maya, "qwen_local_ple", return_value=(head, 0)), \
+                patch.object(maya, "check_pc", return_value={"gpus": [{"vram_gb": 80, "index": 0}]}), \
+                patch.object(maya, "mem_gb", return_value=(256, 200)), \
+                patch.object(maya, "choose_context", return_value=65536), \
+                patch.object(maya, "tools_step", return_value=self.d), \
+                patch.object(maya, "build_step", return_value={}), \
+                patch.object(maya, "qwen_local_model_step", return_value=local["files"]), \
+                patch.object(maya, "qwen_pack_step", return_value=d / "pack") as packed, \
+                patch.object(maya, "qwen_local_vision_step", return_value=None), \
+                patch.object(maya, "write_config_qwen", return_value=d / "local.json") as configured, \
+                patch.object(maya, "read_json", return_value={"installer": {"mtp_calibration": True}}):
+            self.assertEqual(maya.set_up_qwen(a, {}), d / "local.json")
+        packed.assert_called_once_with(a, d, [first, head], self.d, head, build_mtp=True)
+        self.assertTrue(configured.call_args.kwargs["use_mtp"])
+        for arch in ("hy_v4", "inkling2", "deepseek41", "minimax-m3"):
+            self.assertIsNone(maya.embedded_mtp_file([head], arch))
+        self.assertIsNone(maya.embedded_mtp_file([first], "qwen4exp"))
+
     def test_shared_file_one_copy(self):
         """A file another Qwen setup has (the mmproj: CYBER-FROST's and the base model's are the same bytes) is
         hard-linked by its size and sha256 - never by its name alone - with its sha256 record."""

@@ -429,6 +429,24 @@ class LocalGlm53(unittest.TestCase):
                 self.assertIsNone(maya.link_glm_local(self.models, chosen, family="glm53"))
                 self.assertFalse(self.models.exists())
 
+    def test_glm53_explicit_builtin_mtp_instead_of_local_dflash(self):
+        draft = gguf(self.source / "GLM-5.3-DFlash2.gguf", "dflash")
+        menus = []
+
+        def choose(title, lines, rows, default, yes):
+            labels = [r[0] for r in rows]
+            menus.append(labels)
+            if title == "Drafter file?":
+                return labels.index("Built-in MTP (from model)")
+            return 1 if len(menus) == 1 else 3
+
+        with patch.object(maya, "choose", choose):
+            linked = maya.review_downloaded_model(SimpleNamespace(), self.source, self.models, "glm53")
+        self.assertIsNone(linked["drafter"])
+        self.assertEqual(maya.linked_glm_draft(linked), "mtp")
+        self.assertIn("Drafter: Built-in MTP (from model)", menus[-1])
+        self.assertTrue(draft.is_file())
+
     def test_menu_continues_setup_and_writes_glm53_settings(self):
         self.check_menu_setup()
 

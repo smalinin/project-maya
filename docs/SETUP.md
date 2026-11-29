@@ -87,6 +87,9 @@ For a local GLM model added through **Add downloaded model**, the detected-files
 open **Drafter** and select **Built-in MTP (from model)** to use the model's own block instead. No separate
 MTP file is needed when that block is included in the model. `--draft mtp` also selects MTP for a local
 model even when a DFlash file was detected; an explicitly selected external MTP file is kept.
+Hy4-Flash and Qwen also offer **Built-in MTP (from model)** when their selected GGUF contains a NextN block.
+For Qwen the setup builds the embedded block even without a separate MTP file. Models whose drafter is
+external keep the **None** option when no such file is selected.
 
 GLM-5.3-Flash's first run takes 20-40 minutes plus the download:
 

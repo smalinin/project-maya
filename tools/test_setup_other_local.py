@@ -215,7 +215,7 @@ class LocalOther(unittest.TestCase):
                     self.assertIn(524288, context.call_args.args[2])
                 self.assertEqual(cfg["model_name"], f"custom-{family}-q3_k")
 
-    def local_setup(self, family, source, *, batch=False):
+    def local_setup(self, family, source, *, batch=False, picks=None):
         a = SimpleNamespace(model=None, model_dir=str(source) if batch else None, models_dir=str(self.models),
                             yes=batch, check=False, context=4096, backend="cuda",
                             no_vision=False, repack=False, env=[], port=None, host=None, api_key=None)
@@ -223,7 +223,7 @@ class LocalOther(unittest.TestCase):
         pc = {"backend": "cuda", "gpus": [{"index": i, "vram_gb": 48} for i in range(n_gpu)]}
         exe = self.root / "maya-ik2"
         exe.touch()
-        choose = [] if batch else [1 if family == "ik2" else 0, 3]  # 0) Add downloaded model, then Link files
+        choose = picks if picks is not None else [] if batch else [1 if family == "ik2" else 0, 3]  # 0) Add downloaded model, then Link files
         with patch.multiple(maya, ROOT=self.root, IK2_EXE=exe), \
                 patch.object(maya, "choose", side_effect=choose), \
                 patch.object(maya.S, "ask_text", return_value=str(source)), \
@@ -254,6 +254,26 @@ class LocalOther(unittest.TestCase):
         self.assertTrue(maya.hy4_pack_has_vision(pack))
         self.assertEqual([f.resolve() for f in maya.pack_index_files(pack)], [first, second, drafter, vision])
         self.assertTrue(all(f.is_symlink() for f in maya.pack_index_files(pack)))
+
+    def test_hy4_embedded_mtp_without_an_external_file(self):
+        (self.root / "tools").symlink_to(Path(maya.__file__).parent / "tools", target_is_directory=True)
+        source = hy4_fixture.indexed(self.root / "hy4")
+        _, cfg, _ = self.local_setup("hy4", source)
+        self.assertIn("--mtp", cfg["args"])
+        self.assertNotIn("--dfly2", cfg["args"])
+        self.assertTrue(cfg["installer"]["draft_block"])
+
+    def test_hy4_can_choose_embedded_mtp_instead_of_detected_dfly(self):
+        (self.root / "tools").symlink_to(Path(maya.__file__).parent / "tools", target_is_directory=True)
+        source = hy4_fixture.indexed(self.root / "hy4")
+        draft = hy4_fixture.drafter(source / "custom.dfly2")
+        # Add local model, edit drafter, choose built-in MTP, link.
+        _, cfg, _ = self.local_setup("hy4", source, picks=[0, 1, 2, 3])
+        self.assertIn("--mtp", cfg["args"])
+        self.assertNotIn("--dfly2", cfg["args"])
+        self.assertTrue(draft.is_file())
+        pack = Path(maya.flag_value(cfg["args"], "--pack"))
+        self.assertNotIn(draft, [f.resolve() for f in maya.pack_index_files(pack)])
 
     def test_both_inkling_variants_have_their_own_local_config(self):
         stock = self.root / "maya-inkling-2-mini.json"
