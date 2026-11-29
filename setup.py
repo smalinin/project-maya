@@ -532,6 +532,43 @@ def _cpuid_avx2() -> bool:
         return False
 
 
+def win_simd_features() -> list:
+    """What ggml-cpu's Windows build checks (FindSIMD.cmake: AVX, AVX2 + FMA, AVX-512 F/CD/BW/DQ/VL), asked from the
+    CPU itself (CPUID + XGETBV through the stubs above) instead of by running freshly built test programs, which
+    Windows Smart App Control can block - a blocked check reads as "the CPU lacks it" and ggml-cpu is silently built
+    for AVX only.  ['avx', 'avx2', 'fma', 'f16c', 'avx512'] or a part of it; [] when the CPU cannot be asked."""
+    try:
+        def cpuid(leaf):
+            regs = (ctypes.c_uint32 * 4)()
+            _run_stub(bytes([0x53, 0x49, 0x89, 0xC8, 0x89, 0xD0, 0x31, 0xC9, 0x0F, 0xA2,
+                             0x41, 0x89, 0x00, 0x41, 0x89, 0x58, 0x04, 0x41, 0x89, 0x48, 0x08,
+                             0x41, 0x89, 0x50, 0x0C, 0x5B, 0xC3]), ctypes.addressof(regs), leaf)
+            return list(regs)
+        top = cpuid(0)[0]
+        ecx1 = cpuid(1)[2]
+        if not (ecx1 >> 27) & 1 or not (ecx1 >> 28) & 1:             # OSXSAVE, AVX
+            return []
+        xcr0 = (ctypes.c_uint32 * 2)()
+        _run_stub(bytes([0x49, 0x89, 0xC8, 0x31, 0xC9, 0x0F, 0x01, 0xD0,
+                         0x41, 0x89, 0x00, 0x41, 0x89, 0x50, 0x04, 0xC3]), ctypes.addressof(xcr0))
+        if xcr0[0] & 6 != 6:                                           # the OS saves XMM and YMM
+            return []
+        found = ["avx"]
+        ebx7 = cpuid(7)[1] if top >= 7 else 0
+        if (ebx7 >> 5) & 1:
+            found.append("avx2")
+        if (ecx1 >> 12) & 1:
+            found.append("fma")
+        if (ecx1 >> 29) & 1:
+            found.append("f16c")
+        need = (1 << 16) | (1 << 17) | (1 << 28) | (1 << 30) | (1 << 31)  # AVX-512 F, DQ, CD, BW, VL (/arch:AVX512)
+        if ebx7 & need == need and xcr0[0] & 0xE0 == 0xE0:             # and the OS saves the ZMM / mask state
+            found.append("avx512")
+        return found
+    except Exception:
+        return []
+
+
 def gpus():
     """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use)."""
     s = out(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,driver_version,pci.bus_id",
@@ -624,6 +661,47 @@ def find_vcvars(cuda=True, nvcc=None):
         if v and v.exists():
             return v
     return None
+
+
+BAD_MSVC_CUDA = ((14, 52), (13, 3))     # MSVC toolset 14.52 or newer with CUDA 13.3 or newer: nvcc's cudafe++ dies with
+                                        # 0xC0000005 (issue #992; Build Tools 18.12.0).  14.50 and 14.44 build fine.
+
+
+def msvc_toolsets(vcvars) -> list[tuple[int, int]]:
+    """The (major, minor) of each MSVC toolset installed beside that vcvars64.bat (VC/Tools/MSVC/14.44.35207 ->
+    (14, 44)), oldest first."""
+    try:
+        root = Path(vcvars).parents[2] / "Tools" / "MSVC"
+        names = [d.name for d in root.iterdir() if d.is_dir()]
+    except (OSError, IndexError):
+        return []
+    found = set()
+    for n in names:
+        m = re.match(r"(\d+)\.(\d+)\.", n)
+        if m:
+            found.add((int(m.group(1)), int(m.group(2))))
+    return sorted(found)
+
+
+def vcvars_args(vcvars, nvcc) -> tuple[str, str | None]:
+    """(what to put after the vcvars64.bat call, one line for the screen or None): vcvars64.bat takes the newest
+    MSVC toolset, and CUDA 13.3 with 14.52 or newer crashes in cudafe++ (BAD_MSVC_CUDA).  Where that pair would be
+    built, the newest toolset that is not part of it is asked for (` -vcvars_ver=14.50`); where there is none, the
+    default stays and the line names the fix.  Anything else (no nvcc, an older CUDA, an older toolset): "", None."""
+    v = nvcc_version(nvcc)
+    if v is None or v < BAD_MSVC_CUDA[1]:
+        return "", None
+    sets = msvc_toolsets(vcvars)
+    if not sets or sets[-1] < BAD_MSVC_CUDA[0]:
+        return "", None
+    good = [t for t in sets if t < BAD_MSVC_CUDA[0]]
+    bad = f"{sets[-1][0]}.{sets[-1][1]}"
+    if good:
+        t = f"{good[-1][0]}.{good[-1][1]}"
+        return f" -vcvars_ver={t}", f"MSVC {bad} crashes CUDA {v[0]}.{v[1]}'s compiler: building with the MSVC {t} toolset"
+    return "", (f"MSVC {bad} crashes CUDA {v[0]}.{v[1]}'s compiler (cudafe++ 0xC0000005) and no older toolset is "
+                "installed: in the Visual Studio Installer add the 'MSVC v143 - VS 2022 C++ x64/x86 build tools' "
+                "component (toolset 14.44), then run this again")
 
 
 # ------------------------------------------------------------------------------------------------ downloads

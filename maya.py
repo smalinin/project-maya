@@ -144,8 +144,8 @@ HF = "https://huggingface.co/{repo}/resolve/{revision}/{path}"
 # it names them, else the model's own repo.
 MODELS = {
     "Maya-S-v2-IQ2_XXS": {
-        "about": "Maya-S, Project Maya's compact quant: error-feedback-rounded IQ2_XXS gate/up experts, "
-                 "IQ2_S/IQ3_XXS down projections, Q6_K attention, the MTP draft block, made from Z.ai's FP8 release",
+        "about": "Maya-S, Project Maya's compact quant of GLM-5.3-Flash, "
+                 "with the MTP draft block, made from Z.ai's FP8 release",
         "repo": "peasantsmith/GLM-5.3-Flash-Maya-GGUF", "revision": "main", "folder": "Maya-S-v2-IQ2_XXS",
         "file": "GLM-5.3-Flash-Maya-S-v2-IQ2_XXS-{i:05d}-of-{n:05d}.gguf", "shards": 3, "download_gb": 96.5,
         "sha256": {
@@ -204,9 +204,8 @@ MODELS = {
                        "GLM-5.3-Flash-vocab.gguf":
                            "8f53cb1bd2e631c14ef413e3284735d9e53f3c508d07a6f609e705b487105912"}}},
     "Maya-M": {
-        "about": "Maya-M, Project Maya's larger quant: error-feedback-rounded IQ2_S gate/up experts, IQ3_XXS down "
-                 "projections (IQ3_S in the most sensitive layers), Q6_K attention, the MTP draft block, made from "
-                 "Z.ai's FP8 release",
+        "about": "Maya-M, Project Maya's larger quant of GLM-5.3-Flash, "
+                 "with the MTP draft block, made from Z.ai's FP8 release",
         "repo": "peasantsmith/GLM-5.3-Flash-Maya-GGUF", "revision": "main", "folder": "Maya-M",
         "file": "GLM-5.3-Flash-Maya-M-IQ2_S-{i:05d}-of-{n:05d}.gguf",
         "was": ["GLM-5.3-Flash-Maya-M-{i:05d}-of-{n:05d}.gguf"], "shards": 3, "download_gb": 116.0,
@@ -248,9 +247,8 @@ MODELS = {
                        "GLM-5.3-Flash-vocab.gguf":
                            "8f53cb1bd2e631c14ef413e3284735d9e53f3c508d07a6f609e705b487105912"}}},
     "Maya-L": {
-        "about": "Maya-L, Project Maya's largest quant: error-feedback-rounded IQ3_S gate/up experts, IQ4_XS down "
-                 "projections (Q5_K in the most sensitive layers), Q6_K attention, the MTP draft block, made from "
-                 "Z.ai's FP8 release",
+        "about": "Maya-L, Project Maya's largest quant of GLM-5.3-Flash, "
+                 "with the MTP draft block, made from Z.ai's FP8 release",
         "repo": "peasantsmith/GLM-5.3-Flash-Maya-GGUF", "revision": "main", "folder": "Maya-L",
         "file": "GLM-5.3-Flash-Maya-L-IQ3_S-{i:05d}-of-{n:05d}.gguf",
         "was": ["GLM-5.3-Flash-Maya-L-{i:05d}-of-{n:05d}.gguf"], "shards": 4, "download_gb": 156.3,
@@ -876,24 +874,25 @@ HY4_KV_RESIDENT = 32768                            # (KV streaming: the global l
 # a small-card layout's prompt chunk doubled where it fits: the prompt scratch grows by about 0.9 GiB from 256 to 512
 # tokens (an 8 GB card at 4K: measured) - counted as 0.95, conservatively
 HY4_CHUNK_UP_GIB = 0.95
-# Inkling-2-Mini (an EXPERIMENTAL PREVIEW, PR #1095): thinkingmachines' looped 26B on its own engine maya-ik2 (src/ik2,
+# Inkling-2-Mini (PR #1095): thinkingmachines' looped 26B on its own engine maya-ik2 (src/ik2,
 # docs/INKLING2.md section 8) - NVIDIA only, Linux only, V100 / RTX 20 and newer with 8 GB or more (the engine's
 # kernels per architecture: Volta's mma.m8n8k4, Turing's and Ampere's mma.sync); the experts the card does not hold
 # stay in RAM (about 13 GB of RAM with an 8 GB card; tools/ik2_fit.py); AMD: RDNA 3 / 3.5 / 4 from 12 GB (the same
 # offload path under 24 GB) or a Halo / APU with 24 GB.
-# Its file: unsloth's UD-Q4_K_XL (Unsloth's looped layout, which the engine reads) - tools/ik2/download.json, pinned
-# by size and sha256; its drafter from Maya's own repo (download.json's "drafter", ik2_drafter_step).  Pictures: the
+# Its file: Maya's Inkling-2-Mini-Maya-L-NVFP4 (the looped layout the engine reads; an install of unsloth's UD-Q4_K_XL,
+# the file before, keeps it: ik2_quant_pick) - tools/ik2/download.json, pinned by revision, size and sha256; its drafter from Maya's own repo (download.json's "drafter", ik2_drafter_step).  Pictures: the
 # model's vision tower as the mmproj-Inkling-2-Mini-BF16.gguf (download.json's "vision", beside the GGUF; not with --no-vision),
 # read by maya-vision (tools/vision/inkling2v_patch.py) only while a request's pictures are encoded - on the GPU where
 # its free VRAM holds the encoder, else on the CPU; never kept in VRAM, and the context's fit is the same.  What fits on
 # the card (the context): tools/ik2_fit.py, shared with the Models page.  Its defaults: maya_quants.MODEL_DEFAULTS
 # ["ik2-mini"] (its author's); thinkingmachines' chat template (tools/ik2/chat_template.jinja) in the tokenizer
 # folder.  One request at a time.
-import ik2_fit as IK2F  # noqa: E402  (tools/) what fits on the card
+import ik2_fit as IK2F
+import ling_fit as LINGF  # noqa: E402  (tools/) what fits on the card
 IK2 = Q.MODEL["ik2"]                               # "Inkling-2-Mini" (its id: the installer record, --model)
-IK2_SMALL = "Inkling-2-Small"
 IK2_SHOWN = Q.SHOWN["ik2"]
 IK2_EXE = BUILD / ("maya-ik2.exe" if WIN else "maya-ik2")
+LING_EXE = BUILD / ("maya-ling.exe" if WIN else "maya-ling")
 IK2_MANIFEST = ROOT / "tools" / "ik2" / "download.json"
 IK2_TEMPLATE = ROOT / "tools" / "ik2" / "chat_template.jinja"
 IK2_TOKENIZER_TOOLS = ("tools/strata_tokenizer.py", "tools/ik2/chat_template.jinja")
@@ -901,7 +900,51 @@ IK2_DIR = "maya-ik2"                               # (in the model's folder: tok
 IK2_MODEL_NAME = "inkling-2-mini"
 IK2_MIN_CC = IK2F.MIN_CC
 IK2_PROFILE = ROOT / "data" / "expert-profile-ik2mini.bin"   # (the offload path's starting VRAM tier: maya-ik2's IK2_WARM)
-FAMILIES = ("glm", "glm53", "deepseek", "minimax", "qwen", "hy4", "hy4_full", "ik2", "ik2_small")
+# Inkling-2-Small (594B) on the same engine and the same steps: one more file set of the family (maya_quants
+# IK2_SMALL_QUANT, tools/ik2/download.json's "small"), with its own name, folder, config, fit figures (ik2_fit "small")
+# and, where Maya has one, its own starting profile of the experts it picks most
+IK2_SMALL = Q.IK2_SMALL                            # "Inkling-2-Small" (its folder's name)
+IK2_SMALL_SHOWN = Q.IK2_SMALL_SHOWN
+IK2_SMALL_MODEL_NAME = "inkling-2-small"
+IK2_SMALL_PROFILE = ROOT / "data" / "expert-profile-ik2small.bin"
+
+
+def ik2_small(a) -> bool:
+    """Whether this setup is Inkling-2-Small's (its file set named by --model or picked)."""
+    return Q.ik2_small_key(getattr(a, "ik2_quant", None))
+
+
+def ik2_size(a) -> str:
+    """tools/ik2_fit.py's size of this setup's model: "small" or "mini"."""
+    return "small" if ik2_small(a) else "mini"
+
+
+def ik2_shown(a) -> str:
+    """The model's name on screen for this setup."""
+    return IK2_SMALL_SHOWN if ik2_small(a) else IK2_SHOWN
+
+
+def ik2_cfg_shown(cfg: dict) -> str:
+    """The model's name on screen for an Inkling 2 config."""
+    return IK2_SHOWN if Q.is_ik2_mini(cfg) else IK2_SMALL_SHOWN
+
+
+def ik2_man(small: bool = False) -> dict:
+    """tools/ik2/download.json's table of one size: Inkling-2-Mini's (its top) or Inkling-2-Small's ("small")."""
+    man = read_json(IK2_MANIFEST)
+    return (man.get("small") or {}) if small else man
+LING = "Ling-3.2-air"
+LING_MODEL_NAME = "ling-3.2-air"
+LING_DIR = "maya-ling"
+LING_PROFILE = ROOT / "data" / "expert-profile-ling32.bin"
+LING_SHOWN = Q.SHOWN["ling"]
+LING_TEMPLATE = ROOT / "tools" / "ling" / "chat_template.jinja"
+LING_TOKENIZER_TOOLS = ("tools/strata_tokenizer.py", "tools/ling/chat_template.jinja")
+LING_MANIFEST = ROOT / "tools" / "ling" / "download.json"
+LING_QUANTS = {k: Q.full_name("ling", k) for f, k, _, _ in Q.QUANTS if f == "ling"}   # "maya-s": "Ling-3.2-air-Maya-S" ...
+LING_LOCAL = LINGF.DEFAULT_QUANT                   # a GGUF of the user's own (--model-dir): no table entry
+FAMILIES = ("glm", "glm53", "deepseek", "minimax", "qwen", "hy4", "hy4_full", "ik2", "ik2_small", "ling")
+SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf(?:_file)?$")
 
 
@@ -910,6 +953,8 @@ def exe_for_target(target: str) -> Path:
     fresh on every call since select_build_backend() reassigns EXE/DS4_EXE once the backend (cuda/hip) is known."""
     if target == "maya-glm-helper":                    # (GLM's AMD helper program for the two-GPU mode: mixed_builds)
         return BUILD / ("maya-glm-helper.exe" if WIN else "maya-glm-helper")
+    if target == "maya-ling":
+        return BUILD / ("maya-ling.exe" if WIN else "maya-ling")
     return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, "maya-hy4": HY4_EXE, "maya-hy4-full": HY4_FULL_EXE, "maya-ik2": IK2_EXE}[target]
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
 
@@ -1123,7 +1168,7 @@ def fix_config_names(cfg: dict) -> bool:
 
 def select_build_backend(backend: str) -> None:
     """Separate build folders and stamps prevent reusing a binary from the other backend."""
-    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, HY4_FULL_EXE, IK2_EXE
+    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, HY4_FULL_EXE, IK2_EXE, LING_EXE
     BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal"}.get(backend, "build")
     EXE = BUILD / ("maya-metal" if backend == "metal" else "maya.exe" if WIN else "maya")
     DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
@@ -1131,6 +1176,7 @@ def select_build_backend(backend: str) -> None:
     HY4_EXE = BUILD / ("maya-hy4.exe" if WIN else "maya-hy4")
     HY4_FULL_EXE = BUILD / ("maya-hy4-full.exe" if WIN else "maya-hy4-full")
     IK2_EXE = BUILD / ("maya-ik2.exe" if WIN else "maya-ik2")
+    LING_EXE = BUILD / ("maya-ling.exe" if WIN else "maya-ling")
     STAMP = BUILD / "MAYA-BUILD.json"
 
 
@@ -1686,6 +1732,9 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
         pick = choose("Which GPUs?", [f"{IK2_SMALL} splits its layers across three or more NVIDIA GPUs."], rows,
                       len(opts) - 1, a.yes or a.check)
         return opts[pick]
+    if family == "ik2_small_official":
+        cards = sorted(usable, key=lambda g: (-float(g["vram_gb"]), g["index"]))
+        return cards[:1] if WIN else cards[:IK2F.MAX_GPUS]
     if family == "ik2":
         # (Inkling-2-Mini: one GPU, or two on Linux - the larger first, it holds the dense weights and the cache; the
         #  second takes the experts the first does not hold.  Recommended: one where the largest holds every expert
@@ -1694,7 +1743,7 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
         one = [byid[kept[0]]] if kept and len(kept) == 1 else big[:1]
         if len(big) < 2 or WIN:
             if len(usable) > 1:
-                ok(f"GPU: {gpu_label(one[0])} - {IK2_SHOWN} runs on one GPU here (--gpu N picks another)")
+                ok(f"GPU: {gpu_label(one[0])} - {ik2_shown(a)} runs on one GPU here (--gpu N picks another)")
             return one
         two = [byid[i] for i in kept] if kept and len(kept) == 2 else big[:2]
         opts = [one, two]
@@ -1782,10 +1831,11 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if mm3 and WIN and not MM3_ALL_PLATFORMS:
         fail(f"{MM3}'s engine (maya-mm3) runs on Linux only for now (its Windows build is on the way)",
              f"set it up on a Linux PC with an NVIDIA GPU ({mm3_gpus()})")
-    ik2 = family in ("ik2", "ik2_small")
+    ik2 = family in ("ik2", "ik2_small", "ik2_small_official")
     ik2_layer_split = family == "ik2_small"
+    ik2_model = "small" if family in ("ik2_small", "ik2_small_official") else "mini"
     if ik2:
-        why = IK2F.unsupported(a.backend, WIN, ik2_gpus_asked(a), [], layer_split=ik2_layer_split)
+        why = IK2F.unsupported(a.backend, WIN, ik2_gpus_asked(a), [], model=ik2_model, layer_split=ik2_layer_split)
         if why:
             fail(why)
     hy4 = family in ("hy4", "hy4_full")
@@ -1797,7 +1847,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "Linux) - if it does not start or its answers look wrong, docs/AMD_MAYA.md says how to report it and "
              "what to use instead")
     if a.backend == "hip":
-        return check_hip_pc(a, text_only=not (mm3 or hy4 or ik2))   # (Inkling 2: pictures on AMD too)
+        # (Inkling 2, Ling: pictures on AMD too)
+        return check_hip_pc(a, text_only=not (mm3 or hy4 or ik2 or family == "ling"))
     if a.backend == "metal":
         if family != "glm":
             fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or QWEN_SHOWN})",
@@ -1825,7 +1876,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
               "install the NVIDIA driver (Ubuntu: sudo ubuntu-drivers install)") + f", restart, and run {ME} again")
     ik2_ram = mem_gb()[0] if ik2 and not getattr(a, "ik2_local", False) else 0.0
     if ik2:                                            # (no card new or large enough: the one line, before the list)
-        why = IK2F.unsupported("cuda", False, 0, found, ik2_ram, layer_split=ik2_layer_split)
+        why = IK2F.unsupported("cuda", False, 0, found, ik2_ram, model=ik2_model, layer_split=ik2_layer_split)
         if why:
             fail(why)
     say("  NVIDIA GPUs:")
@@ -1837,7 +1888,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                                        f"too old (this model needs compute capability {min_cc / 10:.1f} or newer)"))
     chosen = choose_gpus(a, found, min_cc, family)
     if ik2:                                            # (the cards picked: 8 GB or more; two: the larger first)
-        why = IK2F.unsupported("cuda", False, len(chosen), chosen, ik2_ram, layer_split=ik2_layer_split)
+        why = IK2F.unsupported("cuda", False, len(chosen), chosen, ik2_ram, model=ik2_model, layer_split=ik2_layer_split)
         if why:
             fail(why)
         chosen = sorted(chosen, key=lambda g: -float(g["vram_gb"] or 0))
@@ -1846,11 +1897,11 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     ok("using " + " + ".join(gpu_label(g) for g in chosen) +
        ("" if len(chosen) < 2 else
         ": the equal GPUs among them share every layer (tensor parallel), else the layers are split across them"
-        if family == "hy4" else ": the experts are split across the two (the first holds the rest)"
-        if ik2 and len(chosen) == 2 else
+        if family == "hy4" else ": the first GPU runs the model, the others hold additional experts"
+        if ik2 and not ik2_layer_split else
         f": the model's layers are split across the {len(chosen)}"))
     if ik2 and any(g.get("unified_memory") for g in chosen):
-        name = IK2_SMALL if ik2_layer_split else IK2_SHOWN
+        name = IK2_SMALL if ik2_model == "small" else IK2_SHOWN
         warn(f"{name} has not been run yet on a GPU whose memory is the system's RAM: untested here")
     elif any(g.get("unified_memory") for g in chosen):
         say("  the GPU's memory is the system's RAM: the engine fills it with the most-used experts and leaves the "
@@ -2134,17 +2185,30 @@ def setup_title(cfg: dict) -> str:
 
 # the models whose engine answers several requests at once (--parallel): GLM-5.3-Flash's, DeepSeek-V4.1-Flash's
 # (maya-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (maya-mm3
-# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark)
+# --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
+# resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
+# parallel_ok)
 PARALLEL_FAMILIES = ("glm", "glm53", "deepseek", "minimax")
 
 
-def check_parallel(a, family: str) -> None:
-    if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
+def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
+    """Whether --parallel is a setting of this model: GLM-5.3-Flash, DeepSeek, MiniMax, and Inkling 2 Mini (from the
+    config when there is one, else from the setup's options) - not Inkling 2 Small, whose engine runs it only where
+    every expert stays on one GPU, which Maya has not run Small on."""
+    if family == "ik2":
+        return Q.is_ik2_mini(cfg) if cfg is not None else not ik2_small(a)
+    return family in PARALLEL_FAMILIES
+
+
+def check_parallel(a, family: str, cfg: dict | None = None) -> None:
+    """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2 Small, from the
+    config when there is one, else from the setup's options)."""
+    if getattr(a, "parallel", None) is not None and not parallel_ok(a, family, cfg):
+        ik2 = (ik2_cfg_shown(cfg) if cfg is not None else ik2_shown(a)) if family == "ik2" else None
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
-            HY4_FULL if family == "hy4_full" else IK2_SHOWN if family == "ik2" else \
-            IK2_SMALL if family == "ik2_small" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash; {model} serves "
-             "one request at a time",
+            HY4_FULL if family == "hy4_full" else IK2_SMALL if family == "ik2_small" else ik2 if family == "ik2" else LING if family == "ling" else QWEN_SHOWN
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and {IK2_SHOWN}; "
+             f"{model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
 
@@ -2161,7 +2225,7 @@ def choose_family(a, prev: dict) -> str:
         if a.model == IK2_SMALL:
             return "ik2_small"
         return "deepseek" if a.model == DS4 else "minimax" if a.model == MM3 else "qwen" if a.model == QWEN else \
-            "hy4" if a.model == HY4 else "ik2" if a.model == IK2 else "glm53" if a.model in G53_MODELS else "glm"
+            "hy4" if a.model == HY4 else "ik2" if a.model == IK2 else "ling" if a.model == LING else "glm53" if a.model in G53_MODELS else "glm"
     if getattr(a, "qwen_quant", None):                 # (--qwen-quant alone: Qwen's files named)
         return "qwen"
     if getattr(a, "hy4_quant", None):                  # (--hy4-quant alone: Hy4-Flash's)
@@ -2227,8 +2291,8 @@ def choose_family(a, prev: dict) -> str:
                   "and newer, Linux." if q4 else "")))
     rows.append((HY4_FULL, None, "Tencent's full Hy4. Add local hy_v4 GGUFs and an optional hy_v4_vl image projector."))
     rows.append((IK2, None, ik2_about() + " Add downloaded model accepts compatible Inkling-2-Mini GGUFs."))
-    rows.append((IK2_SMALL, None, "Add downloaded Inkling-2-Small GGUFs. "
-                 "Requires three or more NVIDIA GPUs on Linux."))
+    rows.append((IK2_SMALL, None, ik2_about(small=True) + " Add downloaded model accepts local GGUFs."))
+    rows.append((LING_SHOWN, None, ling_about()))
     return FAMILIES[choose("Model?", ["Which model to set up:"], rows, FAMILIES.index(default), a.yes)]
 
 
@@ -2706,6 +2770,33 @@ def g53_contexts(pc: dict, parallel: int = 1, kv_bytes: int | None = None, reser
     return fit or GLM53_CONTEXTS[:1]
 
 
+def g53_fit_gate(a, pc: dict, quant: str | None, reserve_mib: int | None = None) -> bool:
+    """The check before the tools, the build and the download (#1169): a GLM-5.3 (744B) quant whose dense weights - they
+    always go to VRAM - with each GPU's working memory and the VRAM the engine leaves free do not fit in these GPUs'
+    whole VRAM cannot start ("pack: out of memory"), so the setup ends here and says so (--force-fit: a warning, and
+    on).  Only for the quants whose figures are known (G53_MODELS), on discrete GPUs whose VRAM reads (an APU's is its
+    RAM).  True: it fits (or the check does not apply)."""
+    gpus = pc.get("gpus") or []
+    vram = sum(g.get("vram_gb") or 0 for g in gpus)
+    if quant not in G53_MODELS or not gpus or not vram or any(hip_unified_memory(g) for g in gpus):
+        return True
+    dense = g53_figures(quant)[1]
+    reserve = G53.RESERVE_MIB if reserve_mib is None else reserve_mib
+    need = dense + (G53.GPU_WORK_GB + reserve / 1024) * len(gpus)
+    if need <= vram:
+        return True
+    what = (f"{G53.LABEL} · {Q.glm53_quant(quant)} cannot start on {'this GPU' if len(gpus) == 1 else 'these GPUs'}: "
+            f"its dense weights (about {dense:.1f} GB) always go to the GPU, and with the engine's working memory they "
+            f"need about {need:.1f} GB of VRAM - {'this GPU has' if len(gpus) == 1 else 'these GPUs have'} "
+            f"{vram:.1f} GB in all. More RAM does not help: it needs more VRAM (another GPU, or a larger one)")
+    if getattr(a, "force_fit", False):
+        warn(what + " - going on (--force-fit)")
+        return False
+    fail(what + ". Nothing was downloaded",
+         "pick a smaller model in the setup; to try anyway: --force-fit")
+    return False
+
+
 def apu_memory(vram: float, ram: float, linux: bool) -> float:
     """A unified-memory APU's one memory, as fit_memory counts it: on Linux the GPU's memory is drawn from the RAM
     (the larger of the two figures), on Windows the carve-out sits beside the RAM Windows counts (the sum)."""
@@ -2807,6 +2898,23 @@ def g53_drafting_default(pc: dict, pack, ctx: int, env: dict) -> dict | None:
         gpu = max(gpu, mem_gb()[0] - headroom)
     on, out = G53.drafting_estimate(gpu, sizes, ctx * per / 2**30, reserve)
     return {"on": on, "outside": out}
+
+
+def g53_drafting_line(pc: dict, choice: tuple | None, draft: str) -> str:
+    """The setup's "drafting: ..." line for a model of the GLM-5.3 (744B, glm-dsa) family - what the engine will do
+    (glm_mtp.cu mtp_decode_wanted): on one discrete GPU it keeps the MTP block off (the experts stream from RAM and a
+    verify window reads the union of its rows' experts: measured slower), unless MAYA_GLM_MTP_DECODE=1; on one APU the
+    speed calibration decides (g53_drafting_default sets the first value); on two GPUs or more it drafts."""
+    gpus = pc.get("gpus") or []
+    if draft == "dflash2":
+        return "drafting: a DFlash2 drafter (downloaded with the model)"
+    if pc.get("backend") == "metal" or len(gpus) != 1:
+        return "drafting: the MTP block"
+    if pc.get("backend") == "hip" and hip_unified_memory(gpus[0]):
+        return ("drafting: the MTP block where this PC's memory holds the experts, off where it does not - the first "
+                "speed calibration measures it")
+    return ("drafting: off on this PC (one GPU: GLM-5.3's experts stream from RAM and a drafted window reads more "
+            "of them, so it decodes slower; two GPUs or more draft with the MTP block; MAYA_GLM_MTP_DECODE=1 forces it)")
 
 
 def g53_one_gpu_drafting(cfg: dict) -> bool:
@@ -3001,12 +3109,19 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
     --full-build-output: every line on the screen as it comes, no log."""
     full = S.full_build_output()
     bat = None
+    feats = S.win_simd_features() if WIN and not S.ARM else []
+    if feats and "-S" in conf and not any(str(c).startswith("-DMAYA_WIN_CPU_FEATURES=") for c in conf):
+        # ggml-cpu's AVX2/FMA/AVX-512 from the CPU itself, not from test programs Smart App Control can block
+        conf = list(conf) + ["-DMAYA_WIN_CPU_FEATURES=" + ",".join(feats)]
     if WIN:
         vcvars = vcvars or S.find_vcvars(nvcc=nvcc)
         if vcvars is None:
             return "looking for Visual Studio's C++ compiler (the Build Tools with 'Desktop development with C++')"
         bat = ROOT / bat_name
-        bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\n{cmdline(conf)} || exit /b 3\r\n{cmdline(build)} && exit /b 0'
+        extra, note = S.vcvars_args(vcvars, nvcc)           # (the toolset a CUDA release takes: issue #992)
+        if note:
+            warn(note)
+        bat.write_text(f'@echo off\r\ncall "{vcvars}"{extra} >nul\r\n{cmdline(conf)} || exit /b 3\r\n{cmdline(build)} && exit /b 0'
                        '\r\necho   (the build stopped - trying it once more: it continues where it stopped)\r\n'
                        f'{cmdline(build)} || exit /b 4\r\n', encoding="utf-8")
         env = vs_env(env)
@@ -3041,7 +3156,31 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
                 stopped = None
     finally:
         steps.close(stopped)
+    if feats:
+        try:
+            bdir = Path(conf[conf.index("-B") + 1]) if "-B" in conf else BUILD
+            note = cpu_guard_note(steps.path.read_text(encoding="utf-8", errors="replace"), feats, bdir)
+        except OSError:
+            note = None
+        if note:
+            warn(note)
     return stopped
+
+
+def cpu_guard_note(text: str, feats, build_dir: Path) -> str | None:
+    """One line when a Windows configure's log shows ggml-cpu built below what this CPU has - Smart App Control can
+    block CMake's check programs, and a blocked check reads as "the CPU lacks it" (no error, slower CPU experts) -
+    or shows that cmake/win_cpu_guard.cmake corrected such a result from an earlier configure.  None otherwise."""
+    variants = re.findall(r"Adding CPU backend variant ggml-cpu:\s*(.*)", text)
+    want = "GGML_AVX512" if "avx512" in feats else "GGML_AVX2" if {"avx2", "fma"} <= set(feats) else None
+    if variants and want and want not in variants[-1]:
+        return (f"ggml-cpu was built without {want[5:]} although this CPU has it (Windows Smart App Control may have "
+                f"blocked a build check): the CPU experts run slower - delete {build_dir / 'CMakeCache.txt'} and start "
+                "Maya again")
+    if "Maya CPU guard: corrected" in text:
+        return ("Windows Smart App Control had blocked a build check before; ggml-cpu is now built with " +
+                (want[5:] if want else "the CPU's own instructions"))
+    return None
 
 
 PROBE_CU ="""#include <cmath>
@@ -3087,7 +3226,8 @@ def toolchain_for(archs, nvcc_given: str | None, hc_given: str | None) -> tuple:
                       (["-ccbin", shutil.which(c) or c] if c else [])
                 if vcvars:                             # cl.exe is on PATH only inside Visual Studio's environment
                     bat = Path(t) / "probe.bat"
-                    bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\n{cmdline(cmd)}\r\n', encoding="utf-8")
+                    bat.write_text(f'@echo off\r\ncall "{vcvars}"{S.vcvars_args(vcvars, nv)[0]} >nul\r\n{cmdline(cmd)}\r\n',
+                                   encoding="utf-8")
                     cmd = ["cmd", "/c", str(bat)]
                 if subprocess.run(cmd, capture_output=True, text=True,
                                   env=vs_env() if vcvars else None).returncode == 0:
@@ -3241,7 +3381,7 @@ def compile_engine_metal(llama: Path, src: str, soft=False) -> dict | None:
     return meta
 
 
-ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2")
+ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling")
 
 
 def target_of_exe(exe) -> str | None:
@@ -3391,7 +3531,7 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> None:
     and, for GLM, the AMD GPU's helper program (build-hip/maya-glm-helper).  A build that stops does not stop the setup
     or the start: the model then runs on the AMD GPU alone.  Elsewhere (Windows, no NVIDIA card, a CUDA or Metal
     setup): nothing, not a line.  quiet (a start): a line only when something is compiled."""
-    global BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE
+    global BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE
     if WIN or pc.get("backend") != "hip" or target not in ("maya", "maya-ds4"):
         return
     try:
@@ -3426,9 +3566,10 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> None:
             return
     if not need_cuda:
         return
-    old = (BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE)
+    old = (BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE)
     BUILD, STAMP = cuda_dir, cuda_dir / "MAYA-BUILD.json"
-    EXE, DS4_EXE, MM3_EXE, HY4_EXE = BUILD / "maya", BUILD / "maya-ds4", BUILD / "maya-mm3", BUILD / "maya-hy4"
+    EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE = (
+        BUILD / "maya", BUILD / "maya-ds4", BUILD / "maya-mm3", BUILD / "maya-hy4", BUILD / "maya-ik2", BUILD / "maya-ling")
     try:
         nvcc, hc = toolchain_for(archs, (a.nvcc if a else None) or cuda_meta.get("nvcc"),
                                  (a.host_compiler if a else None) or cuda_meta.get("host_compiler"))
@@ -3441,7 +3582,7 @@ def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> None:
     except SystemExit:
         warn("the NVIDIA card's engine did not compile (the reason is above): the model runs on the AMD GPU alone")
     finally:
-        BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE = old
+        BUILD, STAMP, EXE, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE = old
 
 
 def refresh_mixed_builds(cfg: dict) -> None:
@@ -5195,7 +5336,8 @@ def fetch(url: str, dst: Path, want: str | None) -> None:
 ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-GGUF"),
                      "glm-dsa": ("GLM-5.3", "peasantsmith/GLM-5.3-Maya-GGUF"),
                      "deepseek": ("DeepSeek-V4.1-Flash", "peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF"),
-                     "minimax": ("MiniMax-M3.1-Flash", "peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF")}
+                     "minimax": ("MiniMax-M3.1-Flash", "peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"),
+                     "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
 ABLATE_MAX_BYTES = 1 << 20
 
@@ -5228,6 +5370,16 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     dst = models / ABLATE_DIR / name
     part = dst.with_name(name + ".part")
     why = ""
+    pin = ablate_pin(key, name)
+    if pin is not None:   # (a pinned file - Inkling's, once its manifest names the revision: that revision, its size and sha256)
+        got = _fetch_ablate_file(hf_url(repo, pin[0], ABLATE_DIR, name), dst, part, model, repo, name, pin[1:])
+        if got is True:
+            return dst
+        why = got
+        if dst.is_file() and not ablate_direction_check(dst, model) and sha256_ok(dst, pin[2]):
+            ok(f"refusal ablation: the {name} from an earlier setup ({why})")
+            return dst
+        return None
     # the file sits in the repo's refusal-directions/ folder (at the repo's top the Hub took it for the model and showed
     # its few thousand values as the parameter count); a repo that still has it at the top is read there
     for url in (hf_url(repo, "main", ABLATE_DIR, name), hf_url(repo, "main", "", name)):
@@ -5244,8 +5396,24 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     return None
 
 
-def _fetch_ablate_file(url: str, dst: Path, part: Path, model: str, repo: str, name: str):
-    """One try of fetch_ablate_direction's download: True (checked, in place) or why it failed."""
+def ablate_pin(key: str, name: str):
+    """(revision, size, sha256) of a direction file the model's manifest pins (tools/ik2/download.json's "ablate"),
+    or None: no entry, or its revision / sha256 still a PLACEHOLDER (the file is not uploaded yet: the repo's main,
+    checked by its shape alone, as every other model's)."""
+    if key != "ik2":
+        return None
+    ent = read_json(IK2_MANIFEST).get("ablate") or {}
+    f = (ent.get("files") or {}).get(name)
+    rev = ent.get("revision")
+    if not (isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}", rev) and isinstance(f, list) and len(f) == 2 and
+            isinstance(f[0], int) and isinstance(f[1], str) and re.fullmatch(r"[0-9a-f]{64}", f[1])):
+        return None
+    return rev, f[0], f[1]
+
+
+def _fetch_ablate_file(url: str, dst: Path, part: Path, model: str, repo: str, name: str, pin=None):
+    """One try of fetch_ablate_direction's download: True (checked, in place) or why it failed.  pin: (size, sha256)
+    the file must have."""
     why = ""
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -5268,6 +5436,8 @@ def _fetch_ablate_file(url: str, dst: Path, part: Path, model: str, repo: str, n
                 why = str(e)
         if not why:
             why = ablate_direction_check(part, model)
+            if not why and pin is not None and (part.stat().st_size != pin[0] or not sha256_ok(part, pin[1])):
+                why = "not the pinned file (size or sha256)"
             if not why:
                 os.replace(part, dst)
                 ok(f"refusal ablation: {name} from https://huggingface.co/{repo} (off until you switch it on: the "
@@ -5338,6 +5508,50 @@ def ablate_step(cfg_path: Path, key: str, models: Path, a=None) -> None:
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
 
 
+VISION_BUILD_TIME = "1 to 6 minutes, up to about 10 minutes on a small PC"   # (measured clean installs; the engine: 1.5-4)
+
+
+def vision_build_backend(build: Path) -> str | None:
+    """"hip", "cuda" or "cpu" (Metal / CPU only) - which backend a picture-reader build folder was configured for (its
+    CMakeCache.txt), None when it has no configuration."""
+    try:
+        cache = (build / "CMakeCache.txt").read_text(errors="replace")
+    except OSError:
+        return None
+    if re.search(r"^MAYA_VISION_HIP:BOOL=ON\s*$", cache, re.M):
+        return "hip"
+    if re.search(r"^MAYA_VISION_CUDA:BOOL=ON\s*$", cache, re.M):
+        return "cuda"
+    return "cpu"
+
+
+def vision_build_for(backend: str) -> None:
+    """One install folder set up with --backend hip and then --backend cuda (or back): build-vision keeps its CMake
+    cache, whose compilers, generator and MAYA_VISION_HIP / _CUDA switches belong to the other backend - the configure
+    stopped at "MAYA_VISION_CUDA and MAYA_VISION_HIP are mutually exclusive" and the model read text only.  The old
+    folder is set aside as build-vision-<its backend> (the one set aside before for this backend comes back), so
+    each backend keeps its own build and nothing is deleted."""
+    old = vision_build_backend(VBUILD)
+    if old is None or old == backend:
+        return
+    aside = VBUILD.with_name(f"{VBUILD.name}-{old}")
+    back = VBUILD.with_name(f"{VBUILD.name}-{backend}")
+    try:
+        n = 1
+        while aside.exists():                          # (one set aside before: this one gets a number, nothing is deleted)
+            n += 1
+            aside = VBUILD.with_name(f"{VBUILD.name}-{old}-{n}")
+        VBUILD.rename(aside)
+        if back.exists() and vision_build_backend(back) == backend:
+            back.rename(VBUILD)
+    except OSError as e:
+        warn(f"the picture reader's build folder of the {old} backend could not be set aside ({e}): "
+             f"build-vision is configured again")
+        return
+    say(f"  The picture reader was built for {old} before: its folder is kept as {aside.name}, this one is built "
+        f"fresh for {backend}.")
+
+
 def compile_vision(pc, meta, llama: Path, src: str) -> bool:
     """maya-vision: llama.cpp's mtmd at the pinned commit with GLM-5.3-Flash's and Inkling 2's vision towers added
     (tools/vision/glm5next_patch.py, inkling2v_patch.py, idempotent), for the same GPUs and toolkit as the engine."""
@@ -5346,6 +5560,7 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
         return False
     run([sys.executable, str(ROOT / "tools" / "vision" / "glm5next_patch.py"), str(llama)])
     run([sys.executable, str(ROOT / "tools" / "vision" / "inkling2v_patch.py"), str(llama)])
+    vision_build_for("hip" if pc.get("backend") == "hip" else "cpu" if pc.get("backend") == "metal" else "cuda")
     gen = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$", (VBUILD / "CMakeCache.txt").read_text(errors="replace"), re.M) \
         if (VBUILD / "CMakeCache.txt").exists() else None
     ninja = venv_tool("ninja") or shutil.which("ninja")
@@ -5359,7 +5574,7 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
     hip = pc.get("backend") == "hip"
     env = vcvars = bindir = None
     if hip:
-        conf += ["-DMAYA_VISION_HIP=ON",
+        conf += ["-DMAYA_VISION_HIP=ON", "-DMAYA_VISION_CUDA=OFF",
                  "-DMAYA_VISION_HIP_TARGETS=" + ";".join(str(x) for x in archs),
                  "-DAMDGPU_TARGETS=" + ";".join(str(x) for x in archs),
                  "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(str(x) for x in archs)]
@@ -5375,7 +5590,7 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
         if S.ARM and S.arm_cpu_arch():
             conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     elif not metal:                                    # (macOS: ggml builds its Metal backend by default, no CUDA)
-        conf += ["-DMAYA_VISION_CUDA=ON",
+        conf += ["-DMAYA_VISION_CUDA=ON", "-DMAYA_VISION_HIP=OFF",
                  "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
                  f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
                  *toolkit_root_defs(meta.get('nvcc') or pc['nvcc'])]
@@ -5385,7 +5600,7 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
         conf.append(f"-DCMAKE_CUDA_HOST_COMPILER={shutil.which(meta['host_compiler']) or meta['host_compiler']}")
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
     say("  Compiling the vision encoder (llama.cpp's image library with ggml's " +
-        ("Metal backend: a minute or two" if metal else ("HIP" if hip else "CUDA") + " kernels: a few minutes") +
+        ("Metal backend: a minute or two" if metal else ("HIP" if hip else "CUDA") + " kernels: " + VISION_BUILD_TIME) +
         ", once) ...")
     def steps(more=()) -> bool:
         return not cmake_steps(conf + list(more), [cmake, "--build", str(VBUILD), "--target", "maya-vision", "-j",
@@ -5621,6 +5836,16 @@ def glm_setup_config_path(pc: dict, quant: str, linked_files: dict | None = None
     return glm_config_path(pc, linked_files["folder"].name)
 
 
+def keep_thinking_budget(cfg: dict, old: dict) -> None:
+    """A setup again: the thinking budget the config before had stays, with the mark that the user set it (the
+    dashboard's field: installer.thinking_budget_set).  `cfg` has its installer record by now."""
+    if (old or {}).get("thinking_budget") is None:
+        return
+    cfg["thinking_budget"] = old["thinking_budget"]
+    if (old.get("installer") or {}).get("thinking_budget_set"):
+        cfg.setdefault("installer", {})["thinking_budget_set"] = True
+
+
 def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vision: dict | None,
                  choice: tuple | None = None, dflash: Path | None = None, gguf: Path | None = None,
                  *, linked_files: dict | None = None) -> Path:
@@ -5708,11 +5933,17 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         env = {**hip_env, **env}
     cfg_path = glm_setup_config_path(pc, quant, linked_files)
     old_cfg = read_json(cfg_path)
+    same_service = same_cuda_flash_service(old_cfg, cfg)
     # the config before's own variables (set by hand, on the Models page or with --env then) stay, as the DeepSeek,
     # MiniMax, Hy4-Flash and Qwen setups keep them - a GLM setup again dropped them (#1066); the ones this setup works
     # out (the AMD settings, written or left out by the GPUs chosen now) and the tuning's are its own, and an --env
     # given now wins
     own = set(GLM_SETUP_ENV) | set(CAL.KEYS)
+    old_env = old_cfg.get("env") or {}
+    if same_service:
+        own.discard("MAYA_GLM_RAM_HEADROOM_GB")          # CUDA sets no default for this host-memory budget
+        if glm_split_fits(old_env.get("MAYA_GLM_SPLIT"), len(cfg["gpu"])):
+            own.discard("MAYA_GLM_SPLIT")               # GLM reads this before --layer-split
     if linked_files is not None:
         # The selected local drafter replaces the previous setup's companion and disable switch.
         # Explicit --env values given now still win; an absent file uses the embedded MTP.
@@ -5740,12 +5971,29 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         cfg["args"] += ["--expert-profile", str(PROFILE)]
     if cfg_path.exists():
         old = old_cfg.get("args") or []
-        # (GLM-5.3 without KV streaming: an older config's --kv-streaming on / --kv-resident is not kept - with them a
-        #  context above the window does not start)
-        kv_kept = () if dsa and not G53.KV_STREAMING else ("--kv-streaming", "--kv-resident")
+        # (GLM-5.3: KV streaming is opt-in - a config that has --kv-streaming on / --kv-resident, set by hand or on the
+        #  Models page, keeps them (G53.kv_streaming_taken); with that gate closed they are not kept)
+        kv_kept = () if dsa and not G53.kv_streaming_taken() else ("--kv-streaming", "--kv-resident")
         kept = keep_args(old, cfg["args"],
                          ("--expert-cache", "--vram-reserve-mib", "--vram-reserve-later-mib", "--prefill",
                           "--parallel", "--expert-profile-save", "--expert-profile-save-every") + kv_kept)
+        if same_service:
+            # The server gives native argv priority over its top-level layer_split field.
+            arg_split = "--layer-split" in old
+            split = flag_value(old, "--layer-split") if arg_split else old_cfg.get("layer_split")
+            if glm_split_fits(split, len(cfg["gpu"])):
+                if arg_split:
+                    kept += keep_args(old, cfg["args"], ("--layer-split",))
+                else:
+                    cfg["layer_split"] = split
+                    kept.append(f"layer_split {split}")
+            if "--glm-ram-resident" in old and "MAYA_GLM_RAM_RESIDENT" not in forced:
+                cfg["args"].append("--glm-ram-resident")
+                kept.append("--glm-ram-resident")
+            old_draft = flag_value(old, "--dflash") or old_env.get("MAYA_GLM_DFLASH")
+            new_draft = flag_value(cfg["args"], "--dflash") or env.get("MAYA_GLM_DFLASH")
+            if old_draft == new_draft:
+                kept += keep_args(old, cfg["args"], ("--spec", "--spec-min-p"))
         kept += keep_profile(old, cfg["args"])
         if kept:
             ok("kept from the config before: " + ", ".join(kept))
@@ -5792,6 +6040,10 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
            (": " + ", ".join(f"{k}={v}" for k, v in cal["settings"].items()) if cal.get("settings") else ""))
         if cal.get("context"):
             ok(f"(tuned at context {cal['context']}: {ME} --calibrate tunes this context too)")
+    elif same_service and CAL.THREADS_ENV not in forced:
+        mask = old_env.get("MAYA_GLM_POOL_CPUS")
+        if mask and mask == env.get("MAYA_GLM_POOL_CPUS") and CAL.THREADS_ENV in old_env:
+            cfg.setdefault("env", {})[CAL.THREADS_ENV] = old_env[CAL.THREADS_ENV]
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
@@ -5863,6 +6115,33 @@ def keep_args(old: list, new: list, flags: tuple) -> list:
     return kept
 
 
+def same_cuda_flash_service(old: dict, cfg: dict) -> bool:
+    """A Flash CUDA config for the same pack and ordered devices, including older config GPU formats."""
+    if (cfg.get("model_name") != MODEL_NAME or old.get("model_name") != MODEL_NAME or
+            (cfg.get("backend") or "cuda") != "cuda" or (old.get("backend") or "cuda") != "cuda" or
+            flag_value(old.get("args") or [], "--glm-pack") != flag_value(cfg["args"], "--glm-pack")):
+        return False
+    import serve.server as SV                          # (the server's own reading of a config's GPUs)
+    try:
+        return bool(cfg["gpu"]) and SV.gpu_list(old) == cfg["gpu"]
+    except (ValueError, TypeError):
+        return False
+
+
+def glm_split_fits(split, gpu_count: int) -> bool:
+    """GLM Flash takes auto, 0 (one GPU), or a rising boundary for each additional device used."""
+    value = str(split)
+    if value in ("auto", "0"):
+        return True
+    if not re.fullmatch(r" *[0-9]+ *(?:, *[0-9]+ *)*,?", value):
+        return False
+    try:
+        cuts = [int(i) for i in value.rstrip(",").split(",")]
+    except ValueError:
+        return False
+    return len(cuts) < gpu_count and cuts[0] >= 1 and cuts == sorted(set(cuts))
+
+
 def flag_value(args: list, flag: str):
     """The value after `flag` in an argument list, or None."""
     return args[args.index(flag) + 1] if flag in args[:-1] else None
@@ -5915,6 +6194,8 @@ def add_profile(cfg: dict) -> bool:
     would write it: an update restarts the installed config without setting up again.  Not a pruned model's (its
     experts are not the profile's).  True when `cfg` changed."""
     args = cfg.get("args")
+    if config_family(cfg) != "glm":                    # (maya-ling's config names its GGUF with --gguf too)
+        return False
     if (not isinstance(args, list) or not any(f in args[:-1] for f in ("--glm-pack", "--gguf"))
             or "--expert-profile" in args or not PROFILE.exists()):
         return False
@@ -6125,7 +6406,7 @@ def busy_gpus(cfg: dict) -> list:
 DISPLAY_MIB = 1536
 
 # Maya's engines as the GPU's process list names them (and the names they had before the rename)
-ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-glm-helper", "strata", "strata-ds4")
+ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-glm-helper", "strata", "strata-ds4")
 
 
 def maya_engines_on(cfg: dict) -> list:
@@ -6194,11 +6475,14 @@ def calibrate_config(cfg_path: Path) -> bool:
     if config_family(cfg) == "qwen":      # (the Qwen path sizes its CPU pool and its prompt chunks itself; what can be
         #  measured is its drafter)
         return bool(qwen_draft_calibration(cfg_path) is not None)
+    if config_family(cfg) == "ling":
+        return reset_ling_calibration(cfg)
     if config_family(cfg) == "hy4":       # (maya-hy4 sizes its CPU lane and its expert pool by this PC at every start)
         ok(f"{HY4}: nothing to tune - its engine sizes its CPU lane and its expert pool by this PC at every start")
         return True
     if config_family(cfg) == "ik2":       # (maya-ik2: every expert in VRAM)
-        ok(f"{IK2_SHOWN}: nothing to tune - every expert sits in VRAM")
+        ok(f"{IK2_SHOWN}: nothing to tune - every expert sits in VRAM" if Q.is_ik2_mini(cfg) else
+           f"{IK2_SMALL_SHOWN}: nothing to tune - its engine places the experts (VRAM, RAM) at every start")
         return True
     if cfg.get("backend") == "hip":
         warn("the tuning measures the CUDA engine's CPU lane (NVIDIA GPUs): the HIP port keeps its own settings")
@@ -6688,10 +6972,10 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
         args = cfg.get("args") or []
         if "--drafting" in args[:-1] and args[args.index("--drafting") + 1] == "auto":
             ik2_draft_forget()
-            ok(f"{IK2_SHOWN}: its drafting is measured again at the next start (the engine times no drafting, the "
+            ok(f"{ik2_cfg_shown(cfg)}: its drafting is measured again at the next start (the engine times no drafting, the "
                "prompt lookup and the drafter once, before its first answer)")
             return True
-        ok(f"{IK2_SHOWN}: no speed calibration - drafting is set by hand (--drafting on|off); {ME} --setup "
+        ok(f"{ik2_cfg_shown(cfg)}: no speed calibration - drafting is set by hand (--drafting on|off); {ME} --setup "
            "--drafting measure lets the engine measure it")
         return False
     if config_family(cfg) == "hy4":
@@ -7469,7 +7753,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     """The dashboard's server for an installed config: (its command, its environment, what the setup's screen shows of
     it).  The engine is compiled again first when its source changed (an update)."""
     cfg = read_json(cfg_path)
-    check_parallel(a, config_family(cfg))
+    check_parallel(a, config_family(cfg), cfg)
     rename_programs()
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs, and the settings as MAYA_*)
     try:
@@ -7489,10 +7773,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     ds4 = config_family(cfg) == "deepseek"
     metal = cfg.get("backend") == "metal"
     ik2 = config_family(cfg) == "ik2"                  # (maya-ik2 reads its GGUF itself: --model, no pack)
-    flag = ("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 else "--pack"   # (maya-ds4 and maya-mm3: --pack)
+    ling = config_family(cfg) == "ling"                # (maya-ling too: --gguf, the file or its first shard)
+    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 else
+            "--gguf" if ling else "--pack")            # (maya-ds4 and maya-mm3: --pack)
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 else "the pack"),
+                    (pack, "the model's GGUF file" if metal or ik2 or ling else "the pack"),
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
@@ -7603,13 +7889,14 @@ def server_command(cfg_path: Path, a) -> tuple:
             for line in hy4_first_start_said(cfg):
                 say("  " + line)
     elif config_family(cfg) == "ik2":
-        if (cfg.get("env") or {}).get("IK2_HOST") == "mmap":
-            say("  Experts are cached in VRAM and read from the GGUF on demand. The first answers can be slow.")
+        if Q.is_ik2_mini(cfg):
+            say(f"  {IK2_SHOWN}: loading takes a few seconds to a minute (every expert is")
+            say("  copied into VRAM); one answer at a time" + (", pictures read by the image encoder when one arrives."
+                                                              if cfg.get("vision") else ", text only."))
         else:
-            model = IK2_SHOWN if Q.is_ik2_mini(cfg) else "Inkling 2 Small"
-            say(f"  {model} is an experimental preview.")
-        say("  One answer at a time" + (", pictures read by the image encoder when one arrives."
-                                        if cfg.get("vision") else ", text only."))
+            say(f"  {IK2_SMALL_SHOWN}: loading takes about a minute (its 134 GB of experts are read into VRAM and")
+            say("  pinned RAM); one answer at a time" + (", pictures read by the image encoder when one arrives."
+                                                        if cfg.get("vision") else ", text only."))
     elif config_family(cfg) == "qwen":
         say("  Loading takes a few minutes: the engine places the most-used experts in VRAM, the next ones in RAM as far")
         say("  as the free RAM goes (MAYA_EXPERT_RAM_GB caps it) and reads the rest from the SSD when they are routed.")
@@ -7761,7 +8048,7 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           r"^ds4: (?!copying experts |experts \d+ / |loading \d)|^ds4 (?:slots|cache):|^maya-ds4:|"
                           r"^(?:prompt|decode): \d+ tokens in |^decode per token:|^decode (?:reads|left out)|^dspark|"
                           # maya-mm3's: where the model went (its --serve start) and each answer's prompt / decode speed
-                          r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4(?:-full)?:|"
+                          r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4(?:-full)?:|^maya-ling:|^ling |"
                           # the Monitor's GPU readings: a reading that failed, a reader that stopped and why
                           r"^\[maya\] (?:a GPU reading failed|the GPU readings)",
                           re.I)
@@ -7972,7 +8259,7 @@ def bench_exe(cfg: dict) -> Path:
     """Which engine binary a HIP config's --bench should relaunch - config_family(cfg)'s target, through the same
     exe_for_target every build step uses, so this can't drift out of sync with either."""
     return exe_for_target({"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4-full" if setup_family(cfg) == "hy4_full" else "maya-hy4",
-                           "ik2": "maya-ik2"}.get(config_family(cfg), "maya"))
+                           "ik2": "maya-ik2", "ling": "maya-ling"}.get(config_family(cfg), "maya"))
 
 
 
@@ -8000,6 +8287,14 @@ def bench_chat(family: str, tokenizer_dir: Path):
         tpl = ChatTemplate(path if path.exists() else ROOT / "tools" / "ik2" / "chat_template.jinja")
         return lambda q: tpl.render([{"role": "user", "content": q}], reasoning_effort="none",
                                     enable_thinking=False) + "<|message_model|><|content_text|>"
+    if family == "ling":       # (Ling-3.2-air: its verbatim chat template with thinking off)
+        from serve.frontend import ChatTemplate
+        path = Path(tokenizer_dir) / "chat_template.jinja"
+        tpl_p = path if path.exists() else ROOT / "tools" / "ling" / "chat_template.jinja"
+        if tpl_p.exists():
+            tpl = ChatTemplate(tpl_p)
+            return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
+        return "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>{}<|role_end|><role>ASSISTANT</role>\n<think></think>".format
     if family == "qwen":       # (Qwen's turns, the think block closed: the answer itself)
         return "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".format
     return "[gMASK]<sop><|user|>\n{}<|assistant|>\n</think>".format
@@ -8015,7 +8310,7 @@ def bench_model_name(cfg: dict) -> str:
     q = (cfg.get("installer") or {}).get("quant")
     if not q:
         a = [str(x) for x in cfg.get("args") or []]
-        for k in ("--glm-pack", "--pack", "--model"):
+        for k in ("--glm-pack", "--pack", "--model", "--gguf"):
             if k in a[:-1]:
                 p = Path(a[a.index(k) + 1])
                 q = (p.parent.name if p.name in ("pack", "maya-hy4", "maya-ik2") or p.suffix == ".gguf" else p.name)
@@ -8118,10 +8413,13 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         base = {"machine": socket.gethostname().split(".")[0], "gpus": gpu_text, "driver": driver,
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
         choices = MB.choice_files(ROOT, cfg) if tokens_file else {}   # (the saved per-PC choices this run starts from)
+        MB.clean_kept_logs(ROOT)                 # (each round's engine log is kept in .bench-logs: this run's only)
+        info = (args, cfg.get("env") or {}, config_family(cfg))
         if not compare:
             before = MB.learned_listing(ROOT, cfg)
             run = MB.run_session(here, chats, prompts, warm, "", say,
-                                 MB.SMOKE_TOKENS if smoke else MB.DECODE_TOKENS)
+                                 MB.SMOKE_TOKENS if smoke else MB.DECODE_TOKENS,
+                                 keep=ROOT / MB.KEEP_DIR / "this-r1.log", drafting_info=info)
             runs = {"this": [run]}
             res = MB.summarize([run], prompts)
             drafting = MB.drafting_choice(args, cfg.get("env") or {}, run["engine_lines"], res["answers"],
@@ -8135,6 +8433,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                        note="; ".join(x for x in ("first start: rough" if new else "",
                                                   "prompt reuse seen" if run["reused"] else "") if x))
             lines = bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, [run], t_quiet, t_all)
+            lines.insert(len(lines) - 1, "layout: " + MB.layout_line(run["facts"]) +
+                         (f" (engine log kept: {run['log_kept']})" if run["log_kept"] else ""))
             records = [MB.record_line(rec)]
             if smoke and any(a["produced"] == 0 for a in run["answers"]):
                 fail("the model answered nothing (0 tokens) in the smoke run",
@@ -8199,7 +8499,8 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
 def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
                   t_quiet, t_all, SV):
     """--bench --compare: this build and another on the same model files, config and learned files, alternated
-    (this, other, this, other ...), each round one engine session; exactness first, then the medians."""
+    (this, other | other, this | ...: MB.round_order), each round one engine session per build; exactness first, then
+    the medians."""
     other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say)
     ocfg = MB.map_cfg(cfg, ROOT, other)
     if not Path(ocfg["exe"]).exists():
@@ -8231,11 +8532,13 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                 say(f"  the other build's CPU-lane timing set to this build's ({n} line(s))")
                 learned.prime_keep(other)
         for r in range(rounds):
-            for side in ("this", "other"):
+            for side in MB.round_order(r):      # (the build that opens a round alternates: the opener runs slower)
                 learned.restore(other if side == "other" else None)
                 say(f"  round {r + 1} of {rounds}: {side} build")
                 runs[side].append(MB.run_session(here if side == "this" else there, chats, prompts, warm,
-                                                 f"[{side}] ", say))
+                                                 f"[{side}] ", say,
+                                                 keep=ROOT / MB.KEEP_DIR / f"{side}-r{r + 1}.log",
+                                                 drafting_info=(args, cfg.get("env") or {}, config_family(cfg))))
                 if r == 0 and side == "this":
                     learned = learned.adopt(cfg)  # (learned at a first start: kept, so no later round learns again)
     finally:
@@ -8255,6 +8558,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
         lines += [f"{side} build {names[side]}: {root}"] + [
             "  " + x for x in bench_text(ver, cfg_path, cfg, ctx, gpu_text, res[side], drafting, runs[side],
                                          t_quiet, t_all)[2:]]
+        lines += [f"  start {i + 1} layout: " + MB.layout_line(r["facts"]) for i, r in enumerate(runs[side])]
     lines.append("exactness (greedy tokens of every bench request, this vs other, every pairing of rounds): " +
                  verdict + ("" if not exact else " - " + "; ".join(exact)))
     for side, d in again.items():
@@ -8262,6 +8566,8 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     if any(again.values()):
         lines.append("  (a build that differs from itself between starts: this engine is not repeatable start to "
                      "start on this PC, so a difference between the builds is not proof of an answer change)")
+    if exact or any(again.values()):             # (tokens differ: which start's engine log states something different)
+        lines += ["the starts' engine logs, compared (facts the logs state about placement and speed):"] +             MB.layout_report(runs)
     lines.append(f"wall time all: {time.time() - t_all:.0f} s (quiet check {t_quiet:.0f} s)")
     records.append(MB.compare_line(res["other"], res["this"], names["other"], names["this"], verdict))
     return lines, records, runs
@@ -8409,7 +8715,7 @@ def _set_up(a, prev: dict) -> Path | None:
     config of the setup before (its answers are the defaults).  The model comes first: GLM-5.3-Flash or DeepSeek-V4.1-
     Flash-1017 (set_up_ds4), each then with the answers of its own setup before."""
     family = choose_family(a, prev)
-    S.model_named(FAMILY_TITLE[family])
+    S.model_named(FAMILY_TITLE.get(family, Q.MODEL.get(family, family)))
     check_parallel(a, family)
     if setup_family(prev) != family:
         prev = next((c for c in map(read_json, configs()) if setup_family(c) == family and
@@ -8428,6 +8734,8 @@ def _set_up(a, prev: dict) -> Path | None:
         return set_up_ik2(a, prev)
     if family == "ik2_small":
         return set_up_ik2_small(a, prev)
+    if family == "ling":
+        return set_up_ling(a, prev)
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
@@ -8457,7 +8765,10 @@ def _set_up(a, prev: dict) -> Path | None:
     else:
         ok(f"model: {choice[1]} (yours)")
     if g53_choice(choice):                             # GLM-5.3 (744B): the contexts its cache fits on these GPUs
-        plan = g53_cache_plan(a, pc, choice, **({"linked_files": linked} if linked is not None else {}))
+        plan = g53_cache_plan(a, pc, choice, linked_files=linked)           # (as the config will run: write_config's)
+        # (dense weights that cannot fit these GPUs' VRAM: said here, before the tools, the build and the download -
+        # #1169; --force-fit goes on)
+        g53_fit_gate(a, pc, choice[1] if choice[0] == "download" else quant_of(Path(choice[1])), plan["reserve_mib"])
         contexts = g53_contexts(pc, **plan)
         # (a unified-memory APU: the largest context that keeps the whole model in memory - --context still wins)
         rec, line = g53_apu_context(pc, plan, choice[1] if choice[0] == "download" else quant_of(Path(choice[1])),
@@ -9602,6 +9913,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
                f": {ds4_tuned(new)}")
             if cal.get("context"):
                 ok(f"(tuned at context {cal['context']}: {ME} --calibrate tunes this context too)")
+    keep_thinking_budget(cfg, old)                     # (a setup again keeps the budget the user set)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
@@ -10271,6 +10583,7 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         cfg["installer"].update(gguf=str(linked_files["model"]),
                                  local_drafter=str(linked_files["drafter"]) if linked_files.get("drafter") else None,
                                  local_vision=str(linked_files["vision"]) if linked_files.get("vision") else None)
+    keep_thinking_budget(cfg, old)                     # (a setup again keeps the budget the user set)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
@@ -11299,9 +11612,23 @@ def hy4_vision_entry(quant: str = HY4_Q4) -> dict | None:
             "download_gb": size / 1e9, "name": name}
 
 
+HY4_PROJECTOR = "hy_v4_flash"     # (clip.projector_type of Hy4's vision tower: tools/hy4/pack_gguf.py's ARCH)
+
+
+def gguf_projector(path: Path) -> str:
+    """An mmproj GGUF's clip.projector_type ("" when it is not a readable GGUF or has none).  Only the header is read."""
+    import struct
+    from gguf_reader import GGUFFile
+    try:
+        return str(GGUFFile(path).metadata.get("clip.projector_type") or "")
+    except (OSError, ValueError, KeyError, struct.error):
+        return ""
+
+
 def hy4_vision_file(d: Path, quant: str = HY4_Q4) -> Path | None:
     """The vision tower's mmproj file in a set's folder: the table's for the set, else the folder's one mmproj*.gguf
-    (a size's own from the repo, --model-dir) - or None."""
+    of Hy4's projector (a size's own from the repo, --model-dir) - or None.  Another model's mmproj in a shared
+    --model-dir (Inkling's, Ling's) is not taken (#1264)."""
     v = hy4_vision_entry(quant)
     if v and (d / v["name"]).is_file():
         return d / v["name"]
@@ -11309,6 +11636,7 @@ def hy4_vision_file(d: Path, quant: str = HY4_Q4) -> Path | None:
         found = sorted(p for p in d.glob("*.gguf") if "mmproj" in p.name.lower())
     except OSError:
         found = []
+    found = [p for p in found if gguf_projector(p) == HY4_PROJECTOR]
     return found[0] if len(found) == 1 else None
 
 
@@ -11676,6 +12004,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    keep_thinking_budget(cfg, old)                     # (a setup again keeps the budget the user set)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
@@ -12624,29 +12953,70 @@ def set_up_qwen(a, prev: dict) -> Path | None:
 
 
 # ------------------------------------------------------------------------------------------------ Inkling-2-Mini
-def ik2_entry() -> dict:
-    """Inkling-2-Mini's download (tools/ik2/download.json: unsloth's UD-Q4_K_XL) as a MODELS entry (offer_download's
-    form)."""
+def ik2_entry(key: str | None = None) -> dict:
+    """Inkling-2-Mini's download as a MODELS entry (offer_download's form): tools/ik2/download.json's file set `key`
+    (maya_quants.IK2_QUANT, Maya's Maya-L, the table's top - the default; maya_quants.IK2_UNSLOTH, unsloth's
+    UD-Q4_K_XL, under its "earlier")."""
     man = read_json(IK2_MANIFEST)
+    key = key or Q.IK2_QUANT
+    small = Q.ik2_small_key(key)                       # (Inkling-2-Small's file set: the table's "small")
+    if small:
+        man = man.get("small") or {}
+    elif key != man.get("quant", Q.IK2_QUANT):
+        man = (man.get("earlier") or {}).get(key) or {}
     if not man.get("files") or not man.get("revision") or man.get("gguf") not in (man.get("files") or {}):
         fail(f"{IK2_MANIFEST} is missing or damaged", "restore it (git checkout tools/ik2/download.json)")
     src = man.get("sources") or {}
-    return {"about": f"{IK2_SHOWN} in unsloth's GGUF ({man.get('about', 'UD-Q4_K_XL')}); "
+    whose = f"the GGUF {man['repo']}" if small else "Maya's GGUF" if key == Q.IK2_QUANT else "unsloth's GGUF"
+    return {"about": f"{IK2_SMALL_SHOWN if small else IK2_SHOWN} in {whose} ({man.get('about', key)}); "
                      f"{man.get('license', 'Apache 2.0')}",
             "format": "ik2-gguf", "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
             "sources": {k: (v["repo"], v["revision"]) for k, v in src.items()},
             "source_folders": {k: v.get("folder", "") for k, v in src.items()},
-            "gguf": man["gguf"],
+            "gguf": man["gguf"], "quant": key, "whose": whose,
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
 
 
-def ik2_about() -> str:
-    """The setup's model row for Inkling-2-Mini."""
-    files = read_json(IK2_MANIFEST).get("files") or {}   # (damaged: the setup says so when it is picked)
+def ik2_quant_pick(a, d: Path, prev: dict) -> str:
+    """The file set the setup uses: the one --model names (inkling-2-mini-maya-l / inkling-2-mini-ud-q4_k_xl); else
+    the one the config before ran (a setup again keeps unsloth's UD-Q4_K_XL where it was set up so - nothing
+    downloaded again); else unsloth's GGUF where its whole file is already in the model's folder and Maya's is not;
+    else Maya's Maya-L (Q.IK2_QUANT)."""
+    asked = getattr(a, "ik2_quant", None)
+    if asked:
+        return asked
+    if config_family(prev) == "ik2" and (prev.get("installer") or {}).get("ik2_quant"):
+        was = Q.config_key(prev)
+        if was in (Q.IK2_QUANT, Q.IK2_UNSLOTH):       # (Inkling-2-Small's comes named: --model or the picker)
+            return was
+    if ik2_whole(ik2_entry(), d):
+        return Q.IK2_QUANT
+    return Q.IK2_UNSLOTH if ik2_whole(ik2_entry(Q.IK2_UNSLOTH), d) else Q.IK2_QUANT
+
+
+def ik2_whole(m: dict, d: Path) -> bool:
+    """Whether the file set m's GGUF is whole in d (its published size)."""
+    f = d / m["gguf"]
+    return f.is_file() and file_incomplete(m, f) is None
+
+
+def ik2_about(small: bool = False) -> str:
+    """The setup's model row for Inkling-2-Mini (small: Inkling-2-Small's)."""
+    files = ik2_man(small).get("files") or {}          # (damaged: the setup says so when it is picked)
+    if small:
+        gb = f"{sum(v[0] for v in files.values()) / 1e9:.0f} GB" if files else "about 150 GB"
+        return ("thinkingmachines' Inkling-2-Small (594B, ~17B active: 8 of 384 experts a token) on the engine "
+                f"Inkling 2 Mini runs on, in its IQ2_XXS-mix GGUF ({gb}); about 150 GB of VRAM and RAM together: "
+                "NVIDIA V100 / RTX 20 and newer with 12 GB or more on one or more GPUs (the experts that do not fit "
+                "in VRAM stay in RAM), AMD RDNA 3 / 3.5 / 4 from 12 GB the same way, or a Ryzen AI Max (Gorgon "
+                "Halo) with 192 GB (every expert in its memory); Linux (one NVIDIA GPU on Windows); tool calls, its "
+                "thinking levels, up to a 1M context, its own MTP drafter (3.4 GB, measured once on this PC, the "
+                "same answers)" + (", pictures (its vision tower, 0.7 GB)" if ik2_vision_model(True) else "") +
+                "; one answer at a time.")
     gb = f"{sum(v[0] for v in files.values()) / 1e9:.0f} GB" if files else "about 18 GB"
-    return ("An EXPERIMENTAL PREVIEW: thinkingmachines' Inkling-2-Mini (26B, a looped model: 8 of 128 experts a token) "
-            f"on its own engine, in unsloth's UD-Q4_K_XL GGUF ({gb}); NVIDIA V100 / "
+    return ("thinkingmachines' Inkling-2-Mini (26B, a looped model: 8 of 128 experts a token) "
+            f"on its own engine, in Maya's GGUF, Maya-L ({gb}); NVIDIA V100 / "
             "RTX 20 and newer with 8 GB or more (experts that do not fit in VRAM stay in RAM: about 13 GB of RAM with an 8 GB card), or "
             "AMD RDNA 3 / 3.5 / 4 with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU "
             "with 24 GB (every expert in memory); Linux only; tool calls, "
@@ -12660,25 +13030,27 @@ def ik2_dir(a, models: Path, prev: dict) -> Path:
     if a.model_dir:
         return Path(a.model_dir).expanduser().resolve()
     d = (prev.get("installer") or {}).get("model_dir")
-    if d and Path(d).is_dir() and config_family(prev) == "ik2":
+    small = ik2_small(a)                               # (Inkling-2-Small: its own folder, never Mini's)
+    if d and Path(d).is_dir() and config_family(prev) == "ik2" and Q.is_ik2_mini(prev) != small:
         return Path(d)
-    return models / IK2
+    return models / (IK2_SMALL if small else IK2)
 
 
 def ik2_model_step(a, d: Path, models: Path) -> Path | None:
     """The model's GGUF in d, downloaded when it is not there, then checked against its published sha256; None when
     it was not downloaded."""
-    step(5, f"the model ({Q.shown('ik2', Q.IK2_QUANT)})")
-    m = ik2_entry()
-    files = [d / m["gguf"]]
+    key = getattr(a, "ik2_quant", None) or Q.IK2_QUANT   # (ik2_quant_pick's)
+    step(5, f"the model ({Q.shown('ik2', key)})")
+    m = ik2_entry(key)
+    files = [d / m["gguf"]] + [d / n for n in m["files"] if n != m["gguf"]]   # (the first shard first; Small: 4)
     missing = [f for f in files if file_incomplete(m, f)]
-    if missing and not offer_download(a, Q.shown("ik2", Q.IK2_QUANT, m["download_gb"]), d, files, m):
+    if missing and not offer_download(a, Q.shown("ik2", key, m["download_gb"]), d, files, m):
         return None
     for f in files:                                    # (a file that was already there: checked once, then remembered)
         if not sha256_checked(f, m["sha256"][f.name]):
             fail(f"{f.name}: the sha256 does not match the published one - still being downloaded, or damaged",
                  f"let the download finish, or delete the file and run {ME} --download-model")
-    ok(f"{Q.shown('ik2', Q.IK2_QUANT)}: {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
+    ok(f"{Q.shown('ik2', key)}: {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
     if rotational(d):
         warn(f"{d} is on a spinning hard disk: every start copies the whole model from it into VRAM - an NVMe SSD "
              "starts it in seconds (--models-dir)")
@@ -12713,51 +13085,53 @@ def ik2_tokenizer_step(a, d: Path, gguf: Path) -> Path:
     return out / "tokenizer"
 
 
-def ik2_vision_model() -> dict | None:
+def ik2_vision_model(small: bool = False) -> dict | None:
     """The model's vision tower as offer_download's form (tools/ik2/download.json's "vision": the mmproj of
-    Inkling-2-Mini's tower from Maya's own repo - unsloth's conversion byte for byte), or None when the manifest
-    names none."""
-    man = read_json(IK2_MANIFEST).get("vision") or {}
-    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+    Inkling-2-Mini's tower from Maya's own repo - unsloth's conversion byte for byte; small: Inkling-2-Small's, F16,
+    from its repo), or None when the manifest names none - or, Inkling-2-Small's, until its "ready" says maya-vision
+    reads its tower."""
+    man = ik2_man(small).get("vision") or {}
+    if not man.get("files") or not man.get("repo") or not man.get("revision") or not man.get("ready", True):
         return None
-    return {"about": f"{IK2_SHOWN}'s vision tower (it lets the model read pictures): the mmproj of the model's "
-                     "own tower (BF16)", "format": "mmproj",
+    return {"about": f"{IK2_SMALL_SHOWN if small else IK2_SHOWN}'s vision tower (it lets the model read pictures): "
+                     f"the mmproj of the model's own tower ({'F16' if small else 'BF16'})", "format": "mmproj",
             "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
 
 
-def ik2_drafter_model(amd: bool = False, name: str | None = None) -> dict | None:
+def ik2_drafter_model(amd: bool = False, name: str | None = None, small: bool = False) -> dict | None:
     """The model's drafter as offer_download's form (tools/ik2/download.json's "drafter": Inkling-2-Mini's own drafter
     from Maya's own repo at a pinned revision), or None when the manifest names none.  One file of the manifest's two
     forms of it: `name`, else the one the setup fetches - the GGUF (Q8_0, unsloth's conversion: the engine's fastest
     drafting path, "default"; on AMD the manifest's "amd" - the GGUF too, measured there as well)."""
-    man = read_json(IK2_MANIFEST).get("drafter") or {}
+    man = ik2_man(small).get("drafter") or {}
     if not man.get("files") or not man.get("repo") or not man.get("revision"):
         return None
     pick = name or (man.get("amd") if amd else None) or man.get("default")
     if pick not in man["files"]:
         pick = next(iter(man["files"]))
     size, sha = man["files"][pick]
-    form = "GGUF, Q8_0" if pick.endswith(".gguf") else "safetensors, BF16"
-    return {"about": f"{IK2_SHOWN}'s drafter (it drafts tokens the model checks: faster answers, the same ones): "
+    form = "GGUF, BF16" if small else "GGUF, Q8_0" if pick.endswith(".gguf") else "safetensors, BF16"
+    return {"about": f"{IK2_SMALL_SHOWN if small else IK2_SHOWN}'s drafter (it drafts tokens the model checks: "
+                     "faster answers, the same ones): "
                      f"the model's own ({form}; {man.get('license', 'Apache 2.0')})",
             "format": "gguf" if pick.endswith(".gguf") else "safetensors",
             "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {pick: size}, "sha256": {pick: sha}, "download_gb": size / 1e9}
 
 
-def ik2_drafter_here(d: Path, amd: bool = False) -> tuple[Path, dict] | None:
+def ik2_drafter_here(d: Path, amd: bool = False, small: bool = False) -> tuple[Path, dict] | None:
     """A whole copy of the drafter already beside the model (in d), with its form's entry, or None: the form the setup
     fetches on this PC first, else the other one (its size and sha256 the published ones) - what the engine drafts
     with where this PC's form was not downloaded (an earlier setup's mtp.safetensors)."""
-    man = read_json(IK2_MANIFEST).get("drafter") or {}
-    first = ik2_drafter_model(amd)
+    man = ik2_man(small).get("drafter") or {}
+    first = ik2_drafter_model(amd, small=small)
     if first is None:
         return None
     pick = next(iter(first["files"]))
     for n in [pick] + [n for n in man["files"] if n != pick]:
-        m = ik2_drafter_model(amd, n)
+        m = ik2_drafter_model(amd, n, small)
         f = d / n
         if file_incomplete(m, f) is None and (n == pick or sha256_checked(f, m["sha256"][n])):
             return f, m                                # (the fetched form's sha256: the step's own check, which fails)
@@ -12782,13 +13156,14 @@ def ik2_drafter_step(a, d: Path, vram: float, ctx: int, kv: str, amd: bool = Fal
     if how == "off":
         ok("drafting: off (--drafting off) - every token from a full model step")
         return None
-    m = ik2_drafter_model(amd)
+    small = ik2_small(a)
+    m = ik2_drafter_model(amd, small=small)
     if m is None:
         warn(f"{IK2_MANIFEST} names no drafter: drafting with the prompt lookup alone")
         return None
     files = [d / n for n in m["files"]]
     if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the drafter", d, files, m):
-        here = ik2_drafter_here(d, amd)                # (the other form, from an earlier setup: the same drafter)
+        here = ik2_drafter_here(d, amd, small)         # (the other form, from an earlier setup: the same drafter)
         if here is None:
             warn(f"the drafter was not downloaded: drafting with the prompt lookup alone ({ME} --setup asks again)")
             return None
@@ -12799,12 +13174,12 @@ def ik2_drafter_step(a, d: Path, vram: float, ctx: int, kv: str, amd: bool = Fal
         if not sha256_checked(f, m["sha256"][f.name]):
             f.unlink(missing_ok=True)                  # else the next run finds it complete and fails here again
             fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
-    fits = IK2F.draft_fits(vram, ctx, kv)
+    fits = IK2F.draft_fits(vram, ctx, kv, ik2_size(a))
     ok(f"drafting: {how} - {files[0].name} ({m['download_gb']:.1f} GB) and the prompt lookup; "
        + ("measured once at the engine's first start on this PC (a minute), the faster kept - the answers are the "
           "same with drafting or without" if how == "auto" else "on (--drafting on), not measured"))
     if not fits:
-        warn(f"at {context_label(ctx)} the drafter's {IK2F.draft_gib(ctx):.1f} GB does not fit beside the model on this "
+        warn(f"at {context_label(ctx)} the drafter's {IK2F.draft_gib(ctx, ik2_size(a)):.1f} GB does not fit beside the model on this "
              f"card: the engine leaves it out (the prompt lookup still drafts) - a smaller context leaves it room")
     return files[0]
 
@@ -12819,11 +13194,16 @@ def ik2_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path) -> dict | Non
     if a.no_vision:
         ok("skipped (--no-vision): the model reads text only")
         return None
-    m = ik2_vision_model()
+    small = ik2_small(a)
+    m = ik2_vision_model(small)
+    if m is None and small and (ik2_man(True).get("vision") or {}).get("files"):
+        ok(f"pictures: off - {IK2_MANIFEST.name} holds {IK2_SMALL_SHOWN}'s vision tower back (\"ready\": false); the "
+           "model reads text")
+        return None
     if m is None:
         warn(f"{IK2_MANIFEST} names no vision tower: the model reads text only")
         return None
-    legacy = (read_json(IK2_MANIFEST).get("vision") or {}).get("legacy_names") or []
+    legacy = (ik2_man(small).get("vision") or {}).get("legacy_names") or []
     files, fetch = [], []                              # (the files used; the ones to fetch, by their names here)
     for n in m["files"]:
         f = d / n
@@ -12860,24 +13240,32 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     default: the drafter where it was downloaded, and the prompt lookup)."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
-    model_name = d.name.lower() if local else IK2_MODEL_NAME
-    stem = f"maya-{model_name}" if local else Q.config_stem("ik2", Q.IK2_QUANT)
+    small = local["variant"] == "small" if local else ik2_small(a)                               # (Inkling-2-Small: maya-inkling-2-small.json, its own)
+    key = getattr(a, "ik2_quant", None) or (Q.IK2_SMALL_QUANT if small else Q.IK2_QUANT)
+    model_name = d.name.lower() if local else IK2_SMALL_MODEL_NAME if small else IK2_MODEL_NAME
+    stem = f"maya-{model_name}" if local else Q.config_stem("ik2", key)
     cfg_path = ROOT / f"{stem}.json"
     old = read_json(cfg_path)
     args = ["--model", str(gguf), "--max-context", str(ctx)]
-    n_gpu = len(pc["gpus"])
-    two = n_gpu == 2 and pc.get("backend") != "hip"
-    args += ["--gpus", str(n_gpu)] if n_gpu > 1 else []
-    how = "off" if n_gpu > 2 and not drafter else ik2_drafting(a)
+    ngpu = len(pc.get("gpus") or []) if pc.get("backend") != "hip" else 1
+    two = ngpu == 2
+    args += ["--gpus", str(ngpu)] if ngpu >= 2 else []   # (the split: the config's GPUs, the larger first; Small: N)
+    how = ik2_drafting(a)
     args += (["--draft", str(drafter)] if drafter and how != "off" else []) + ["--drafting", how]
-    kept = keep_args(old.get("args") or [], args, ("--threads", "--eos", "--cache-gb"))
-    inst = {"family": "ik2", "quant": Q.OTHERS[("ik2", Q.IK2_QUANT)], "ik2_quant": Q.IK2_QUANT, "drafting": how}
+    # (--parallel: Answers at once - given now, written; else the config before's, the Models page's or an earlier
+    #  setup's, kept)
+    par = getattr(a, "parallel", None)
+    kept = keep_args(old.get("args") or [], args, ("--threads", "--eos", "--cache-gb") + (() if par else ("--parallel",)))
+    if par:
+        set_arg(args, "--parallel", par)
+    inst = {"family": "ik2", "quant": Q.OTHERS[("ik2", key)], "ik2_quant": key, "drafting": how}
     if local:
         inst.update(quant=d.name, ik2_quant="local", ik2_variant=local["variant"], local_model=gguf.name)
     if pc["gpus"][0].get("ik2_vram_gb"):              # (Windows: the card as CUDA gets it, measured - the Models page)
         inst["ik2_vram_gb"] = pc["gpus"][0]["ik2_vram_gb"]
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
-    cfg = {"exe": str(IK2_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok), "model_name": model_name,
+    cfg = {"exe": str(IK2_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok),
+           "model_name": model_name,
            **({"backend": "hip"} if pc.get("backend") == "hip" else {}),
            "gpu": [g["index"] for g in pc["gpus"]], "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
@@ -12890,8 +13278,14 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     #  experts Inkling-2-Mini picks most - data/expert-profile-ik2mini.bin; where every expert fits, none)
     vram = float(pc["gpus"][0].get("vram_gb") or 0) if pc.get("gpus") else 0.0
     vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if two else 0.0
-    seed = str(IK2_PROFILE)
-    if not local and IK2F.plan_two(vram, vram1, ctx, env["IK2_KV"])["layout"] != "resident" and IK2_PROFILE.is_file():
+    profile = IK2_SMALL_PROFILE if small else IK2_PROFILE   # (Inkling-2-Small: its own, where Maya has one)
+    seed = str(profile)
+    vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if ngpu >= 2 else [vram]
+    # (Inkling-2-Small on a Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all 18,432
+    #  of them again, from the files, at the start; Inkling-2-Mini's as in v1.1.84)
+    apu_small = small and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
+    if not local and not apu_small and IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], "small" if small else "mini")["layout"] != "resident" and \
+            profile.is_file():
         env.setdefault("IK2_WARM", seed)
     elif env.get("IK2_WARM") == seed:
         env.pop("IK2_WARM")
@@ -12901,6 +13295,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
         profile = env.get("IK2_WARM", env.get("IK2_POP_OUT", default_profile))
         env.setdefault("IK2_WARM", profile)
         env.setdefault("IK2_POP_OUT", profile)
+        env.setdefault("IK2_LAYER_SPLIT", "1")
     cfg["env"] = env
     if a.host:
         cfg["host"] = a.host
@@ -12911,6 +13306,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "experimental": True,
                         "written": time.strftime("%Y-%m-%d %H:%M")}
+    keep_thinking_budget(cfg, old)                     # (a setup again keeps the budget the user set)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
@@ -12989,15 +13385,20 @@ def set_up_ik2_small(a, prev: dict) -> Path | None:
         else:
             local = review_downloaded_model(a, src, models, "ik2_small")
     else:
-        if a.yes:
-            fail(f"{IK2_SMALL} needs a downloaded GGUF set", "give its folder with --model-dir")
-        local = choose_with_add(a, f"Which files of {IK2_SMALL}?", ["Choose files you already downloaded."],
-                                [], 0, False, models, "ik2_small")
+        a.ik2_quant = Q.IK2_SMALL_QUANT
+        if a.yes or getattr(a, "check", False) or getattr(a, "model", None):
+            return set_up_ik2(a, prev)
+        entry = ik2_entry(Q.IK2_SMALL_QUANT)
+        local = choose_with_add(a, f"Which files of {IK2_SMALL}?", ["The files to set up:"],
+                                [(Q.shown("ik2", Q.IK2_SMALL_QUANT, entry["download_gb"]), None, entry["about"])],
+                                0, False, models, "ik2_small")
+        if local == 0:
+            return set_up_ik2(a, prev)
     return set_up_ik2_local(a, prev, local) if isinstance(local, dict) else None
 
 
 def set_up_ik2(a, prev: dict) -> Path | None:
-    """Inkling-2-Mini's steps 1-8 (an experimental preview): the PC (refused in one line where the preview does not
+    """Inkling-2-Mini's steps 1-8: the PC (refused in one line where it does not
     run: a Mac, AMD on Windows, two GPUs or more asked for, a card older than V100 / RTX 20 or under 8 GB, an AMD
     GPU older than RDNA 3 or with less memory - an APU counts the RAM it shares, less what is kept free), the context
     (the largest that keeps every expert in VRAM on this card), the engine (build/maya-ik2), the files (pinned,
@@ -13006,7 +13407,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     inst = prev.get("installer") or {}
     a.ik2_local = False
     models_before = setup_models_dir(a, prev)
-    if not (a.yes or getattr(a, "check", False) or getattr(a, "model", None)):
+    if not (a.yes or getattr(a, "check", False) or getattr(a, "model", None) or ik2_small(a)):
         m = ik2_entry()
         local = choose_with_add(a, f"Which files of {IK2}?", ["The files to set up:"],
                                 [(Q.shown("ik2", Q.IK2_QUANT, m["download_gb"]), None, m["about"])],
@@ -13014,12 +13415,13 @@ def set_up_ik2(a, prev: dict) -> Path | None:
         if isinstance(local, dict):
             return set_up_ik2_local(a, prev, local)
     if inst.get("ik2_quant") == "local":
-        prev = read_json(ROOT / f"{Q.config_stem('ik2', Q.IK2_QUANT)}.json")
+        key = Q.IK2_SMALL_QUANT if ik2_small(a) else Q.IK2_QUANT
+        prev = read_json(ROOT / f"{Q.config_stem('ik2', key)}.json")
         inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPU)
-    pc = check_pc(a, "ik2")                            # 1
+    pc = check_pc(a, "ik2_small_official" if ik2_small(a) else "ik2")  # 1
     vram = float(pc["gpus"][0].get("vram_gb") or 0)
     amd = pc.get("backend") == "hip"
     apu = False
@@ -13030,7 +13432,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
             g.update(unified_memory=True, memory_gb=apu_memory(vram, ram, not WIN) - apu_margin_gb(ram))
             vram = g["memory_gb"]
             apu = True
-        why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [g], mem_gb()[0])
+        why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [g], mem_gb()[0], model=ik2_size(a))
         if why:
             fail(why)
     else:   # (Windows: the card as CUDA gets it, measured - the figure the engine plans with)
@@ -13040,27 +13442,48 @@ def set_up_ik2(a, prev: dict) -> Path | None:
                "Windows keeps the rest for the display)")
             vram = pc["gpus"][0]["ik2_vram_gb"] = round(room, 2)
     step(2, "your choices")                            # 2
-    warn(f"{IK2_SHOWN} is an experimental preview: run by its contributor on RTX 3090 cards (Linux) and by Maya's "
+    small, size = ik2_small(a), ik2_size(a)            # (Inkling-2-Small: the same steps, its own files and figures)
+    if small:
+        warn(f"{IK2_SMALL_SHOWN} is run by Maya's team on V100s (Linux, one to three with the other experts in RAM) "
+             "and a Radeon 8065S (Gorgon Halo, 192 GB, Linux), not yet on every card - tell us how it goes in an issue")
+    else:
+        warn(f"{IK2_SHOWN} is run by its contributor on RTX 3090 cards (Linux) and by Maya's "
          "team on V100s (Linux) and an RTX 3050 8 GB (Windows), not yet on every card - tell us how it goes in "
          "an issue" if not amd else
-         f"{IK2_SHOWN} on AMD is an experimental preview: run by Maya's team on a Radeon 8065S (Gorgon Halo, "
+         f"{IK2_SHOWN} on AMD is run by Maya's team on a Radeon 8065S (Gorgon Halo, "
          "Linux, also set as a 12 and a 16 GB card), not yet on Radeon RX 7000 / 9000 cards - tell us how it goes "
          "in an issue")
-    m = ik2_entry()
-    ok(f"model: {Q.shown('ik2', Q.IK2_QUANT, m['download_gb'])} - thinkingmachines' Inkling-2-Mini in unsloth's GGUF "
-       "(Apache 2.0)")
-    kv = str((prev.get("env") or {}).get("IK2_KV") or IK2F.DEFAULT_KV)
-    rec = IK2F.recommended_context(vram, kv)
+    models = models_before
+    d = ik2_dir(a, models, prev)
+    a.ik2_quant = ik2_quant_pick(a, d, prev)          # (Maya's Maya-L; an install of unsloth's keeps it)
+    m = ik2_entry(a.ik2_quant)
+    if small:
+        ok(f"model: {Q.shown('ik2', a.ik2_quant, m['download_gb'])} - thinkingmachines' Inkling-2-Small in "
+           f"{m['whose']} (Apache 2.0)")
+    else:
+        ok(f"model: {Q.shown('ik2', a.ik2_quant, m['download_gb'])} - thinkingmachines' Inkling-2-Mini in {m['whose']} "
+           "(Apache 2.0)" + (f"; Maya's own, {Q.shown('ik2', Q.IK2_QUANT)}, with --model {Q.IK2_IDS[3]}"
+                             if a.ik2_quant != Q.IK2_QUANT else ""))
+    other = bool(prev) and config_family(prev) == "ik2" and Q.is_ik2_mini(prev) == small
+    if other:                                          # (the other size's config: its context and cache not this one's)
+        prev_ctx = None
+    kv = str(({} if other else prev.get("env") or {}).get("IK2_KV") or IK2F.DEFAULT_KV)
+    rec = IK2F.recommended_context(vram, kv, size)
     ctx = choose_context(a, prev_ctx, IK2F.CONTEXTS, rec)
-    fit = IK2F.plan(vram, ctx, kv, apu)
+    fit = IK2F.plan(vram, ctx, kv, apu, size)
     kv_gb = ctx * IK2F.KV_BYTES.get(kv, IK2F.KV_BYTES['f16']) / 2**30
     ok(f"context: {ctx} tokens" + (" (recommended for this card's VRAM)" if ctx == rec else "") +
        (f"; its cache: {kv_gb:.1f} GB ({kv.upper()}), about {fit['kv_ram_gib']:.0f} GB of it in RAM (KV streaming)"
         if fit.get("kv_streamed") else f"; its cache: {kv_gb:.1f} GB of VRAM ({kv.upper()})"))
-    vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if len(pc["gpus"]) == 2 and not amd else 0.0
-    if vram1:   # (two GPUs: the first alone where it holds every expert, else the split)
-        word, line = IK2F.verdict_two(vram, vram1, mem_gb()[0], ctx, kv)
-        if IK2F.plan_two(vram, vram1, ctx, kv)["gpus"] == 1:
+    vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if len(pc["gpus"]) >= 2 and not amd else 0.0
+    vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if vram1 else [vram]   # (Small: two or more)
+    if len(vrams) > 2:   # (Inkling-2-Small on three cards or more: the first, then each next with more experts)
+        word, line = IK2F.verdict_gpus(vrams, mem_gb()[0], ctx, kv, size)
+        (ok if word == "fast" else warn)(f"{len(vrams)} GPUs at {context_label(ctx)}: {line}" +
+                                         (" - it may not start" if word == "tight" else ""))
+    elif vram1:   # (two GPUs: the first alone where it holds every expert, else the split)
+        word, line = IK2F.verdict_two(vram, vram1, mem_gb()[0], ctx, kv, size)
+        if IK2F.plan_two(vram, vram1, ctx, kv, size)["gpus"] == 1:
             warn(f"at {context_label(ctx)} the first card holds every expert: the second is not used (one GPU is "
                  "faster there) - set up with --gpu N for one card")
         elif word == "fast":
@@ -13068,18 +13491,32 @@ def set_up_ik2(a, prev: dict) -> Path | None:
         else:
             warn(f"two GPUs at {context_label(ctx)}: {line}" + (" - it may not start" if word == "tight" else ""))
     elif fit["resident"] and fit.get("kv_streamed"):   # (one GPU only: KV streaming is off on two GPUs)
-        word, line = IK2F.verdict(vram, mem_gb()[0], ctx, kv, apu)
+        word, line = IK2F.verdict(vram, mem_gb()[0], ctx, kv, apu, size)
         warn(line if word == "does not fit" else
              f"at {context_label(ctx)}: {line} (a context of {context_label(rec)} keeps the cache in VRAM)")
     elif not fit["resident"]:
-        word, line = IK2F.verdict(vram, mem_gb()[0], ctx, kv, apu)
+        word, line = IK2F.verdict(vram, mem_gb()[0], ctx, kv, apu, size)
         keep = (f" (a context of {context_label(rec)} keeps everything in VRAM)"
-                if IK2F.plan(vram, rec, kv, apu)["resident"] else "")
+                if IK2F.plan(vram, rec, kv, apu, size)["resident"] else "")
         warn(f"at {context_label(ctx)} the model and its cache do not all fit in this card's {vram:.0f} GB: "
              f"{line}{keep}" + (" - it may not start" if word == "tight" else ""))
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else models_before)
-    d = ik2_dir(a, models, prev)
+    # (--parallel: given now, else the config before's - maya-ik2 runs it on the resident path on one GPU, the
+    #  context shared out between the conversations, at least 4096 positions each; elsewhere one at a time, a NOTE)
+    par = int(getattr(a, "parallel", None) or (None if other else flag_value(prev_args, "--parallel")) or 1)
+    if par > 1:
+        one = len(vrams) == 1 or (len(vrams) == 2 and IK2F.plan_two(vram, vram1, ctx, kv, size)["gpus"] == 1)
+        why = ("the model is split across two GPUs" if not one else
+               "not every expert fits in VRAM" if not fit["resident"] else
+               "the cache is streamed from RAM" if fit.get("kv_streamed") else
+               f"{ctx // par:,} positions a conversation is under 4,096" if ctx // par < 4096 else "")
+        if why:
+            warn(f"--parallel {par}: {ik2_shown(a)} answers several requests at once where every expert stays in "
+                 f"VRAM on one GPU, with at least 4,096 positions each; here {why}, so it answers one at a time "
+                 f"(the config keeps --parallel {par})")
+        else:
+            ok(f"answers at once: {par} (--parallel): each conversation up to {ctx // par:,} tokens of the "
+               f"{context_label(ctx)} context; no drafting while it is above 1; the engine starts fewer where the "
+               "VRAM left beside the model does not hold them all, and says so")
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-ik2")        # 4
@@ -13091,7 +13528,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     if gguf is None:
         return None
     off = IK2F.drafting_off_reason(None if amd else pc["gpus"][0].get("arch"), vram, ctx, kv, amd, apu,
-                                   bool(vram1) and IK2F.plan_two(vram, vram1, ctx, kv)["gpus"] == 2)
+                                   bool(vram1) and IK2F.plan_two(vram, vram1, ctx, kv, size)["gpus"] == 2,
+                                   size)
     if off:                                            # (a streamed cache, no room: no drafter, drafting off)
         ok(off)
         a.drafting = "off"
@@ -13100,7 +13538,433 @@ def set_up_ik2(a, prev: dict) -> Path | None:
         drafter = ik2_drafter_step(a, d, vram, ctx, kv, amd)   # (5: its drafter)
     tok = ik2_tokenizer_step(a, d, gguf)              # 6
     vision = ik2_vision_step(a, pc, meta, llama, d)   # 7
-    return write_config_ik2(a, pc, meta, gguf, tok, ctx, models, d, vision, drafter)   # 8
+    cfg_path = write_config_ik2(a, pc, meta, gguf, tok, ctx, models, d, vision, drafter)   # 8
+    if not small:                                      # (Inkling-2-Small: no direction file of its own yet)
+        ablate_step(cfg_path, "ik2", models, a)        # (its refusal direction, loaded and off by default, when the repo has one)
+    return cfg_path
+
+
+
+
+# ------------------------------------------------------------------------------------------------ Ling-3.2-air
+def ling_table(key: str | None) -> str | None:
+    """A Maya size's name in tools/ling/download.json ("maya-s" -> "Ling-3.2-air-Maya-S"); None for any other files."""
+    return LING_QUANTS.get(str(key or "").lower())
+
+
+def ling_listed(key: str | None) -> bool:
+    """Whether the table lists a size's files (their sizes and sha256): it can be set up from a folder that has them."""
+    return bool(ling_table(key)) and bool(LINGF.quant_files(ling_table(key)))
+
+
+def ling_published(key: str | None) -> bool:
+    """Whether the setup downloads a size: its files are listed and the table names the repo's commit that has them."""
+    return bool(ling_table(key)) and LINGF.published(ling_table(key))
+
+
+def named_quants() -> list:
+    """Maya's quants by their setup ids, as --model's help and its error list them: Ling-3.2-air's only once their
+    files are listed (the sizes not made yet are in the table, not on screen)."""
+    return [i for f, k, _, i in Q.QUANTS if f != "ling" or ling_listed(k)]
+
+
+def ling_entry(key: str) -> dict:
+    """A Maya size of Ling-3.2-air as offer_download's form (tools/ling/download.json: its files pinned by the repo's
+    commit, their sizes and sha256)."""
+    man, name = read_json(LING_MANIFEST), ling_table(key)
+    files = LINGF.quant_files(name, man)
+    if not name or not files:
+        fail(f"{LING_MANIFEST} lists no files for {Q.shown('ling', key)}",
+             "that size is not made yet - set up one that is, or a GGUF of your own with --model ling-3.2-air "
+             "--model-dir <folder>")
+    return {"about": f"{Q.shown('ling', key)}: inclusionAI's Ling-3.2-air in Project Maya's GGUF quant "
+                     f"({(man['quants'][name].get('about') or 'GGUF')}); {man.get('license', 'MIT')}",
+            "format": "ling-gguf", "repo": man.get("repo", ""), "revision": man.get("revision", ""),
+            "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+            "gguf": next(iter(files)), "download_gb": sum(v[0] for v in files.values()) / 1e9,
+            "memory_gb": LINGF.quant_spec(name)["memory_gb"]}
+
+
+def ling_about() -> str:
+    """The setup's model row for Ling-3.2-air: what runs today, the sizes that can be downloaded."""
+    sizes = [f"{LING_QUANTS[k]} ({ling_entry(k)['download_gb']:.0f} GB)" for k in LING_QUANTS if ling_published(k)]
+    return ("inclusionAI's Ling-3.2-air (512 experts a layer, 8 a token) on its own engine"
+            + (", in Maya's own GGUF quants: " + ", ".join(sizes) if sizes else "") +
+            "; NVIDIA from V100 / RTX 20 on (Linux and Windows), one GPU or several (the layers split across "
+            "them), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux (a Ryzen AI Max APU too); the experts that do not fit "
+            "in VRAM computed from RAM, the rest read from the SSD; tool calls, "
+            "thinking on or off, up to a 256K context, MTP drafting where the file has the model's draft block "
+            "(measured once on this PC), pictures (its vision file, 0.9 GB, downloaded with the model; not with "
+            "--no-vision); one answer at a time.")
+
+
+def ling_choose_quant(a, pc: dict, prev: dict) -> str | None:
+    """The size to set up, by its key ("maya-s"), or None for a GGUF of the user's own (--model-dir without a size
+    named, or the config before's): --model's, else the one set up before, else - nothing named - the largest
+    downloadable size that fits this PC's VRAM and RAM without reading experts from the SSD (fit_recommendation)."""
+    key = getattr(a, "ling_quant", None)
+    inst = prev.get("installer") or {}
+    if not key and not getattr(a, "model_dir", None) and config_family(prev) == "ling":
+        key = inst.get("ling_quant")
+        if not key and inst.get("model_dir"):          # (a GGUF of the user's own, set up before: the same again)
+            return None
+    if key:
+        return str(key).lower()
+    if getattr(a, "model_dir", None):
+        return None
+    offered = {k: ling_entry(k)["memory_gb"] for k in LING_QUANTS if ling_published(k)}
+    if not offered:
+        fail("no size of Ling-3.2-air can be downloaded by the setup yet",
+             f"with a GGUF of it in a folder: {ME} --setup --model ling-3.2-air --model-dir <folder>")
+    return fit_recommendation(offered, pc.get("gpus") or [], mem_gb()[0])
+
+
+def ling_model_step(a, d: Path, key: str | None) -> Path | None:
+    """Step 5, the model's GGUF in d.  A Maya size: downloaded when it is not there (once the table names the repo's
+    commit; before that only a copy already in the folder), then checked against its published sha256.  A GGUF of the
+    user's own (key None): the one in the folder, as it is.  None when a download was declined."""
+    step(5, f"the model ({Q.shown('ling', key)})")
+    if key is None:
+        gguf, _ = ling_find_gguf_and_mmproj(d)
+        if gguf is None:
+            fail(f"no Ling-3.2-air .gguf found in {d}", "pass --model-dir <the folder with the model's .gguf>")
+    else:
+        m = ling_entry(key)
+        files = [d / n for n in m["files"]]
+        missing = [f for f in files if file_incomplete(m, f)]
+        if missing and not ling_published(key):
+            fail(f"{Q.shown('ling', key)}: {missing[0].name} is not in {d}, and the setup cannot download it yet",
+                 f"with the file in a folder: {ME} --setup --model {Q.setup_id('ling', key)} --model-dir <folder>")
+        if missing and not offer_download(a, Q.shown("ling", key, m["download_gb"]), d, files, m):
+            return None
+        for f in files:                                # (a file that was already there: checked once, then remembered)
+            if not sha256_checked(f, m["sha256"][f.name]):
+                fail(f"{f.name}: the sha256 does not match the published one - still being downloaded, or damaged",
+                     f"let the download finish, or delete the file and run {ME} --setup --download-model")
+        gguf = files[0]
+    ok(f"{Q.shown('ling', key)}: {gguf.name}, {gguf.stat().st_size / 1e9:.1f} GB in {gguf.parent}")
+    if rotational(gguf.parent):
+        warn(f"{gguf.parent} is on a spinning hard disk: the experts that do not fit in memory are read from it at "
+             "every token - an NVMe SSD is far faster (--models-dir)")
+    return gguf
+
+
+def ling_avx2_available() -> bool:
+    """Check whether the host CPU supports AVX2 (required for maya-ling CPU expert lane)."""
+    if WIN:   # (Windows' feature bit, else the CPU itself - setup.py's cpu_info test, without its PowerShell call)
+        try:
+            import ctypes
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40)) or S._cpuid_avx2()
+        except Exception:  # noqa: BLE001 - it cannot be asked: as before (the engine says so itself)
+            return True
+    try:
+        txt = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+        return " avx2" in txt or "	avx2" in txt
+    except OSError:
+        return True
+
+
+def ling_find_gguf_and_mmproj(folder: Path) -> tuple[Path | None, Path | None]:
+    """Locate Ling-3.2-air model GGUF (excluding mmproj) and optional mmproj GGUF in `folder`."""
+    if folder.is_file() and folder.suffix == ".gguf":
+        parent = folder.parent
+        mm = next((p for p in sorted(parent.glob("*.gguf")) if "mmproj" in p.name.lower()), None)
+        return folder, mm
+    if not folder.is_dir():
+        return None, None
+    ggufs = [p for p in sorted(folder.rglob("*.gguf")) if p.is_file()]
+    mm = next((p for p in ggufs if "mmproj" in p.name.lower()), None)
+    main_g = next((p for p in ggufs if "mmproj" not in p.name.lower() and "00001-of-" in p.name), None)
+    if main_g is None:
+        main_g = next((p for p in ggufs if "mmproj" not in p.name.lower()), None)
+    return main_g, mm
+
+
+def ling_tokenizer_step(a, d: Path, gguf: Path) -> Path:
+    """The tokenizer from the GGUF with inclusionAI's own chat template (tools/ling/chat_template.jinja: the official
+    file's text under a licence line) in <model folder>/maya-ling/tokenizer, round-trip checked
+    (tools/strata_tokenizer.py --check); built again when its tools or the GGUF changed.  A chat_template.jinja the
+    user put beside the model wins (the model's own folder first, as for every model)."""
+    step(6, "the tokenizer and the chat template")
+    out = d / LING_DIR
+    own = d / "chat_template.jinja"
+    template = own if own.is_file() else LING_TEMPLATE
+    tools = S.source_hash(LING_TOKENIZER_TOOLS)
+    rec = read_json(out / PACK_SOURCES)
+    vocab = out / "tokenizer" / "vocab.json"
+    sig = {"name": gguf.name, "size": gguf.stat().st_size}
+    import hashlib
+    tpl = hashlib.sha256(template.read_bytes()).hexdigest()
+    same = rec.get("tools") == tools and rec.get("gguf") == sig and rec.get("template") == tpl
+    if not getattr(a, "repack", False) and same and vocab.exists() and (out / "tokenizer" / "chat_template.jinja").exists():
+        ok(f"tokenizer already exported: {vocab.parent}")
+        return out / "tokenizer"
+    if not os.access(d, os.W_OK):
+        fail(f"{d} is not writable: the tokenizer is written next to the GGUF file", "pass --model-dir with a writable folder")
+    r = run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(out),
+             "--chat-template", str(template), "--check"], check=False)
+    if r.returncode != 0 or not vocab.exists():
+        fail(f"the tokenizer could not be exported from {gguf.name}", "the reason is in the messages above")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / PACK_SOURCES).write_text(json.dumps({"tools": tools, "gguf": sig, "template": tpl, "files": [sig]},
+                                               indent=1), encoding="utf-8")
+    ok(f"tokenizer: {vocab.parent} (" + ("the chat template beside the model" if template == own else
+                                         "inclusionAI's chat template") + ")")
+    return out / "tokenizer"
+
+
+# (the engine flags a user sets by hand in the config: a setup again keeps them - each takes one value)
+LING_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--ram-cap-gib", "--prefill-chunk", "--prefill-block",
+                   "--expert-vram-gib", "--pin-ram-gib", "--offload", "--mix-k-gpu", "--lookup", "--lookahead",
+                   "--restore-dir", "--restore-dir-max-mb")
+
+
+def ling_drafting(a, prev_args: list) -> str:
+    """The engine's --drafting from the setup's: off by hand; mtp by hand (on, not measured); else auto - measured
+    once on this PC at the engine's first start and kept in its calibration file (another model's dfly2 / measure,
+    --yes: the same as auto).  Nothing given: what the config before says."""
+    how = getattr(a, "drafting", None)
+    if how is None and "--drafting" in prev_args[:-1]:
+        how = prev_args[prev_args.index("--drafting") + 1]
+    how = str(how or "auto").lower()
+    return "off" if how in ("off", "none", "0") else "mtp" if how in ("mtp", "on", "1") else "auto"
+
+
+def ling_memory(pc: dict, ram_gb: float) -> tuple[list, float]:
+    """(each GPU's memory for the model, the RAM beside it) as the fit planner (tools/ling_fit.py) counts them: NVIDIA
+    the cards' VRAM and the PC's RAM.  AMD: a card's VRAM less what the engines leave the desktop (hip_reserve_mib); a
+    unified-memory APU (hip_unified_memory: Strix / Gorgon Halo) the GPU's share of the one memory (hy4_apu_gib: less
+    the system's margin, within the driver's limit) and only the rest of the RAM beside it - nothing counted twice."""
+    gpus = pc.get("gpus") or []
+    if pc.get("backend") != "hip":
+        return [float(g.get("vram_gb") or 0) for g in gpus], ram_gb
+    vrams = [hy4_apu_gib([g]) if hip_unified_memory(g) else
+             max(float(g.get("vram_gb") or 0) - hip_reserve_mib([g]) / 1024.0, 0.0) for g in gpus]
+    shared = sum(v for g, v in zip(gpus, vrams) if hip_unified_memory(g))
+    return vrams, (max(ram_gb - shared, 0.1) if ram_gb > 0 else 0.0)   # (0: the planner's "RAM not read")
+
+
+def ling_gguf_gib(gguf: Path) -> float:
+    """The model's size on the disk, GiB: the file, or every shard of its set (<name>-0000N-of-0000M.gguf)."""
+    m = SHARD_RE.search(gguf.name)
+    files = [gguf] if not m else sorted(gguf.parent.glob(gguf.name[:m.start()] + "-*-of-" + m.group(2) + ".gguf"))
+    return sum(f.stat().st_size for f in files if f.is_file()) / LINGF.GIB
+
+
+def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
+                      models_root: Path, d: Path, mmproj: Path | None, quant_name: str, prev: dict,
+                      key: str | None = None) -> Path:
+    """A Ling-3.2-air config and its start script: maya-ling-3.2-air-maya-s.json for a Maya size (key), one config a
+    size, maya-ling-3.2-air.json for a GGUF of the user's own.  A setup again keeps what the config before says that
+    this one does not ask (the engine flags set by hand: LING_KEPT_FLAGS, where the server listens, its key, its
+    variables) with a .bak beside it; the model's own sampling and thinking level every setup (its
+    generation_config.json: tools/maya_quants.py).  Disk restore points stay off unless the config before named a
+    --restore-dir."""
+    step(8, "the configuration and the start script")
+    cfg_path = ROOT / f"{Q.config_stem('ling', key)}.json"
+    before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
+    old = read_json(cfg_path) if cfg_path.exists() else {}
+    gpus = [int(g["index"]) for g in pc["gpus"]]
+    args = ["--serve", "--gguf", str(gguf), "--max-context", str(ctx),
+            "--kv", "fp16" if LINGF.normalize_kv(kv) == "f16" else "q8"]
+    if len(gpus) > 1:                                  # (the config's GPUs as the engine counts them: 0..N-1)
+        args += ["--gpus", ",".join(str(i) for i in range(len(gpus)))]
+    if pc.get("backend") == "hip":
+        # AMD: the memory the engine leaves free beside its expert pool (it sizes the pool from what HIP says is
+        # free) - an APU's free memory is the system's RAM: the margin the other engines keep there,
+        # max(8 GB, 10%); a card: what the engines leave its desktop (hip_reserve_mib)
+        apu = any(hip_unified_memory(g) for g in pc["gpus"])
+        res = apu_margin_gb(mem_gb()[0]) if apu else hip_reserve_mib(pc["gpus"]) / 1024.0
+        args += ["--reserve-gb", f"{res:.1f}"]
+    args += ["--drafting", drafting if drafting in ("auto", "mtp") else "off"]
+    if mmproj is not None and not getattr(a, "no_vision", False):
+        args += ["--mmproj", str(mmproj)]
+    cal_file = d / LING_DIR / "ling-calibration.txt"
+    args += ["--cal-file", str(cal_file)]
+    if LING_PROFILE.is_file():
+        args += ["--profile", str(LING_PROFILE)]
+    kept = keep_args([str(x) for x in old.get("args") or []], args, LING_KEPT_FLAGS)
+    inst = {"family": "ling", "quant": quant_name, **({"ling_quant": key} if key else {}), "drafting": drafting}
+    sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
+    cfg = {"exe": str(LING_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
+           "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
+           "model_name": old.get("model_name") or LING_MODEL_NAME, "port": getattr(a, "port", None) or 8080,
+           "sampling": sampling, "reasoning_effort": effort,
+           "lib_dirs": (meta or {}).get("lib_dirs") or old.get("lib_dirs") or [],
+           "log": str(cfg_path.with_suffix(".log"))}
+    kept += keep_server_settings(cfg, old, a)
+    env = dict(old.get("env") or {})
+    env.update(parse_env(getattr(a, "env", None) or []))
+    if env:
+        cfg["env"] = env
+    for k in ("host", "api_key"):
+        if getattr(a, k, None):
+            cfg[k] = getattr(a, k)
+    if kept:
+        ok("kept from the config before: " + ", ".join(kept))
+    cfg["installer"] = {**inst, "models_dir": str(models_root), "model_dir": str(d), "cal_file": str(cal_file),
+                        "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    if before:
+        keep_config_backups(before)
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
+    return cfg_path
+
+
+def reset_ling_calibration(cfg: dict) -> bool:
+    """Remove saved Ling calibration file so the next start re-measures split mode & drafting."""
+    inst = cfg.get("installer") or {}
+    cf = inst.get("cal_file")
+    if not cf:
+        args = [str(x) for x in cfg.get("args") or []]
+        if "--cal-file" in args[:-1]:
+            cf = args[args.index("--cal-file") + 1]
+    if cf and Path(cf).is_file():
+        Path(cf).unlink()
+        ok(f"cleared Ling calibration store: {cf} (next start will re-measure)")
+        return True
+    return False
+
+
+def set_up_ling(a, prev: dict) -> Path | None:
+    """Ling-3.2-air's steps 1-8: the PC (refused in one line where maya-ling does not run: a Mac, AMD on Windows or an AMD GPU it has no kernels for, a card
+    older than V100 / RTX 20 or under 8 GB, no AVX2), the size (--model's, the one before, else the largest that fits
+    this PC), the context and the fit (tools/ling_fit.py, the planner the Models page reads too), the engine
+    (build/maya-ling), the file (pinned and sha256-checked for a Maya size), the tokenizer with the model's own chat
+    template, the pictures (its vision file, downloaded beside the model), the config.  What is faster on a PC is the
+    engine's own to measure at its first start and keep in its calibration file (--cal-file): the expert split over
+    VRAM, CPU and SSD, and whether drafting pays (--drafting auto)."""
+    if config_family(prev) != "ling":                  # (another model's config: nothing of it is Ling's)
+        prev = {}
+    inst = prev.get("installer") or {}
+    prev_args = [str(x) for x in (prev.get("args") or [])]
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else LINGF.DEFAULT_KV
+    a.gpus_before = prev.get("gpu")
+
+    pc = check_pc(a, "ling") if a.backend == "hip" else check_pc(a)   # 1
+    ram_gb = mem_gb()[0]
+    amd = pc.get("backend") == "hip"
+    cards = [dict(g, unified_memory=hip_unified_memory(g)) for g in pc.get("gpus") or []] if amd else \
+        pc.get("gpus") or []
+    why = LINGF.unsupported(pc.get("backend", "cuda"), WIN, cards, ram_gb, ling_avx2_available())
+    if why:
+        fail(why)
+    vrams, fit_ram = ling_memory(pc, ram_gb)
+
+    step(2, "your choices")                            # 2
+    key = ling_choose_quant(a, pc, prev)
+    quant_name = ling_table(key) or LING_LOCAL
+    models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
+                   Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
+    same = (inst.get("ling_quant") or None) == key
+    if getattr(a, "model_dir", None):
+        d = Path(a.model_dir).expanduser().resolve()
+    elif inst.get("model_dir") and same:
+        d = Path(inst["model_dir"])
+    else:
+        d = models_root / LING
+    gguf_gib = None
+    if key is None:                                    # (a GGUF of the user's own: its size is the file's)
+        own, _ = ling_find_gguf_and_mmproj(d)
+        if own is None:
+            fail(f"no Ling-3.2-air .gguf found in {d}", "pass --model-dir <the folder with the model's .gguf>")
+        gguf_gib = ling_gguf_gib(own)
+        ok(f"model: {LING_SHOWN} - {own.name} ({gguf_gib * LINGF.GIB / 1e9:.1f} GB), your own file")
+    else:
+        m = ling_entry(key)
+        ok(f"model: {Q.shown('ling', key, m['download_gb'])} - inclusionAI's Ling-3.2-air in Project Maya's GGUF "
+           "quant (MIT)")
+    kv = LINGF.normalize_kv(getattr(a, "kv", None) or prev_kv)
+    rec_ctx = LINGF.recommended_context(vrams, kv, quant_name)
+    ctx = choose_context(a, prev_ctx, LINGF.CONTEXTS, rec_ctx)
+    label = Q.shown("ling", key)
+    word, line = LINGF.verdict(vrams, fit_ram, ctx, kv, quant_name, gguf_gib=gguf_gib)
+    if word == "does not fit":
+        if getattr(a, "force_fit", False):
+            warn(f"{label} at {context_label(ctx)}: {line} - continuing (--force-fit)")
+        else:
+            fail(f"{label} does not fit at {context_label(ctx)}: {line}",
+                 "pass --force-fit to try anyway, or pick a shorter --context")
+    elif word == "runs slowly":
+        warn(f"{label} at {context_label(ctx)} will run slowly: {line}")
+    else:
+        ok(f"fit ({label}, {context_label(ctx)}, {kv.upper()} cache): {line}")
+    drafting = ling_drafting(a, prev_args)
+    ok("drafting: " + {"off": "off - every token from a full model step",
+                       "mtp": "on (the model's draft block), not measured",
+                       "auto": "auto - where the file has the model's draft block, the engine measures once at its "
+                               "first start on this PC whether drafting makes answers faster, and keeps the result"
+                       }[drafting])
+    ok(f"model folder: {d}")
+
+    llama = tools_step(a)                              # 3
+    meta = build_step(a, pc, llama, "maya-ling")       # 4
+    if not LING_EXE.exists():
+        fail(f"the engine was not built ({LING_EXE})",
+             "the reason is in the build's messages above (maya-ling needs a V100 / RTX 20 or newer card, or an AMD "
+                 "RDNA 3 / 3.5 / 4 GPU on Linux)")
+
+    gguf = ling_model_step(a, d, key)                  # 5
+    if gguf is None:
+        return None
+    home = gguf.parent if gguf.parent.is_dir() else d
+    tok = ling_tokenizer_step(a, home, gguf)           # 6
+
+    mmproj = ling_vision_step(a, home)                 # 7
+    return write_config_ling(a, pc, meta, gguf, tok, ctx, kv, drafting, models_root, home, mmproj, quant_name, prev,
+                             key)
+
+
+def ling_vision_model() -> dict | None:
+    """The model's vision file as offer_download's form (tools/ling/download.json's "vision": the mmproj of
+    Ling-3.2-air's tower from Maya's own repo, by size and sha256), or None when the table names none."""
+    man = read_json(LING_MANIFEST).get("vision") or {}
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": f"{LING}'s vision file (it lets the model read pictures): the mmproj of the model's own tower "
+                     "(BF16)", "format": "mmproj",
+            "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
+
+
+def ling_vision_step(a, d: Path) -> Path | None:
+    """Step 7: the mmproj maya-ling reads (--mmproj), beside the model in d, or None (text only, said why).  The
+    table's file: downloaded when it is not there (a partly downloaded one is finished), then sha256-checked.  An
+    mmproj already beside the model under another name (an earlier one, or the user's own) is used as it is.  None
+    with --no-vision or a declined download.  No VRAM is kept for it: the engine borrows room only while a picture is
+    read."""
+    step(7, "images (the vision file)")
+    if getattr(a, "no_vision", False):
+        ok("skipped (--no-vision): the model reads text only")
+        return None
+    m = ling_vision_model()
+    files = [d / n for n in m["files"]] if m else []
+    _, here = ling_find_gguf_and_mmproj(d)
+    if here is not None and here not in files:         # (another mmproj beside the model: kept, not downloaded)
+        f = here
+    elif m is None:
+        if here is None:
+            ok("pictures: off - no vision file (an mmproj .gguf of Ling-3.2-air) beside the model, and "
+               f"{LING_MANIFEST.name} names none to download. The model reads text only")
+            return None
+        f = here
+    else:
+        fetch = [x for x in files if file_incomplete(m, x)]
+        if fetch and not offer_download(a, "the vision file", d, fetch, m):
+            warn(f"the vision file was not downloaded: the model reads text only ({ME} --setup asks again)")
+            return None
+        for x in files:                                # (offer_download checked the ones it fetched; these too)
+            if not sha256_checked(x, m["sha256"][x.name]):
+                x.unlink(missing_ok=True)              # else the next run finds it complete and fails here again
+                fail(f"{x}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+        f = files[0]
+    ok(f"pictures: ON - {f.name} ({f.stat().st_size / 1e9:.1f} GB on the SSD); no VRAM kept for it, the engine "
+       "borrows room only while a picture is read")
+    return f
 
 
 def set_up_and_serve(a, prev: dict) -> tuple | None:
@@ -13136,9 +14000,9 @@ def model_option(a) -> str | None:
         return None
     hit = Q.resolve(a.model, list(glm_downloads()))   # (GLM-5.3's downloads included)
     if hit is None:
-        return (f"--model {a.model}: not a model Maya knows - one of " + ", ".join(i for _, _, _, i in Q.QUANTS) +
-                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN} (experimental), "
-                f"{IK2_SMALL}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
+        return (f"--model {a.model}: not a model Maya knows - one of " + ", ".join(named_quants()) +
+                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN}, "
+                f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
         a.model = key
@@ -13151,8 +14015,19 @@ def model_option(a) -> str | None:
         if key is not None:
             a.qwen_quant = key
         return None
-    if family == "ik2":                                  # (Inkling-2-Mini: its one file set, unsloth's UD-Q4_K_XL)
-        a.model = IK2
+    if family == "ik2":                                  # (Inkling-2-Mini; a file set by its id: ik2_quant_pick)
+        a.model = IK2_SMALL if Q.ik2_small_key(key) else IK2
+        if key is not None:
+            a.ik2_quant = key
+        return None
+    if family == "ling":
+        if key is not None and not ling_listed(key):   # (a size in the table without files: not made yet)
+            return (f"--model {a.model}: {Q.shown(family, key)} is not available yet - one of "
+                    + ", ".join(i for i in named_quants() if i.startswith("ling-")) +
+                    ", or a GGUF of your own with --model ling-3.2-air --model-dir <folder>")
+        a.model = LING
+        if key is not None:
+            a.ling_quant = key
         return None
     a.model, flag = {"deepseek": (DS4, "ds4_quant"), "hy4": (HY4, "hy4_quant")}.get(family, (MM3, "mm3_quant"))
     if key is not None:
@@ -13173,7 +14048,7 @@ def main() -> int:
                          "Apple Silicon Macs, text only; the default on a Mac)")
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--ablation", choices=["on", "off"],
-                    help="GLM, DeepSeek and MiniMax: the model's refusal direction loaded (on - each request still "
+                    help="GLM, DeepSeek, MiniMax and Inkling-2-Mini: the model's refusal direction loaded (on - each request still "
                          "asks for it, off by default) or left out (off). Not given: a new config loads it, a setup "
                          "again keeps what its config had")
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
@@ -13193,11 +14068,12 @@ def main() -> int:
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
                     help="which model and files (default: asked): a Maya quant - "
-                         + ", ".join(i for _, _, _, i in Q.QUANTS) +
+                         + ", ".join(named_quants()) +
                          f" - or {DS4} / {MM3} / {HY4} (their files asked, or --ds4-quant / --mm3-quant / --hy4-quant), "
                          "hy4-full (local Hy4 GGUF), "
-                         f"cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN} (an experimental preview), "
-                         f"{IK2_SMALL} (local GGUF),"
+                         f"cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN} (Maya-L; an install of unsloth's "
+                         f"UD-Q4_K_XL keeps it: {Q.IK2_IDS[3]} / {Q.IK2_IDS[4]} name one), "
+                         f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN},"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
     ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {HY4}, {QWEN_SHOWN} or "
@@ -13257,11 +14133,13 @@ def main() -> int:
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash: answer up to N requests at once "
-                         "(1-8, default 1), kept in the config: they are decoded together, more tokens per second in "
-                         "all; each extra conversation keeps its own context in VRAM, which the expert cache gives "
-                         "up (MiniMax: no KV streaming and no DSpark while N is above 1); Qwen-3.8-Flash-Next and "
-                         "Hy4-Flash serve one request at a time")
+                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
+                         "requests at once (1-8, default 1), kept in the config: they are decoded together, more "
+                         "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
+                         "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "
+                         "Mini: where every expert stays in VRAM on one GPU, the context shared out between the N, "
+                         "no drafting while N is above 1); Inkling 2 Small, Qwen-3.8-Flash-Next and Hy4-Flash serve "
+                         "one request at a time")
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "
                          "PC's one NVIDIA card, not even with its experts on the CPU (it then warns instead of "

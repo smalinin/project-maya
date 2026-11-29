@@ -6,163 +6,9 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <numeric>
 #include <vector>
 
 namespace hy4 {
-
-struct LayerVram {
-    double fixed;
-    size_t expert;
-};
-
-// Fit consecutive layers. Each GPU reserves a single staging buffer, sized for its largest partially resident expert.
-inline bool place_layers(const std::vector<double>& budgets, const std::vector<int>& split,
-                         const std::vector<LayerVram>& layers, int slots, int experts, int stage_slots,
-                         std::vector<int>* placement = nullptr, std::vector<size_t>* staged = nullptr,
-                         const std::vector<int>& gpu_stage_slots = {}) {
-    if (placement) placement->resize(layers.size());
-    if (staged) staged->assign(budgets.size(), 0);
-    size_t gpu = 0, stage = 0;
-    double left = budgets[0];
-    for (size_t il = 0; il < layers.size(); ++il) {
-        const auto& layer = layers[il];
-        const double own = layer.fixed + (double) slots * layer.expert;
-        const auto prompt = [&] {
-            const int count = gpu_stage_slots.empty() ? stage_slots : gpu_stage_slots[gpu];
-            return slots < experts ? layer.expert * count : 0;
-        };
-        const auto next = [&] {
-            ++gpu;
-            left = budgets[gpu];
-            stage = 0;
-        };
-        if (!split.empty()) {
-            while (gpu < split.size() && (int) il >= split[gpu]) next();
-            if (own + (double) (std::max(stage, prompt()) - stage) > left) return false;
-        } else {
-            while (own + (double) (std::max(stage, prompt()) - stage) > left) {
-                if (gpu + 1 >= budgets.size()) return false;
-                next();
-            }
-        }
-        const size_t need = std::max(stage, prompt());
-        left -= own + (double) (need - stage);
-        stage = need;
-        if (placement) (*placement)[il] = (int) gpu;
-        if (staged) (*staged)[gpu] = stage;
-    }
-    return true;
-}
-
-struct StageSample {
-    int slots;
-    double milliseconds;
-};
-
-// Include an incomplete prompt chunk in the pipeline. A tiny tail still runs alone on the token path.
-inline int prompt_tokens(size_t pending, int chunk, int batch, int window) {
-    int take = (int) std::min(pending, (size_t) batch);
-    if (take > chunk && take % chunk > 0 && take % chunk <= window) take -= take % chunk;
-    return take;
-}
-
-// Choose the smallest buffer whose measured upload bandwidth is within five percent of the best sample.
-inline int staging_slots(const std::vector<StageSample>& samples) {
-    double fastest = 0.0;
-    for (const auto& s : samples)
-        if (s.milliseconds > 0) fastest = std::max(fastest, s.slots / s.milliseconds);
-    int result = 128;
-    for (const auto& s : samples)
-        if (s.milliseconds > 0 && s.slots / s.milliseconds >= fastest * 0.95) result = std::min(result, s.slots);
-    return result;
-}
-
-struct PromptCacheLayer {
-    int gpu;
-    size_t bytes;
-    double saved_ms = 0;
-};
-
-struct ExpertSlotLayer {
-    size_t bytes = 0;               // one resident expert
-    int slots = 0;
-    std::vector<double> frequency;  // descending, normalized over this layer's routes
-};
-
-// Reallocate a single GPU's existing expert budget. Keep half of each layer's existing slots as a prior for
-// routing patterns absent from the profile. Prefer a larger saved routing frequency per byte of VRAM.
-inline std::vector<int> profile_expert_slots(const std::vector<ExpertSlotLayer>& layers, int limit) {
-    struct Slot {
-        size_t layer;
-        int rank;
-        double density;
-    };
-    std::vector<Slot> candidates;
-    std::vector<int> original, selected;
-    size_t budget = 0;
-    double hits_before = 0.0, hits_after = 0.0;
-    for (size_t il = 0; il < layers.size(); ++il) {
-        const auto& l = layers[il];
-        original.push_back(l.slots);
-        const int cap = std::min(limit, (int) l.frequency.size());
-        if (!l.bytes || l.slots < 2 || cap < l.slots || l.slots >= (int) l.frequency.size()) {
-            selected.push_back(l.slots);
-            continue;
-        }
-        const int keep = l.slots / 2;
-        selected.push_back(keep);
-        budget += l.bytes * (l.slots - keep);
-        hits_before += std::accumulate(l.frequency.begin() + keep, l.frequency.begin() + l.slots, 0.0);
-        for (int i = keep; i < cap; ++i) candidates.push_back({il, i, l.frequency[(size_t) i] / l.bytes});
-    }
-    std::stable_sort(candidates.begin(), candidates.end(), [](const Slot& a, const Slot& b) { return a.density > b.density; });
-    for (const Slot& s : candidates) {
-        const auto& l = layers[s.layer];
-        if (l.bytes > budget) continue;
-        budget -= l.bytes;
-        ++selected[s.layer];
-        hits_after += l.frequency[(size_t) s.rank];
-    }
-    return hits_after > hits_before + 1e-9 ? selected : original;
-}
-
-// A stage's cold experts have to be packed and uploaded on each chunk. Spend the pinned cache on the
-// stage with the most estimated work remaining. A wholly cached layer needs no dispatch to the packing pool.
-inline std::vector<size_t> prompt_cache_layers(const std::vector<PromptCacheLayer>& layers,
-                                               const std::vector<double>& ms_per_byte, size_t budget,
-                                               const std::vector<double>& fixed = {}) {
-    std::vector<size_t> chosen;
-    std::vector<double> pending(ms_per_byte.size(), 0);
-    if (fixed.size() == pending.size()) pending = fixed;
-    auto work = [&](const PromptCacheLayer& layer) {
-        return layer.saved_ms > 0 ? layer.saved_ms : layer.bytes * ms_per_byte[(size_t) layer.gpu];
-    };
-    std::vector<bool> cached(layers.size(), false);
-    for (const auto& layer : layers)
-        if (layer.bytes) pending[(size_t) layer.gpu] += work(layer);
-    while (budget > 0) {
-        size_t best = layers.size();
-        double slowest = -1.0;
-        for (size_t il = 0; il < layers.size(); ++il) {
-            const auto& layer = layers[il];
-            if (cached[il] || layer.bytes == 0 || layer.bytes > budget) continue;
-            const size_t gpu = (size_t) layer.gpu;
-            const double cost = pending[gpu];
-            if (best == layers.size() || cost > slowest || (cost == slowest && layer.bytes > layers[best].bytes)) {
-                best = il;
-                slowest = cost;
-            }
-        }
-        if (best == layers.size()) break;
-        const auto& layer = layers[best];
-        pending[(size_t) layer.gpu] -= work(layer);
-        budget -= layer.bytes;
-        cached[best] = true;
-        chosen.push_back(best);
-    }
-    return chosen;
-}
 
 /// A MoE layer's routed experts in VRAM (the INFO line's vram_slots, the Monitor's "Where the experts live"): those a GPU
 /// holds - whole (the layer split: the layer's own slot map) or a slice of (tensor parallel: each member's and each
@@ -271,11 +117,10 @@ inline double mtp_rows_bytes(long long chunk, long long n_embd) { return (double
 /// cores, the indexer's picks kept by a mask): what its buffers come to for a span of `dense` key positions at most.
 /// The engine's plan counts them and its scratch allocates them from these same three, so a span the plan took is a
 /// span the GPUs hold.
-/// Scores and probabilities for a sub-batch. Hy4-Flash's indexed layers have at most 32 heads. Hy4 uses all `H`.
-inline size_t dense_att_values(size_t sub, size_t H, size_t n_swa, size_t dense, bool full = false) {
-    const size_t indexed_heads = full ? H : std::min<size_t>(H, 32);
-    const size_t stride = (dense + 7) / 8 * 8;
-    return std::max(sub * H * (n_swa + sub + 8), sub * indexed_heads * stride);
+/// - the scores and the probabilities (an F32 and an F16 value each): the sub-batch's rows (a token's `H` heads, 32
+///   counted at most as before) times the keys - a window layer's (`n_swa` + the sub-batch) or the span's;
+inline size_t dense_att_values(size_t sub, size_t H, size_t n_swa, size_t dense) {
+    return std::max(sub * H * (n_swa + sub + 8), sub * std::min<size_t>(H, 32) * dense);
 }
 /// - the cache's F16 rows a layer's sub-batches read in order (an 8-bit cache's dequantized there): a window's and a
 ///   chunk's, or the span's and a sub-batch's;

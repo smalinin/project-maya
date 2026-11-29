@@ -70,14 +70,6 @@ void hc_post_norm(float* x, int T, int hc, int E, const float* y, const float* p
 /// RoPE (ggml's NORM: consecutive pairs) in place over dims [off, off + n_rot) of every head: x[t][h][ld], h < nh,
 /// theta = pos[t] base^(-i / n_rot)
 void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s);
-struct RopeAxes {
-    const int* pos = nullptr;
-    int stride = 0, height = 0, width = 0;
-    bool split_pairs = false;
-};
-void imrope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base,
-            RopeAxes axes, cudaStream_t s);
-void indexer_norm(float* x, int T, int n, const float* weight, const float* bias, float eps, cudaStream_t s);
 /// A window's queries q [T][H][k] (k = nope + n_rot = 256) in one launch: rope over the last n_rot of each head, those
 /// rotated values into qcat [T H][ldq] at column kl (copy_cols), and the first nope values' int8 rows for k_b
 /// (q8_heads' layout).  false: not these shapes - nothing done (rope, q8_heads and copy_cols instead)
@@ -115,7 +107,7 @@ void kv_need(const int* keys, int ldk, const int* nk, int T, const int* list, in
 /// drop[2i + 1] (the slots given back); set and drop in host memory (mapped)
 void kv_hidx(const int* set, int n_set, const int* drop, int n_drop, int* hidx, cudaStream_t s);
 void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, float eps, const int* pos, float base,
-              uint16_t* cache, int ring, cudaStream_t s, bool q8 = false, const KvHost& hs = KvHost{}, RopeAxes axes = {});
+              uint16_t* cache, int ring, cudaStream_t s, bool q8 = false, const KvHost& hs = KvHost{});
 /// The picked rows of a sub-batch side by side: dst[t * ldk + j] = the cache row (row_bytes bytes, F16 or 8-bit: as
 /// stored) of position keys[t * ldk + j], j < nk[t] - the attention then reads dst as a cache of consecutive rows
 /// (lo[t] = t * ldk), each row fetched once whichever heads read it.
@@ -138,6 +130,13 @@ size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys);
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
                float* out, cudaStream_t s, bool q8 = false, Q8Out q8o = {});
+/// A prompt's attention in one pass on NVIDIA's tensor cores (attn_flash_kernel): out[t][h] (512 values) for T tokens
+/// at positions pos[t], each over its window (keys null: the `window` positions up to its own; window 0: every one
+/// from 0) or its list keys[t][0 .. nk[t]) (positions); the cache's rows `ring` (0: a row a position), Q8 or F16; the
+/// heads' sinks.  false: not taken here (AMD, HY4_ATTN_FLASH=0, a shape it does not take) - the caller's path instead
+bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
+                int ldk, const int* nk, const int* pos, int window, float scale, const float* sinks, float* out,
+                cudaStream_t s, bool q8);
 /// The same over keys[t][0 .. nk[t]) on an RDNA GPU's matrix cores (gfx11; HY4_ATTN_WMMA=0 off, =1 also gfx12): a
 /// prompt's tokens past the dense span - within rounding of attention's sums (F16 products of a split query and
 /// split probabilities, in another order), so never a token window's.  false: not taken (another GPU, H not a
@@ -242,17 +241,11 @@ bool ix_score_wmma(const float* q, const float* wt, int T, int heads, int dim, c
 /// ... from the heads' dot products of a GEMM (the prompt path): S[(t heads + h) ldS + j] = q[t][h] . pk[g0 + j],
 /// j < n -> score[t][g0 + j] as ix_score's (the same sum over the heads; -inf from nv[t] on)
 void ix_reduce(const float* S, size_t ldS, const float* wt, int T, int heads, const int* pos, int kpool, int g0, int n,
-               float* score, size_t ld, cudaStream_t s, bool token_indexer = false);
+               float* score, size_t ld, cudaStream_t s);
 /// The attention keys of each token: the top min(nv, top) of its scores' pools (their kpool positions each), then its
 /// own group's positions up to itself -> keys[t][0 .. nk[t]), ldk apart
 void ix_select(const float* score, size_t ld, int T, const int* pos, int kpool, int top, int* keys, int ldk, int* nk,
-               cudaStream_t s, bool token_indexer = false);
-/// Full Hy4's token selector over at most n visible keys. Reuses workspace for per-tile candidates.
-bool ix_select_tiled(const float* score, size_t ld, int T, const int* pos, int n, int top, int* keys, int ldk, int* nk,
-                     int* workspace, size_t workspace_ints, cudaStream_t s);
-/// DFly2 reuses the committed row's picks, in order, followed by each draft row's causal tail.
-void dfly_key_lists(const int* picks, const int* count, int capacity, int pos, int rows, int* keys, int ldk, int* nk,
-                    cudaStream_t s);
+               cudaStream_t s);
 /// Tensor parallel's exchange of those picks: ix_pack writes the min(nv, top) picked pools of T tokens as 16-bit
 /// numbers into wire (mapped host memory, rows ldw apart - a multiple of 8) and fences them for the host; ix_unpack
 /// makes keys[t][0 .. nk[t]) again from such rows (read past every cache) - ix_select's own keys, the tail its own
@@ -260,15 +253,20 @@ void ix_pack(const int* keys, int ldk, int T, const int* pos, int kpool, int top
              cudaStream_t s);
 void ix_unpack(const uint16_t* wire, int ldw, int T, const int* pos, int kpool, int top, int* keys, int ldk, int* nk,
                cudaStream_t s);
+/// DFly2 drafter's per-layer key lists built directly on the GPU from snap[i][row][0..snap_nk[i][row]):
+/// each row j < T gets the picks in [0, pos) in order followed by pos .. pos + j, into keys[i][j][0..ldk) and nk[i][j].
+void dfly_expand_keys(const int* snap, const int* snap_nk, int n_layers, int W, int row, int maxk, int pos, int T,
+                      int* keys, int ldk, int* nk, cudaStream_t s);
 
 /// The prompt path's attention as two GEMMs (the model's cuBLAS calls) and this between them: S [T H][nkr] (rows ldS
 /// apart) the scores of tokens t (positions pos[t]) and heads h against the keys at positions k0 .. k0 + nkr - 1 ->
 /// P (F16, ldP) = softmax(scale S, the head's sink) over the keys the token sees: window > 0 the last `window`
 /// positions up to its own, else mask[t][j] == 0 (the indexer's picks, dsa_mask); 0 elsewhere
 /// (window < 0: the mask alone - the keys a list, not the positions from k0: dsa_mask_list's)
+/// (nv >= 0: only the first nv columns are keys - the rest the callers' padding to a multiple of 8, P 0 there)
 void attn_softmax(const float* S, size_t ldS, int T, int H, int nkr, int k0, const int* pos, int window,
                   const float* mask, size_t ldm, float scale, const float* sinks, uint16_t* P, size_t ldP,
-                  cudaStream_t s);
+                  cudaStream_t s, int nv = -1);
 /// mask[t][j] = 0 for every key position k0 + j among keys[t][0 .. nk[t]), -inf for the others
 void dsa_mask(const int* keys, int ldk, const int* nk, int T, int k0, int nkr, float* mask, size_t ldm, cudaStream_t s);
 /// dst[j] = the latent cache row of position k0 + j (row p % ring), j < n: a ring's rows in position order
@@ -287,10 +285,13 @@ void ix_union(const int* keys, int ldk, const int* nk, int T, int kpool, int n_p
 /// dsa_mask over the columns of such a list (pool g's kpool positions at columns col[g] kpool ..): ncol columns
 void dsa_mask_list(const int* keys, int ldk, const int* nk, int T, const int* col, int kpool, int ncol, float* mask,
                    size_t ldm, cudaStream_t s);
-/// Convert rows to F16. If scale is supplied, downscale rows outside the F16 range by a power of two.
-void to_f16(const float* src, size_t lds, int rows, int n, uint16_t* dst, size_t ldd, cudaStream_t s,
-            float* scale = nullptr);
-void restore_scale(float* rows, size_t ld, int n_rows, int n, const float* scale, cudaStream_t s);
+/// The prompt path.  dst[r][i] = F16(src[r * lds + i]), i < n
+void to_f16(const float* src, size_t lds, int rows, int n, uint16_t* dst, size_t ldd, cudaStream_t s);
+/// (the busy experts' FP16 GEMMs, hy4_model.cu's experts_fat) dst[j][0 .. k) = F16 of x[idx[j]][0 .. k), n rows
+void gather_f16(const float* x, size_t ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s);
+/// ... h[j * ldh + c] = F16 of silu(min(g, limit)) clamp(u, -limit, limit) (limit 0: none), g = gu[j][c] and u =
+/// gu[j][ff + c] (F16, the gate | up GEMM's rows) - ds4_iq's swiglu on those values
+void swiglu_gu16(const uint16_t* gu, int n, int ff, float limit, uint16_t* h, size_t ldh, cudaStream_t s);
 /// dst[i] = the F32 of BF16 src[i] (exact), n values
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 /// A chunk's expert entries sorted by expert for ds4_iq's sets: entry e = t n_used + j of ids; bounds[x .. x + 1] the

@@ -389,12 +389,12 @@ class Picker(unittest.TestCase):
 
     def test_local_setup_is_listed_before_publication(self):
         got = self.rows()
-        self.assertEqual(got["rows"][-4:], ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
+        self.assertEqual(got["rows"][-5:], ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL, "Ling-3.2-air"])
         self.assertEqual(got["family"], "glm")
 
     def test_listed_once_published(self):
         got = self.rows(man=manifest())
-        self.assertEqual(got["rows"][-4:], ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
+        self.assertEqual(got["rows"][-5:], ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL, "Ling-3.2-air"])
         about = got["about"]["Hy4-Flash"]
         for part in ("Tencent's Hy4-flash", "Hy4-Flash-Maya-XS (108 GB)", "NVIDIA from V100 on", "Linux or Windows",
                      "pictures (its vision tower", "thinking High or Off", "tool calls", "Tencent's own Q4_K_M (AngelSlim",
@@ -505,7 +505,7 @@ class Gate(unittest.TestCase):
     def test_cmake_builds_it_for_cuda_and_hip(self):
         text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         at = text.index("add_executable(maya-hy4 ")
-        self.assertIn("if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)", text[at - 60:at])
+        self.assertIn("if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)", text[at - 110:at])
         # (its vision tower's BF16 type on HIP: the compat header, not CUDA's own)
         self.assertTrue((ROOT / "include" / "maya" / "hip_compat" / "cuda_bf16.h").exists())
 
@@ -2337,6 +2337,28 @@ class Setup(unittest.TestCase):
                 self.assertEqual(len(runs), 2)
                 maya.hy4_pack_step(a, d, files)                  # (the tower left out: built again without it)
                 self.assertEqual((len(runs), runs[-1][runs[-1].index("--mmproj") + 1]), (3, "none"))
+
+    def test_a_shared_model_dir_keeps_other_models_vision_files(self):
+        """#1264: a --model-dir shared with Inkling holds Inkling's mmproj; Hy4's setup takes only an mmproj of Hy4's
+        projector (clip.projector_type hy_v4_flash), so with Inkling's file alone it has none of its own yet."""
+        import struct
+
+        def mmproj(path: Path, projector: str):
+            def s(x: str) -> bytes:
+                b = x.encode()
+                return struct.pack("<Q", len(b)) + b
+            kv = [("general.architecture", "clip"), ("general.type", "mmproj"), ("clip.projector_type", projector)]
+            body = b"".join(s(k) + struct.pack("<I", 8) + s(v) for k, v in kv)
+            path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, len(kv)) + body)
+
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            mmproj(d / "mmproj-Inkling-2-Mini-F16.gguf", "inkling2")
+            self.assertIsNone(maya.hy4_vision_file(d, "maya-xs"))
+            (d / "mmproj-broken.gguf").write_bytes(b"not a gguf")
+            self.assertIsNone(maya.hy4_vision_file(d, "maya-xs"))
+            mmproj(d / "mmproj-Hy4-own.gguf", "hy_v4_flash")
+            self.assertEqual(maya.hy4_vision_file(d, "maya-xs"), d / "mmproj-Hy4-own.gguf")
 
     def test_the_ngram_table_from_mayas_repo(self):
         """Tencent's own Q4_K_M: its trunk from AngelSlim's repo at the commit it is pinned at, its n-gram table the

@@ -22,12 +22,11 @@ namespace hy4 {
 class Lane {
 public:
     /// threads: workers besides the caller (0: the caller alone); < 0: one a physical core but the caller's
-    explicit Lane(int threads, int core_offset = 0);
+    explicit Lane(int threads);
     ~Lane();
     Lane(const Lane&) = delete;
     Lane& operator=(const Lane&) = delete;
-    void parallel_for(int n, const std::function<void(int)>& f, const std::vector<int>* node_of = nullptr,
-                      bool pin_caller = true);
+    void parallel_for(int n, const std::function<void(int)>& f, const std::vector<int>* node_of = nullptr);
     int threads() const;
     int nodes() const;
     /// every worker asleep - no job for longer than the spin (between answers); false for a lane of no workers
@@ -109,24 +108,12 @@ struct CpuExperts {
     // (0: g_stride / d_stride) the step from one expert's matrix to the next's - the GPU fetch's RAM store, where an
     // expert's three matrices lie side by side in one blob (gate, up, down at its offsets): the blob's bytes
     size_t step = 0;
-    const uint8_t* packed = nullptr;
-    const int* packed_slots = nullptr;
-    size_t packed_stride = 0, packed_up = 0, packed_down = 0;
-    const uint8_t* packed_expert(size_t e) const {
-        return packed && packed_slots[e] >= 0 ? packed + (size_t) packed_slots[e] * packed_stride : nullptr;
-    }
-    const uint8_t* G(size_t e) const {
-        const uint8_t* p = packed_expert(e);
-        return p ? p : gate + e * (step ? step : g_stride);
-    }
-    const uint8_t* U(size_t e) const {
-        const uint8_t* p = packed_expert(e);
-        return p ? p + packed_up : up + e * (step ? step : g_stride);
-    }
-    const uint8_t* D(size_t e) const {
-        const uint8_t* p = packed_expert(e);
-        return p ? p + packed_down : down + e * (step ? step : d_stride);
-    }
+    // (HY4_PSTREAM: an expert's blob in pinned RAM, gate / up / down at these offsets - null: the matrices above)
+    const uint8_t* const* blobp = nullptr;
+    size_t off_g = 0, off_u = 0, off_d = 0;
+    const uint8_t* G(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_g : gate + e * (step ? step : g_stride); }
+    const uint8_t* U(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_u : up + e * (step ? step : g_stride); }
+    const uint8_t* D(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_d : down + e * (step ? step : d_stride); }
     float limit = 0.0f;
     std::shared_ptr<Q4xSet> q4x;         // (null: no copies for this layer)
     size_t q4x_gu = 0, q4x_d = 0;        // the form's bytes of an expert's gate (= up) matrix, its down matrix
@@ -218,8 +205,8 @@ bool q4x_memo_put(const std::string& path, const std::string& key, Q4xMemo m);
 const char* lane_kernels_id();
 
 /// out [T][n_embd] = each token's weighted sum of its entries' experts (rows with no entry: 0), x [T][n_embd]; the
-/// experts' weights read once per token group. Short decode windows can quantize each gate/up slice in the same job.
+/// experts' weights read once for up to 8 of their tokens.  Scratch is the lane's own (grown as needed).
 void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& entries, const float* x, int T,
-                 float* out, bool fuse_h_quant = false);
+                 float* out);
 
 }  // namespace hy4

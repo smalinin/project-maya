@@ -41,6 +41,10 @@ struct Options {
     bool mtp = false;             // load the MTP block (the GGUF's nextn layer, its BF16 rounded to Q8_0) for drafts
     bool dfly2 = false;           // load the DFly2 drafter (the pack's model.dfly_layers.* tensors) for drafts: a few
                                   // dense layers over the trunk's own caches, several tokens a pass (not with mtp)
+    int snap_every = 0;           // restore points (hy4_snap.hpp): every snap_every positions (a multiple of the
+                                  // indexer's pool, at least the window) the sliding-window rings' rows before it kept
+                                  // in pinned host memory, so a prompt that leaves the sequence where the rings no
+                                  // longer reach reads from the last point before the split instead of from 0 (0: none)
     std::vector<int> layer_split; // the first layer of each GPU after the first (empty: fill each GPU in turn)
     int kv = -1;                  // the latent cache's rows: 0 F16, 1 8-bit (the latent int8 in blocks of 32 with F16
                                   // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), -1
@@ -96,7 +100,6 @@ struct Stats {
     double cpu_ms = 0;                       // the CPU lane's time
     int64_t streamed = 0;                    // experts a prompt's chunks copied to the GPUs (not in VRAM)
     double stream_ms = 0;                    // ... their copies into the pinned bounce
-    int64_t draft_heads = 0, draft_skipped = 0; // correction heads run and skipped by device confidence checks
 };
 
 class Model {
@@ -118,8 +121,6 @@ public:
     bool draft(int tok, int64_t pos, int n, float floor, std::vector<int>& drafts, std::vector<float>& conf,
                std::string& err, int base = -1, float sure = 0.0f);
     bool has_mtp() const;
-    /// Begin recording the accepted generation routes for a new request, after its prompt has been read.
-    void begin_answer(int64_t first);
     /// The DFly2 drafter is loaded (Options::dfly2): draft() is then its pass - up to n tokens after `tok` from one
     /// pass over the trunk's caches (nothing to keep in step: a forward leaves it what it needs).  has_draft(): either
     /// drafter; draft_default(): the drafts a round the loaded one is made for (3: the MTP block; the drafter's own
@@ -139,12 +140,12 @@ public:
     /// The routings counted (with the profile read at the load) to Options::profile_out; no file named: nothing.
     /// HY4_HOT, in a start that learns (its file missing, or HY4_HOT_LEARN=1): its experts' scores to its file as well
     bool save_profile(std::string& err) const;
-    /// Before the next decode step, settle routes before the committed position and periodically swap hot experts.
-    /// A failed swap leaves the model unusable. The caller must end the run.
-    bool adapt_decode(int64_t end, std::string& err);
-    /// At an answer's end, count routes before `end` once. -1 means every row fed. Before save_profile and idle().
+    /// An answer's end: HY4_HOT counts the routes of its tokens fed before position `end` (the prompt and the answer's
+    /// tokens but its last - the rows drafting and a plain decode both read; a token window's rows count once kept),
+    /// so the next placement is the same with drafting on or off; -1: every row fed.  Before save_profile and idle()
     void answered(int64_t end);
-    /// Between requests, HY4_HOT applies the remaining expert swaps.
+    /// Between requests: HY4_HOT moves the experts in VRAM to what the scores call for (the answers' routing) - the
+    /// only place it moves them, so an answer runs on one placement; nothing where it is off
     void idle();
     /// Page-lock a host buffer the logits go to (the copies then run at the link's speed, not through the driver's
     /// staging); unpin it before it is freed.  false: left as it was
@@ -152,6 +153,27 @@ public:
     static void unpin(void* p);
     /// Whether a forward may start at pos (the sliding-window rings still hold the window before it)
     bool resumable(int64_t pos) const;
+    /// (Options::snap_every) The latest restore point at or before upto whose sequence is ids' start, put back
+    /// in the rings and the sequence cut there: its position (a forward may start there); 0: none (err: a CUDA error)
+    int64_t restore(const int* ids, int64_t upto, std::string& err);
+    /// Conversations kept aside (hy4_main.cpp's MAYA_HY4_SLOT_*: DeepSeek's #356, ported).  slot_save: the state of the
+    /// first toks.size() positions (toks: the caller's tokens in the caches, checked against the model's) - every
+    /// indexed layer's and the MTP block's rows of each position (latent row, pooled indexer keys), the rows of the
+    /// last `keep` positions of every ring (the sliding-window layers' latent rows, the indexer's value | gate, the
+    /// trunk's final states the MTP block reads), and the tokens - into `out`, by position (a start with another ring
+    /// size loads it).  slot_load puts it back in place of the caches' conversation: a forward from any position the
+    /// slot holds a window for (the last one, or back to n - keep + 512) then gives what it would have without the
+    /// switch.  A load that fails after writing any row leaves the model empty (end 0).  0 / false: err says why.
+    /// (KV streaming and KV spill: the rows by position as well - from pinned memory and the drive, back into both)
+    uint64_t slot_save(const std::vector<int>& toks, int64_t keep, std::vector<uint8_t>& out, std::string& err);
+    bool slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks, int64_t& keep, std::string& err);
+    /// The engine and the model a slot is for: the version, the geometry, the rows' format, the MTP block, the pack's
+    /// files and sizes (a slot of another is refused)
+    std::string slot_identity() const;
+    /// A slot's bytes for n positions keeping `keep` ring rows
+    uint64_t slot_bytes(int64_t n, int64_t keep) const;
+    /// The ring's rows (a slot keeps at most this many)
+    int64_t ring_rows() const;
     /// The positions processed so far (the next forward's pos0 when continuing)
     int64_t end() const;
 
@@ -164,7 +186,9 @@ public:
     /// the most tokens a forward reads at once (the prompt path's chunk): a prompt in calls of this many reports its
     /// progress between them
     int chunk() const;
-    int prompt_batch() const;       // maximum number of tokens to group for pipelined text prefill
+    /// (HY4_PP) whether a forward of n prompt tokens now would take HY4_PP's pipelined path (its gates, side-effect
+    /// free; false with HY4_PP unset) - the server reads such a prompt in one forward instead of a chunk a call
+    bool pipelines(int n) const;
     /// the GPUs a layer is split over (tensor parallel: 2 or more; 1: the layer split or one GPU)
     int tensor_parallel() const;
     int eos() const;
@@ -185,11 +209,9 @@ public:
     /// Kept until set_images({}) at the request's end (the drafts' first step may read rows of the prompt).
     struct Image {
         int64_t start = 0;
-        int width = 0, height = 0;  // token grid, including the newline column
         std::vector<float> rows;
     };
     const VisionGeo* vision() const;
-    const char* name() const;
     /// Where a picture's room comes from: "chunk" - lent by the head GPU's prompt buffers (idle while a picture is
     /// read; no VRAM kept for pictures), "free" - kept free between pictures (HY4_VISION_LEND=0);
     /// nullptr: no tower.  Its bytes for the largest picture this start reads; the pictures read so far each way.

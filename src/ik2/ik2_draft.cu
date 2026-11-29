@@ -174,6 +174,7 @@ uint16_t f2bf_host(float f) {   // (round to nearest even: exact for a value tha
 struct Src {
     StFile st;                              // mtp.safetensors
     std::unique_ptr<maya::GgufFile> g;    // or the GGUF
+    bool verbatim = false;                  // (a GGUF that keeps the safetensors names, under "mtp.": arch inkling2-mtp)
 };
 
 bool is_gguf(const std::string& path) {
@@ -185,7 +186,8 @@ bool is_gguf(const std::string& path) {
     return yes;
 }
 
-std::string gguf_name(const std::string& n) {
+std::string gguf_name(const std::string& n, bool verbatim) {
+    if (verbatim) return "mtp." + n;
     static const std::map<std::string, std::string> top = {
         {"fuse_weight", "dspark_fuse.weight"},
         {"mask_embed", "mask_embd.weight"},
@@ -224,7 +226,7 @@ std::string gguf_name(const std::string& n) {
 
 // the GGUF tensor of a safetensors name, its shape checked (GGUF dims run the other way: [in, out])
 const maya::TensorInfo& g_tensor(const Src& s, const std::string& n, const std::vector<int64_t>& shape) {
-    const std::string gn = gguf_name(n);
+    const std::string gn = gguf_name(n, s.verbatim);
     const maya::TensorInfo* t = s.g->find(gn);
     if (!t) throw std::runtime_error("drafter: no tensor " + gn + " in the GGUF");
     bool same = t->shape.size() == shape.size();
@@ -236,8 +238,8 @@ const maya::TensorInfo& g_tensor(const Src& s, const std::string& n, const std::
 // the first dimension (safetensors order) of a tensor
 int64_t src_dim0(const Src& s, const std::string& n) {
     if (s.g) {
-        const maya::TensorInfo* t = s.g->find(gguf_name(n));
-        if (!t || t->shape.size() != 2) throw std::runtime_error("drafter: no 2-D " + gguf_name(n));
+        const maya::TensorInfo* t = s.g->find(gguf_name(n, s.verbatim));
+        if (!t || t->shape.size() != 2) throw std::runtime_error("drafter: no 2-D " + gguf_name(n, s.verbatim));
         return (int64_t) t->shape[1];
     }
     const auto it = s.st.t.find(n);
@@ -301,6 +303,43 @@ void check_gguf(const maya::GgufFile& g, int C, int layers, int H, int KV, int F
         return v->num();
     };
     const auto* arch = g.get("general.architecture");
+    if (arch && arch->s == "inkling2-mtp") {   // (the original's config under its own names, the tensors BF16)
+        auto want = [&](const char* key, double v) {
+            if (num(key) != v)
+                throw std::runtime_error(std::string("drafter: the GGUF's ") + key + " is " + std::to_string(num(key)) +
+                                         ", this model's drafter has " + std::to_string(v));
+        };
+        want("inkling2-mtp.block_size", kBlock);
+        want("inkling2-mtp.hidden_size", C);
+        want("inkling2-mtp.num_hidden_layers", layers);
+        want("inkling2-mtp.num_attention_heads", H);
+        want("inkling2-mtp.num_key_value_heads", KV);
+        want("inkling2-mtp.intermediate_size", F);
+        want("inkling2-mtp.head_dim", 128);
+        want("inkling2-mtp.sliding_window_size", 1024);
+        want("inkling2-mtp.rope_theta", 1e6);
+        want("inkling2-mtp.markov_rank", 256);
+        if (std::fabs(num("inkling2-mtp.rms_norm_eps") - 1e-6) > 1e-9)
+            throw std::runtime_error("drafter: the GGUF's RMS epsilon is not 1e-6");
+        std::vector<uint64_t> expect;
+        if (taps == 4) expect = {5, 23, 41, 48};
+        else for (int l : {5, 11, 17, 23, 29, 35, 41, 48}) expect.push_back((uint64_t) l);
+        const auto* tl = g.get("inkling2-mtp.target_layer_ids");
+        bool ok = tl && tl->items.size() == expect.size();
+        for (size_t i = 0; ok && i < expect.size(); ++i) ok = tl->items[i].u == expect[i];
+        if (!ok) throw std::runtime_error("drafter: the GGUF's target_layer_ids are not the taps this engine gives");
+        const auto* loc = g.get("inkling2-mtp.local_layer_ids");
+        std::vector<bool> is_local(local.size(), false);
+        ok = loc != nullptr;
+        for (size_t i = 0; ok && i < loc->items.size(); ++i) {
+            ok = loc->items[i].u < local.size();
+            if (ok) is_local[loc->items[i].u] = true;
+        }
+        if (!ok || is_local != local) throw std::runtime_error("drafter: the GGUF's local_layer_ids are not this drafter's");
+        for (const auto& t : g.tensors())
+            if (t.type != 30) throw std::runtime_error("drafter: " + t.name + " is " + t.type_name() + " (an inkling2-mtp GGUF is read as BF16)");
+        return;
+    }
     if (!arch || arch->s != "dflash") throw std::runtime_error("drafter: the GGUF is not a DSpark drafter (architecture " +
                                                                (arch ? arch->s : std::string("?")) + ", dflash expected)");
     if (!g.find("dspark_hidden_out.weight"))
@@ -363,6 +402,11 @@ struct Drafter {
     float eps = 1e-6f, theta = 1e6f;
     bool q8 = false;   // the layers' matrices Q8_0 (a GGUF's): their inputs FP16, else BF16
     bool q5 = false;   // a GGUF with native Q5_K layer matrices
+    // (a GGUF's BF16 layer matrices on an NVIDIA card before sm_80 - no BF16 arithmetic there, the BLAS's BF16 product
+    //  ~8x slower than its FP16 one: Inkling-2-Small's drafter 40 ms a step on a V100 - as FP16 (every BF16 value of
+    //  FP16's range the same value), their inputs FP16: the drafts only, never an answer.  Q8_0 GGUFs and
+    //  mtp.safetensors keep their path.)
+    bool h16 = false;
     bool kv8 = false;  // the layer without a window's context rows FP8 E4M3, K times k_scale, V times v_scale
     // (K is RMS-normed a head - |k| <= sqrt(128) x its norm's weight, 12.4 at most measured - V not: 17.7 at most
     //  measured; 448 is E4M3's largest value - powers of two, so the scaling itself rounds nothing)
@@ -509,6 +553,9 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
        "gemm_bf");
 }
 void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, float* Y, int ldy) {
+#ifdef MAYA_USE_HIP   // (AMD: no FP16-in F32-out product in the BLAS - the kernel of gemm_bf, reading FP16; drafts only)
+    if (k::gemm_f16_cols(W, N, K, (const uint16_t*) X, T, Y, ldy, d->s)) return;
+#endif
     const float one = 1.0f, zero = 0.0f;
     cb(cublasGemmEx(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, W, CUDA_R_16F, K, X, CUDA_R_16F, K, &zero, Y,
                     CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
@@ -518,11 +565,17 @@ void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, f
 void gemm(Drafter* d, const DMat& W, int N, int K, const uint16_t* X, int T, float* Y, int ldy) {
     if (W.q) k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
     else if (W.q5) k::q5_tile(W.q5, N, K, X, T, Y, ldy, d->s);
+    else if (d->h16) gemm_h(d, W.bf, N, K, X, T, Y, ldy);   // (W.bf FP16 then: h16)
     else gemm_bf(d, W.bf, N, K, X, T, Y, ldy);
 }
 void act(Drafter* d, const float* x, size_t n, uint16_t* y) {
-    if (d->q8) k::to_f16(x, n, y, d->s);
+    if (d->q8 || d->h16) k::to_f16(x, n, y, d->s);
     else k::to_bf16(x, n, y, d->s);
+}
+// (h16: a BF16 matrix's values as FP16, in place)
+__global__ void bf16_to_f16_kernel(uint16_t* p, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = __half_as_ushort(__float2half_rn(__uint_as_float((uint32_t) p[i] << 16)));
 }
 
 // y [N] = W [N][K] . x [K], both BF16, F32 sums - the Markov head's projection as a kernel of ours (a warp a row, a
@@ -593,7 +646,7 @@ void layer_mlp(Drafter* d, DLayer& l, float* out) {
     const bool separate = l.wu.bf || l.wu.q5;
     gemm(d, l.wgu, separate ? d->F : 2 * d->F, d->C, d->hb, T, d->gu, 2 * d->F);
     if (separate) gemm(d, l.wu, d->F, d->C, d->hb, T, d->gu + d->F, 2 * d->F);
-    if (d->q8) k::silu_mul_f16(d->gu, T, d->F, d->hb2, d->s);
+    if (d->q8 || d->h16) k::silu_mul_f16(d->gu, T, d->F, d->hb2, d->s);
     else k::silu_mul_bf16(d->gu, T, d->F, d->hb2, d->s);
     gemm(d, l.wd, d->C, d->F, d->hb2, T, out, d->C);
 }
@@ -655,6 +708,10 @@ DMat load_mat(Drafter* d, const Src& s, const std::vector<std::string>& names, c
         v.insert(v.end(), part.begin(), part.end());
     }
     m.bf = up16(d, v);
+    if (d->h16) {
+        bf16_to_f16_kernel<<<(unsigned) ((v.size() + 255) / 256), 256, 0, d->s>>>(m.bf, v.size());
+        cu(cudaStreamSynchronize(d->s), "the drafter's FP16 matrices");
+    }
     return m;
 }
 
@@ -736,12 +793,18 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     for (int i = 0; i < layers; ++i)
         local[i] = mini ? i != 1 : std::find(std::begin(local_ids), std::end(local_ids), i) != std::end(local_ids);
     if (f.g) {
+        const auto* arch = f.g->get("general.architecture");
+        f.verbatim = arch && arch->s == "inkling2-mtp";
         check_gguf(*f.g, C, layers, d->H, d->KV, d->F, d->taps, local);
-        // When every layer matrix is Q8_0, prepare FP16 inputs for q8_tile. Mixed layers use BF16 inputs.
-        bool all_q8 = true;
+        // (the layers' matrices on the tensor cores straight from their Q8_0 blocks - q8_tile, sm_75 on; else their
+        //  values in BF16, as mtp.safetensors' are read)
+        bool all_q8 = true, all_bf = true;
         for (const auto& t : f.g->tensors())
-            if (t.name.rfind("blk.", 0) == 0 && t.shape.size() == 2) all_q8 = all_q8 && t.type == 8;
-        d->q8 = all_q8 && k::arch_class() >= 75;
+            if (t.name.rfind("blk.", 0) == 0 && t.shape.size() == 2) all_q8 = all_q8 && t.type == 8, all_bf = all_bf && t.type == 30;
+        d->q8 = all_q8 && !f.verbatim && k::arch_class() >= 75;
+#if !defined(MAYA_USE_HIP)
+        d->h16 = !d->q8 && all_bf && k::arch_class() < 80;
+#endif
     }
     d->V = (int) src_dim0(f, "markov_head.markov_w1.weight");
     // fuse_weight [layers + 1][taps] -> softmax over each row
@@ -1020,7 +1083,7 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
     const int rk = 2 * d->R + 2 * C;
     for (int t = 0; t < proposals; ++t) {
         k::rnn_inputs(d->state, d->w1, d->toks + t, d->h + (size_t) (t + 1) * C, d->f_rnn, d->R, C, d->rnn_in, d->s);
-        if (dyn)
+        if (dyn || (d->h16 && rk % 256 == 0))   // (h16: the BLAS's BF16 product is the slow one there)
             rnn_proj_bf_kernel<<<(unsigned) ((3 * d->R + 3) / 4), 128, 0, d->s>>>(d->rnn_w, d->rnn_in, 3 * d->R, rk,
                                                                                   d->proj);
         else
@@ -1107,6 +1170,50 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
 #else
     d->head_tiles = major >= 8;   // (no mma.sync m16n8k16 before Ampere)
 #endif
+}
+
+namespace {
+// save_context / load_context: each layer's K then V rows of positions pos - w .. pos - 1 (w = min(pos, cap)), in
+// ring order from the oldest - the two pieces either side of the ring's end
+template <class F>
+void ctx_rows(const Drafter* d, int pos, F&& copy) {
+    const size_t KD = (size_t) d->KV * 128;
+    for (const auto& l : d->L) {
+        const int w = std::min(pos, l.cap);
+        if (w <= 0) continue;
+        const int s0 = (pos - w) % l.cap, n1 = std::min(w, l.cap - s0), n2 = w - n1;
+        // (rows FP8, FP16 or F32: load's kv8, the whole-context layer's FP16, a window's F32)
+        const size_t row = KD * (l.kc8 ? 1 : l.kc16 ? 2 : 4);
+        uint8_t* kc = l.kc8 ? l.kc8 : l.kc16 ? (uint8_t*) l.kc16 : (uint8_t*) l.kc;
+        uint8_t* vc = l.kc8 ? l.vc8 : l.kc16 ? (uint8_t*) l.vc16 : (uint8_t*) l.vc;
+        for (uint8_t* c : {kc, vc}) {
+            copy(c + (size_t) s0 * row, (size_t) n1 * row);
+            if (n2 > 0) copy(c, (size_t) n2 * row);
+        }
+    }
+}
+}  // namespace
+
+void save_context(const Drafter* d, int pos, std::vector<uint8_t>& out) {
+    size_t n = 0;
+    ctx_rows(d, pos, [&](uint8_t*, size_t b) { n += b; });
+    out.resize(n);
+    size_t at = 0;
+    ctx_rows(d, pos, [&](uint8_t* dev, size_t b) {
+        cu(cudaMemcpyAsync(out.data() + at, dev, b, cudaMemcpyDeviceToHost, d->s), "save_context");
+        at += b;
+    });
+    cu(cudaStreamSynchronize(d->s), "save_context");
+}
+
+void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in) {
+    size_t at = 0;
+    ctx_rows(d, pos, [&](uint8_t* dev, size_t b) {
+        if (at + b > in.size()) return;   // (not this drafter's rows: what is there stays, the drafts only worse)
+        cu(cudaMemcpyAsync(dev, in.data() + at, b, cudaMemcpyHostToDevice, d->s), "load_context");
+        at += b;
+    });
+    cu(cudaStreamSynchronize(d->s), "load_context");
 }
 
 }  // namespace ik2::draft

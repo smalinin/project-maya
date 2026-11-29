@@ -15,6 +15,7 @@
 
 #include "../src/hy4/hy4_kernels.cuh"
 #include "../src/hy4/hy4_plan.hpp"
+#include "../src/hy4/hy4_plan.hpp"
 
 namespace {
 
@@ -76,8 +77,8 @@ void rope_ref(double& a, double& b, double p, int i, int n_rot, double base) {
 }
 float h2f(__half h) { return __half2float(h); }
 
-void test_hc(int E) {
-    const int T = 3, hc = 4, HE = hc * E;
+void test_hc() {
+    const int T = 3, hc = 4, E = 3072, HE = hc * E;
     auto x = randn((size_t) T * HE), fn = randn((size_t) 2 * hc * HE, 0.02f), base = randn(2 * hc, 0.5f),
          scale = randn(2, 0.5f), nw = randn(E, 0.3f), y = randn((size_t) T * E), pw = randn(E, 0.3f);
     for (float& v : nw) v += 1.0f;
@@ -116,7 +117,7 @@ void test_hc(int E) {
         for (int d = 0; d < E; ++d) rcur[(size_t) t * E + d] = c[(size_t) d] * r2 * nw[(size_t) d];
     }
     const double e1 = rel(host(dcur, (size_t) T * E), rcur), e2 = rel(host(dpost, (size_t) T * hc), rpost);
-    std::printf("  hc_pre (+ norm, %d columns): cur rel %.2e, post rel %.2e\n", E, e1, e2);
+    std::printf("  hc_pre (+ norm): cur rel %.2e, post rel %.2e\n", e1, e2);
     CHECK(e1 < 1e-5 && e2 < 1e-6);
     // post-mix with the post norm
     dx2 = dev(x);
@@ -996,82 +997,62 @@ void test_kv_streaming() {
         cudaFree(d);
 }
 
-static void test_f16_range() {
-    constexpr int width = 3, stride = 4, rows = 2;
-    const std::vector<float> values = {2.0f, -0.5f, 65504.0f, 17.0f, 131072.0f, -65536.0f, 0.25f, 19.0f};
-    float* input = dev(values);
-    float* scales = dev(std::vector<float>(rows));
-    __half* converted = dev(std::vector<__half>(values.size()));
-    hy4::k::to_f16(input, stride, rows, width, reinterpret_cast<uint16_t*>(converted), stride, nullptr, scales);
-    CHECK(host(scales, rows) == std::vector<float>({1.0f, 8.0f}));
-    const auto half_values = host(converted, values.size());
-    std::vector<float> output = values;
-    for (int r = 0; r < rows; ++r)
-        for (int c = 0; c < width; ++c) {
-            const size_t i = (size_t) r * stride + c;
-            output[i] = h2f(half_values[i]);
-            CHECK(std::isfinite(output[i]));
+// dfly_expand_keys: the GPU kernel matches hy4::dfly_keys on the host bit-for-bit across layers, rows, and edge cases.
+void test_dfly_expand_keys() {
+    const int n_layers = 4, W = 8, row = 3, maxk = 200, ldk = 256, T = 5;
+    std::vector<int> snap_nk((size_t) n_layers * W, 0);
+    std::vector<int> snap((size_t) n_layers * W * maxk, -1);
+    const int picks_per_layer[4] = {180, 0, 5, 195};
+    std::uniform_int_distribution<int> pick(0, 50000);
+    for (int l = 0; l < n_layers; ++l) {
+        const int np = picks_per_layer[l];
+        snap_nk[(size_t) l * W + row] = np;
+        std::vector<int> v((size_t) np);
+        for (int& x : v) x = pick(rng);
+        // Include a few positions near typical pos values to exercise overlap with the recent tail [pos-7, pos+T-1]
+        if (np >= 5) {
+            v[0] = 0;
+            v[1] = 4;
+            v[2] = 998;
+            v[3] = 1000;
+            v[4] = 1002;
         }
-    float* projected = dev(output);
-    hy4::k::restore_scale(projected, stride, rows, width, scales, nullptr);
-    CHECK(host(projected, values.size()) == values);
-    cudaFree(projected);
-    cudaFree(converted);
-    cudaFree(scales);
-    cudaFree(input);
-}
-
-static void test_tiled_topk() {
-    constexpr int n = 65536, top = 2048, ldk = top + 1;
-    const std::vector<int> positions{0, top - 1, 8191, 8192, 32768, n - 1, n - 11};
-    const int T = (int) positions.size();
-    auto scores = randn((size_t) T * n);
-    for (int i = 0; i < n; ++i) {
-        scores[(size_t) (T - 2) * n + i] = 1.0f;
-        scores[(size_t) (T - 1) * n + i] = i % 5 == 0 ? 0.0f : -0.0f;
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+        snap_nk[(size_t) l * W + row] = (int) v.size();
+        for (size_t i = 0; i < v.size(); ++i)
+            snap[((size_t) l * W + row) * maxk + i] = v[i];
     }
-    auto* dscore = dev(scores);
-    auto* dpos = dev(positions);
-    const std::vector<int> blank((size_t) T * ldk, -1);
-    auto *ref = dev(blank), *keys = dev(blank);
-    auto *rc = dev(std::vector<int>(T)), *nk = dev(std::vector<int>(T));
-    const size_t workspace_ints = (size_t) T * n;
-    auto* workspace = dev(std::vector<int>(workspace_ints));
-    hy4::k::ix_select(dscore, n, T, dpos, 1, top, ref, ldk, rc, nullptr, true);
-    CHECK(hy4::k::ix_select_tiled(dscore, n, T, dpos, n, top, keys, ldk, nk, workspace, workspace_ints, nullptr));
-    CHECK(host(keys, blank.size()) == host(ref, blank.size()));
-    CHECK(host(nk, T) == host(rc, T));
-    CHECK(!hy4::k::ix_select_tiled(dscore, n, T, dpos, n, top, keys, ldk, nk, workspace, 1, nullptr));
-    cudaFree(workspace);
-    cudaFree(nk);
-    cudaFree(rc);
-    cudaFree(keys);
-    cudaFree(ref);
-    cudaFree(dpos);
-    cudaFree(dscore);
-}
-
-static void test_dfly_keys() {
-    constexpr int capacity = 2048, rows = 7, pos = 32000, stride = capacity + rows;
-    std::vector<int> picks(capacity);
-    for (int i = 0; i < capacity; ++i) picks[i] = i % 17 == 0 ? -1 : i % 29 == 0 ? pos + 1 : pos - 1 - i;
-    auto* gpu_picks = dev(picks);
-    auto* gpu_keys = dev(std::vector<int>(rows * stride, -1));
-    auto* gpu_sizes = dev(std::vector<int>(rows, -1));
-    for (int n : {0, 5, 127, 193, capacity}) {
-        auto* gpu_count = dev(std::vector<int>{n});
-        hy4::k::dfly_key_lists(gpu_picks, gpu_count, capacity, pos, rows, gpu_keys, stride, gpu_sizes, nullptr);
-        const auto keys = host(gpu_keys, rows * stride), sizes = host(gpu_sizes, rows);
-        std::vector<int> ref(rows * stride), ref_sizes(rows);
-        CHECK(hy4::dfly_keys(picks.data(), n, pos, rows, ref.data(), stride, ref_sizes.data()) > 0);
-        CHECK(sizes == ref_sizes);
-        for (int i = 0; i < rows; ++i)
-            CHECK(std::equal(keys.begin() + i * stride, keys.begin() + i * stride + ref_sizes[i], ref.begin() + i * stride));
-        cudaFree(gpu_count);
+    int *dsnap = dev(snap), *dsnap_nk = dev(snap_nk), *dkeys = nullptr, *dnk = nullptr;
+    cudaMalloc(&dkeys, sizeof(int) * n_layers * W * ldk);
+    cudaMalloc(&dnk, sizeof(int) * n_layers * W);
+    int bad = 0;
+    for (int pos : {0, 1, 7, 8, 9, 1000, 12345}) {
+        cudaMemset(dkeys, 0xaa, sizeof(int) * n_layers * W * ldk);
+        cudaMemset(dnk, 0xaa, sizeof(int) * n_layers * W);
+        hy4::k::dfly_expand_keys(dsnap, dsnap_nk, n_layers, W, row, maxk, pos, T, dkeys, ldk, dnk, 0);
+        const std::vector<int> gk = host(dkeys, (size_t) n_layers * W * ldk);
+        const std::vector<int> gn = host(dnk, (size_t) n_layers * W);
+        for (int l = 0; l < n_layers; ++l) {
+            const int np = snap_nk[(size_t) l * W + row];
+            std::vector<int> rk((size_t) W * ldk, -1), rn((size_t) W, 0);
+            const int ok = hy4::dfly_keys(snap.data() + ((size_t) l * W + row) * maxk, np, pos, T, rk.data(), ldk,
+                                          rn.data());
+            CHECK(ok != 0);
+            for (int r = 0; r < T; ++r) {
+                const int gn_r = gn[(size_t) l * W + r];
+                if (gn_r != rn[(size_t) r]) {
+                    ++bad;
+                    continue;
+                }
+                for (int i = 0; i < gn_r; ++i)
+                    bad += gk[((size_t) l * W + r) * ldk + i] != rk[(size_t) r * ldk + i];
+            }
+        }
     }
-    cudaFree(gpu_sizes);
-    cudaFree(gpu_keys);
-    cudaFree(gpu_picks);
+    std::printf("  dfly_expand_keys: %d mismatches across %d positions x %d layers x %d rows\n", bad, 7, n_layers, T);
+    CHECK(bad == 0);
+    for (int* p : {dsnap, dsnap_nk, dkeys, dnk}) cudaFree(p);
 }
 
 int main() {
@@ -1080,17 +1061,14 @@ int main() {
         std::printf("hy4_kernels_test: no GPU, skipped\n");
         return 0;
     }
-    test_hc(3072);
+    test_hc();
     test_attention();
     test_kv_streaming();
     test_router();
     test_indexer();
-    test_dfly_keys();
-    test_tiled_topk();
     test_engram();
     test_row_top();
-    test_hc(6144);
-    test_f16_range();
+    test_dfly_expand_keys();
     CHECK(hy4::k::errors() == 0);
     std::printf("hy4_kernels_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;

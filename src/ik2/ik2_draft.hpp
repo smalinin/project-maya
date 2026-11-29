@@ -77,5 +77,10 @@ size_t bytes(const Drafter* d);
 size_t weights_bytes(const std::string& path);
 /// Whether the GGUF uses packed Q5_K layer matrices, for the drafting calibration key.
 bool has_q5_matrices(const std::string& path);
+/// The context caches' rows of the positions before `pos` that their rings hold (each layer's last min(pos, cap)),
+/// copied to the host (out, resized) / back from it - a session put aside and taken up again (--serve's session
+/// cache).  Synchronous.
+void save_context(const Drafter* d, int pos, std::vector<uint8_t>& out);
+void load_context(Drafter* d, int pos, const std::vector<uint8_t>& in);
 
 }  // namespace ik2::draft
