@@ -2737,6 +2737,11 @@ def child_env(cfg: dict) -> dict:
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
     # older MAYA_ one, and some of the engines' settings are read by their MAYA_ name alone (issue #686)
     maya_names.export_env(env, cfg.get("env"))
+    # Profiles created before the multi-GPU peer mode used the layer split for local Small models.
+    inst = cfg.get("installer") or {}
+    if (models.family(cfg) == "ik2" and inst.get("ik2_quant") == "local" and
+            inst.get("ik2_variant") == "small" and len(gpu_list(cfg)) >= 3 and sys.platform.startswith("linux")):
+        env.setdefault("IK2_LAYER_SPLIT", "1")
     # DeepSeek's fast prompt reading (the config's "fast_prefill", the Models page's switch, --fast-prefill on|off):
     # the long prompt's skip as a per-layer cone in maya-ds4 (DS4_YOCO_CONE).  Opt-in - the same sums, but a kernel's
     # choice goes by its row count, so the bits (and an answer) can shift slightly; a config without it: the engine's
