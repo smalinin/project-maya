@@ -1041,6 +1041,17 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(plain.get("CUDA_DEVICE_ORDER"), os.environ.get("CUDA_DEVICE_ORDER"))
 
 
+    def test_legacy_inkling_small_keeps_layer_split(self):
+        from serve.server import child_env
+        cfg = {"exe": "/tmp/maya-ik2", "gpu": [0, 1, 2, 3, 4, 5],
+               "installer": {"family": "ik2", "ik2_quant": "local", "ik2_variant": "small"}}
+        with unittest.mock.patch("serve.server.sys.platform", "linux"), \
+                unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(child_env(cfg)["IK2_LAYER_SPLIT"], "1")
+            self.assertEqual(child_env({**cfg, "env": {"IK2_LAYER_SPLIT": "0"}})["IK2_LAYER_SPLIT"], "0")
+            self.assertNotIn("IK2_LAYER_SPLIT", child_env({**cfg, "gpu": [0, 1]}))
+
+
 class RecordingPrompt(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_ids = list(ids)
