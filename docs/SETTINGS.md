@@ -3033,7 +3033,8 @@ For local GGUFs, setup can link the model, a matching vision projector and an ex
 **Defaults**: temperature 1.0, top-p 1.0 (its card and files name none); the thinking level High, the template's own
 default (0.9). The setup writes `IK2_KV=fp8` (the FP8 cache) and `--drafting auto` with its MTP block
 (`Inkling-2-Small-MTP-BF16.gguf`). The template is thinkingmachines' (`tools/ik2/chat_template.jinja`), which takes every level by name:
-none, low (0.2), medium (0.7), high (0.9), xhigh and max (0.99); Off is none.
+none, low (0.2), medium (0.7), high (0.9), xhigh and max (0.99); Off is none. Small can still reason at that effort;
+with Off, the server hides its reasoning and returns the final answer, for text and pictures alike.
 
 Engine flags: `--max-context N` (262144), `--cache-gb N` (60: the expert cache's most, less if VRAM is short),
 `--gpus N`, `--threads N` (8: the loading and the CPU lane), `--eos a,b`. On a layer split, `--draft PATH` uses the

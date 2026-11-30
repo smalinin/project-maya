@@ -3129,8 +3129,8 @@ class RequestStat:
 
 
 class Service:
-    # Inkling 2 Small (main(): its config): a picture with thinking off gets the model's thinking segment, hidden
-    # (prepare, IK2_HIDDEN_THINK).  Mini answers those plainly in its text segment and keeps it, as before.
+    # Inkling 2 Small (main(): its config): thinking off opens the model's thinking segment, hidden
+    # (prepare, IK2_HIDDEN_THINK).  Mini answers plainly in its text segment and keeps it, as before.
     ik2_hidden_think = False
 
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
@@ -4402,12 +4402,10 @@ class Service:
             # first segment may be a call.)
             kwargs = {**kwargs, "enable_thinking": False}
             prefill = "<|message_model|><|content_text|>"
-            if self.ik2_hidden_think and media_of(messages):
-                # Inkling 2 Small, a picture: at that level the model still reasons first - and with its text segment
-                # opened, it wrote that reasoning as the answer's text, then a second text message with the answer
-                # ("The user is asking ... I should answer directly.The word written is ...").  The prompt opens its
-                # thinking segment instead, as with thinking on, and run() keeps that reasoning out of the answer.
-                # (Text requests, and Mini: as before.)
+            if self.ik2_hidden_think:
+                # Small still reasons at its lowest effort, for text as well as pictures. Opening its text segment
+                # can put that reasoning in the answer ("The user wants only the number ...42"). Open its thinking
+                # segment instead; run() hides those events and keeps the final text. Mini keeps its text opening.
                 prefill = IK2_HIDDEN_THINK
         given["_prefill"] = prefill
         given["_starts"] = starts
@@ -5184,7 +5182,7 @@ class Service:
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
-        hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
+        hidden thinking (prepare: thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
         answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
         if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
             return without_reasoning(answer)

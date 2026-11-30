@@ -386,7 +386,7 @@ class PicturesThinkingOff(unittest.TestCase):
     """Thinking off with a picture (v1.1.85 pre-release check): at that level the model still reasons first, and with
     the prompt opening its text segment it wrote that reasoning as the answer ("The user is asking ... I should answer
     directly.The word written is ...").  The prompt now opens its thinking segment, and the reasoning stays out of the
-    answer.  Text requests, and pictures with thinking on, are as before."""
+    answer. Text requests use the same path; thinking on and Mini keep their existing behavior."""
 
     PIC_FIRST = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
                                              {"type": "text", "text": "What word is written?"}]}
@@ -444,8 +444,17 @@ class PicturesThinkingOff(unittest.TestCase):
         self.assertFalse(Q.is_ik2_mini(Defaults.CFG))                                    # Small: on
         self.assertTrue(Q.is_ik2_mini({"installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}))   # Mini: off
 
-    def test_text_requests_as_before(self):
-        svc, eng, tok = self.service("Paris" + END)
+    def test_text_reasoning_stays_out_of_the_answer(self):
+        script = "The user wants only the number. 17 plus 25 is 42." + END + MODEL + TEXT + "42" + END
+        for off in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}}):
+            with self.subTest(off=off):
+                svc, eng, tok = self.service(script)
+                got = answer(svc, {"messages": [{"role": "user", "content": "What is 17 plus 25? Only the number."}], **off})
+                self.assertEqual((got["content"], got["reasoning"]), ("42", ""))
+                self.assertTrue(tok.decode(eng.prompts[0]).endswith(END + MODEL + THINK))
+
+    def test_text_mini_as_before(self):
+        svc, eng, tok = self.service("Paris" + END, small=False)
         got = answer(svc, {"messages": ASK, "reasoning_effort": "none"})
         self.assertEqual((got["content"], got["reasoning"]), ("Paris", ""))
         self.assertTrue(tok.decode(eng.prompts[0]).endswith(END + MODEL + TEXT))
