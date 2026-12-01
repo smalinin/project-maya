@@ -22,6 +22,7 @@ namespace hy4 {
 
 struct Options {
     std::string pack;
+    std::string drafter;          // --drafter GGUF: external DFly2 weights; empty keeps the pack's drafter
     std::vector<int> gpus;        // empty: every visible GPU
     int64_t max_ctx = 32768;
     int ring_slack = 16384;       // positions a sliding-window ring keeps beyond its window (how far a rewind may go

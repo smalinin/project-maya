@@ -3969,7 +3969,8 @@ struct Model::Impl {
             err = "--mtp and --dfly2: one drafter at a time (the MTP block, or the DFly2 drafter)";
             return false;
         }
-        if (!pk.load(o.pack, err)) return false;
+        if (!pk.load(o.pack, err, o.drafter)) return false;
+        if (!o.drafter.empty()) info.push_back("INFO selected DFly2 GGUF: " + o.drafter);
         {   // (AMD: the prompt GEMMs' measured kernels - the pack's lt-picks.txt, or HY4_LT_STORE's file; empty: none kept)
             const char* ls = std::getenv("HY4_LT_STORE");
             lt::set_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str(), "HY4_LT_STORE");
@@ -11305,6 +11306,7 @@ std::string draft_key(const Options& o) {
                   o.kv_streaming, (long long) o.kv_resident, o.vision ? 1 : 0, split.c_str(), o.gpu_fetch.c_str(),
                   hot ? hot : "");
     d += buf;
+    d += maya::hy4_drafter::identity(o.drafter);
     return q4x_memo_key(d, o.cpu_threads);
 }
 int Model::late_check(bool loaded) {

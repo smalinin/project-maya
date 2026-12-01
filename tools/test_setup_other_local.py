@@ -252,7 +252,8 @@ class LocalOther(unittest.TestCase):
         self.assertTrue(cfg["installer"]["draft_block"])
         pack = Path(maya.flag_value(cfg["args"], "--pack"))
         self.assertTrue(maya.hy4_pack_has_vision(pack))
-        self.assertEqual([f.resolve() for f in maya.pack_index_files(pack)], [first, second, drafter, vision])
+        self.assertEqual([f.resolve() for f in maya.pack_index_files(pack)], [first, second, vision])
+        self.assertEqual(Path(maya.flag_value(cfg["args"], "--drafter")).resolve(), drafter)
         self.assertTrue(all(f.is_symlink() for f in maya.pack_index_files(pack)))
 
     def test_hy4_embedded_mtp_without_an_external_file(self):

@@ -378,8 +378,43 @@ def hy4_has_mtp(cfg: dict) -> bool:
         return False
 
 
+def hy4_drafter_path(cfg: dict) -> Path | None:
+    """The explicitly selected DFly2 GGUF, else the file indexed by an older Hy4 pack."""
+    selected = flag(cfg.get("args") or [], "--drafter")
+    if selected:
+        p = Path(selected).expanduser()
+        return p if p.is_absolute() else Path(cfg.get("cwd") or ".") / p
+    pack = pack_of(cfg)
+    if pack is None:
+        return None
+    try:
+        model_dir = pack.parent
+        for line in (pack / "hy4.txt").read_text(encoding="utf-8").splitlines():
+            if line.startswith("model_dir "):
+                model_dir = Path(line.split(None, 1)[1]).expanduser()
+                if not model_dir.is_absolute():
+                    model_dir = Path(cfg.get("cwd") or ".") / model_dir
+                break
+        files, fallback = {}, None
+        for line in (pack / "tensors.txt").read_text(encoding="utf-8").splitlines():
+            if line.startswith("file "):
+                _, index, name = line.split(None, 2)
+                p = Path(name.strip())
+                p = p if p.is_absolute() else model_dir / p
+                files[index] = p
+                if p.suffix.lower() == ".dfly2" or "drafter" in p.name.lower() or "dfly" in p.name.lower():
+                    fallback = p
+            elif line.startswith("t model.dfly_layers."):
+                return files.get(line.split()[3])
+        return fallback
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
 def hy4_has_dfly2(cfg: dict) -> bool:
-    """Hy4-flash's pack names a DFly2 drafter (hy4.txt: dfly_layers) - its other drafter (--dfly2)."""
+    """An explicit DFly2 file or the drafter carried by a legacy pack."""
+    if flag(cfg.get("args") or [], "--drafter"):
+        return True
     pack = pack_of(cfg)
     try:
         return any(line.split()[:1] == ["dfly_layers"]

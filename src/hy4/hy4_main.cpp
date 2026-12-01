@@ -1810,9 +1810,9 @@ bool line_put(const std::string& file, const std::string& key, const std::string
 }
 
 // the drafters a pack names in its hy4.txt (1 the MTP block, 2 the DFly2 drafter) - before any load
-int pack_has_drafters(const std::string& pack) {
+int pack_has_drafters(const std::string& pack, const std::string& drafter = {}) {
     std::ifstream f(pack + "/hy4.txt");
-    int bits = 0;
+    int bits = drafter.empty() ? 0 : 2;
     for (std::string line; f && std::getline(f, line);) {
         if (line.rfind("n_mtp ", 0) == 0 && std::atoi(line.c_str() + 6) > 0) bits |= 1;
         if (line.rfind("dfly_layers ", 0) == 0 && std::atoi(line.c_str() + 12) > 0) bits |= 2;
@@ -1995,7 +1995,7 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
         o.dfly2 = c == 2;
     };
     // (the choices: no drafting - not with --drafting on -, the MTP block, the DFly2 drafter on one GPU)
-    const int bits0 = pack_has_drafters(o.pack), ngpu0 = hy4::gpus_of(o);
+    const int bits0 = pack_has_drafters(o.pack, o.drafter), ngpu0 = hy4::gpus_of(o);
     bool cand[3] = {!on, (bits0 & 1) != 0, (bits0 & 2) != 0 && ngpu0 <= 1};
     const int n_cand = (int) cand[0] + (int) cand[1] + (int) cand[2];
     if (n_cand <= 1) {   // (nothing to choose between: the one there is)
@@ -2157,6 +2157,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-tokens") bench_t = std::atoi(next().c_str());
         else if (a == "--mtp") o.mtp = true, drafting = "mtp";
         else if (a == "--dfly2") o.dfly2 = true, drafting = "dfly2";
+        else if (a == "--drafter") o.drafter = next();
         else if (a == "--draft-trial") draft_trial = next();   // (pick_drafting's child: run_draft_trial)
         else if (a == "--drafting") {   // (auto / on: measured once on this PC - pick_drafting; the rest by hand)
             drafting = next();
@@ -2216,7 +2217,7 @@ int main(int argc, char** argv) {
         }
     }
     if (o.pack.empty()) {
-        std::fprintf(stderr, "usage: maya-hy4 --pack <model>/maya-hy4 (--ids @file [--gen N] | --kld ref.kld)\n");
+        std::fprintf(stderr, "usage: maya-hy4 --pack <model>/maya-hy4 [--dfly2 --drafter FILE.gguf] (--ids @file [--gen N] | --kld ref.kld)\n");
         return 2;
     }
     if (bench_layer >= 0) return bench_lane(o.pack, bench_layer, bench_n, bench_t);

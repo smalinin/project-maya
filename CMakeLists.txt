@@ -233,6 +233,10 @@ target_link_libraries(strata-dequant PRIVATE maya_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(strata-dequant PRIVATE MAYA_DEQUANT_SELFTEST)
 if(MAYA_BUILD_TESTS)
+  # External Hy4 DFly2 GGUF selection and legacy packs (host only).
+  add_executable(hy4_drafter_test tests/hy4_drafter_test.cpp)
+  target_include_directories(hy4_drafter_test PRIVATE include src/mm3)
+  add_test(NAME hy4_drafter_test COMMAND hy4_drafter_test)
   add_executable(exl3_hip_scalar_policy_test tests/exl3_hip_scalar_policy_test.cpp)
   add_test(NAME exl3_hip_scalar_policy_test COMMAND exl3_hip_scalar_policy_test)
   add_executable(ds4_path_policy_test tests/ds4_path_policy_test.cpp)

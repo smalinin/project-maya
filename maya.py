@@ -1163,6 +1163,14 @@ def fix_config_names(cfg: dict) -> bool:
     v = cfg.get("vision")
     if isinstance(v, dict) and v.get("exe") and renamed(v["exe"]) != v["exe"]:
         v["exe"], done = renamed(v["exe"]), True
+    # Migrate our Hy4 profiles to an explicit file without rebuilding their model pack.
+    if target_of_exe(cfg.get("exe")) in ("maya-hy4", "maya-hy4-full") and \
+            not flag_value(cfg.get("args") or [], "--drafter"):
+        from serve.models import hy4_drafter_path
+        selected = hy4_drafter_path(cfg)
+        if selected is not None:
+            cfg.setdefault("args", []).extend(["--drafter", str(selected)])
+            done = True
     return done
 
 
@@ -11897,13 +11905,16 @@ def hy4_pack_step(a, d: Path, files: list, vis: Path | None = None, mtp: Path | 
     need = ("hy4.txt", "tensors.txt", "tokenizer/vocab.json", "tokenizer/chat_template.jinja")
     if not (local and files and gguf_head(files[0])[0] == HY4_FULL_ARCH):
         need += ("engram.bin",)
-    every = list(files) + [f for f in (mtp, dfly, vis) if f is not None]
+    every = list(files) + [f for f in (mtp, vis) if f is not None]
+    indexed = pack_index_files(pack)
+    legacy_dfly = hy4_pack_dfly2_file(pack)
+    if indexed is not None and legacy_dfly:
+        indexed = [f for f in indexed if f.name != legacy_dfly]
     if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
             all((pack / f).exists() for f in need) and pack_stale(pack, every) is None and (
-                pack_index_files(pack) == every if local else
+                indexed == every if local else
                 hy4_pack_has_vision(pack) == (vis is not None) and
-                hy4_pack_mtp_file(pack) == (mtp.name if mtp is not None else None) and
-                hy4_pack_dfly2_file(pack) == (dfly.name if dfly is not None else None)):
+                hy4_pack_mtp_file(pack) == (mtp.name if mtp is not None else None)):
         ok(f"pack already built: {pack}")
         return pack
     if not os.access(d, os.W_OK):
@@ -11911,7 +11922,7 @@ def hy4_pack_step(a, d: Path, files: list, vis: Path | None = None, mtp: Path | 
     say("  Indexing every tensor of the GGUF files (the weights stay where they are) and the tokenizer ...")
     run([sys.executable, str(ROOT / "tools" / "hy4" / "pack_gguf.py"), "--model", str(d), "--out", str(pack),
          "--mmproj", vis.name if vis is not None else "none", "--mtp", mtp.name if mtp is not None else "none",
-         "--drafter", dfly.name if dfly is not None else "none", "--files"] + [f.name for f in files])
+         "--drafter", "none", "--files"] + [f.name for f in files])
     missing = [f for f in need if not (pack / f).exists()]
     if missing:
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
@@ -11925,7 +11936,7 @@ def hy4_pack_step(a, d: Path, files: list, vis: Path | None = None, mtp: Path | 
 
 def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path, drafting: bool = False,
                      quant: str = HY4_Q4, fit: dict | None = None, vision: bool = True, drafter: str = "mtp",
-                     extra: dict | None = None) -> Path:
+                     extra: dict | None = None, dfly_file: Path | None = None) -> Path:
     """A set's config and its start script: maya-hy4-flash-maya-xs.json for a Maya size (maya_quants.config_stem: one
     config a size, whichever layout), maya-hy4-flash.json for Tencent's own Q4_K_M (--mtp: drafting with its MTP
     block; a Maya size drafts with the block, or with its DFly2 drafter - drafter "dfly2": --dfly2).  The model's own
@@ -11953,6 +11964,11 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     else:
         draft_args = [("--dfly2" if drafter == "dfly2" else "--mtp")] if drafting else []
     args = ["--pack", str(pack), "--max-context", str(ctx)] + list(fit["args"]) + draft_args
+    if dfly_file is None and (extra or {}).get("dfly2") is not False:
+        from serve.models import hy4_drafter_path
+        dfly_file = hy4_drafter_path(old) or hy4_drafter_path({"args": ["--pack", str(pack)], "cwd": str(ROOT)})
+    if dfly_file is not None:
+        args += ["--drafter", str(dfly_file)]
     if quant not in (HY4_Q4, "local") and HY4_PROFILE.exists():
         args += ["--profile", str(HY4_PROFILE)]
     # pictures: on whenever the pack has the vision tower (the engine's default - no flag; a setup again turns them
@@ -11974,7 +11990,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
             "drafting": "on" if drafting else "off"}
     if quant != HY4_Q4 and hy4_pack_mtp_file(pack):    # (a Maya size with the draft block: "off" is then a choice)
         inst["draft_block"] = True
-    if quant != HY4_Q4 and hy4_pack_dfly2_file(pack):  # (... with the DFly2 drafter: the same)
+    if quant != HY4_Q4 and dfly_file is not None:  # (... with the DFly2 drafter: the same)
         inst["dfly2"] = True
     if drafting and quant != HY4_Q4:
         inst["drafter"] = drafter
@@ -12190,7 +12206,7 @@ def set_up_hy4_local(a, prev: dict, local: dict) -> Path:
     # The full model's larger prompt buffers compete with resident experts on every GPU.
     fit = {"layout": HY4_STANDARD, "args": ["--chunk", "512"]} if full else None
     return write_config_hy4(a, pc, meta, pack, ctx, models, d, drafting, "local", fit=fit, vision=pictures,
-                            drafter=drafter, extra={"local_model": model.name, "draft_block": has_mtp,
+                            drafter=drafter, dfly_file=dfly, extra={"local_model": model.name, "draft_block": has_mtp,
                                                     "dfly2": bool(dfly), **({"hy4_arch": HY4_FULL_ARCH} if full else {})})
 
 
@@ -12371,6 +12387,9 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                 if fit.get("fast_drafting"):           # (no drafter: the 8-bit rows would only change the answers)
                     warn("faster drafting: not set up - " + dfly_why + "; the default start")
                     fit = plain_fit
+    if same and flag_value(prev_args, "--drafter"):
+        from serve.models import hy4_drafter_path
+        dfly = hy4_drafter_path(prev)
     pack = hy4_pack_step(a, d, files, vis, mtp, dfly)  # 6
     step(7, "images (the vision tower)")               # 7
     pictures = hy4_pack_has_vision(pack) and not a.no_vision and bool(fit.get("vision", True))
@@ -12413,7 +12432,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
         one = {"mtp": "the MTP block", "dfly2": "the DFly2 drafter"}
         if not drafting:
             ok("drafting: off (--drafting on, or Drafting on the Models page, drafts with the MTP block or the DFly2 "
-               "drafter: both are in the pack)")
+               "drafter: the block is in the pack, DFly2 is selected by --drafter)")
         elif how not in ("mtp", "dfly2", "on"):         # (--drafting auto: the engine's own measurement)
             ok("drafting: auto - Tencent's MTP block and DFly2 drafter both fit here; each drafts tokens the model "
                "checks, so only tokens the model itself would pick are written. The engine measures once on this PC, "
@@ -12464,7 +12483,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                    (f" (the MTP block: {mtp_why})" if mtp_why else "") if drafting else
                    "drafting: off (--drafting on, or Drafting on the Models page, drafts with the DFly2 drafter)")
     cfg_path = write_config_hy4(a, pc, meta, pack, fit["context"], models, d, drafting, quant, fit, pictures,
-                                drafter, extra)   # 8
+                                drafter, {**extra, "dfly2": bool(dfly)}, dfly_file=dfly)   # 8
     if measure_now:
         speed_calibration(cfg_path, measure_asked(a))
     return cfg_path

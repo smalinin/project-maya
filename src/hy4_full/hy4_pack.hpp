@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "mm3_os.hpp"
+#include "maya/artifact/hy4_drafter.hpp"
 
 namespace hy4_full {
 
@@ -80,7 +81,7 @@ struct Pack {
     Geo g;
     Engram eg;
 
-    bool load(const std::string& pack_dir, std::string& err) {
+    bool load(const std::string& pack_dir, std::string& err, const std::string& drafter = {}) {
         dir = pack_dir;
         std::ifstream gf(dir + "/hy4.txt");
         if (!gf) {
@@ -125,10 +126,12 @@ struct Pack {
                 t[x.name] = std::move(x);
             }
         }
+        if (!maya::hy4_drafter::replace(*this, drafter, err)) return false;
         map.assign(files.size(), nullptr);
         map_bytes.assign(files.size(), 0);
         for (size_t i = 0; i < files.size(); ++i) {
-            const std::string p = files[i].size() && files[i][0] == '/' ? files[i] : model_dir + "/" + files[i];
+            const std::string p = (std::filesystem::path(files[i]).is_absolute() ? std::filesystem::path(files[i])
+                                       : std::filesystem::path(model_dir) / files[i]).string();
             size_t sz = 0;
             const uint8_t* m = mm3::os::map_file(p, sz);
             if (m == nullptr) {

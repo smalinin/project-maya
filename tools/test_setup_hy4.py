@@ -1654,16 +1654,17 @@ class Drafts(unittest.TestCase):
                                base + maya.hy4_dfly2_gib("maya-xs"), places=6)
 
     def test_dfly2_where_only_it_fits(self):
-        # a 12 GB card: no room for the block, room for the DFly2 drafter - packed, --dfly2, drafting on
+        # a 12 GB card: no room for the block, room for the DFly2 drafter - selected explicitly, --dfly2, drafting on
         c, text, cmd = self.set_up(12, published=True, dfly=True)
-        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), ("none", DFLY_FILE))
+        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), ("none", "none"))
+        self.assertEqual(Path(maya.flag_value(c["args"], "--drafter")).name, DFLY_FILE)
         self.assertEqual(draft_flag(c), "auto")   # (it or no drafting: measured by the engine)
         self.assertNotIn("--mtp", c["args"])
         self.assertEqual((c["installer"]["drafting"], c["installer"]["dfly2"]), ("on", True))
         self.assertNotIn("draft_block", c["installer"])
         self.assertIn("drafting: auto - the DFly2 drafter fits here", text)
         self.assertIn("(the MTP block: the draft block needs about", text)
-        # --drafting off: the drafter stays in the pack, no --dfly2, a setup again keeps it off; --drafting on again
+        # --drafting off: the drafter path stays in the config, no --dfly2, a setup again keeps it off; --drafting on again
         c, text, _ = self.set_up(12, published=True, dfly=True, prev=c, drafting="off")
         self.assertNotIn("--dfly2", c["args"])
         self.assertIn("drafting: off (--drafting on, or Drafting on the Models page, drafts with the DFly2 drafter)",
@@ -1679,11 +1680,12 @@ class Drafts(unittest.TestCase):
         self.assertIn("drafting: off - the draft block needs about", text)
 
     def test_both_fit(self):
-        # where both fit, both are packed and --drafting auto: the engine measures no drafting, the block and DFly2
+        # where both fit, the block is packed and DFly2 is selected and --drafting auto: the engine measures no drafting, the block and DFly2
         # once at its first start on the PC (each with its own plan) - nothing for the setup's speed calibration; a
         # config from before (--mtp / --dfly2 by the size's rule) keeps the old A/B; --no-speed-calibration: recorded
         c, text, cmd = self.set_up(32, dfly=True)
-        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), (MTP_FILE, DFLY_FILE))
+        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), (MTP_FILE, "none"))
+        self.assertEqual(Path(maya.flag_value(c["args"], "--drafter")).name, DFLY_FILE)
         rule = maya.HY4_DRAFT_RULE["maya-xs"]
         self.assertEqual(draft_flag(c), "auto")
         self.assertNotIn("--mtp", c["args"])
@@ -1710,9 +1712,10 @@ class Drafts(unittest.TestCase):
         self.assertFalse(maya.needs_speed_calibration(c4))
 
     def test_by_name(self):
-        # --drafting mtp / dfly2: that one alone, packed alone, nothing measured
+        # --drafting mtp / dfly2: that one alone, DFly2 selected outside the pack, nothing measured
         c, _, cmd = self.set_up(32, dfly=True, drafting="dfly2")
-        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), ("none", DFLY_FILE))
+        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), ("none", "none"))
+        self.assertEqual(Path(maya.flag_value(c["args"], "--drafter")).name, DFLY_FILE)
         self.assertIn("--dfly2", c["args"])
         self.assertNotIn("--mtp", c["args"])
         self.assertFalse(maya.needs_speed_calibration(c))
@@ -1898,7 +1901,8 @@ class FastDrafting(unittest.TestCase):
 
     def test_on(self):
         c, text, cmd = self.set_up(400, fast_drafting="on")
-        self.assertEqual(cmd[cmd.index("--drafter") + 1], DFLY_FILE)
+        self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
+        self.assertEqual(Path(maya.flag_value(c["args"], "--drafter")).name, DFLY_FILE)
         self.assertEqual((c["args"][c["args"].index("--kv") + 1], "--dfly2" in c["args"]), ("q8", True))
         self.assertEqual(c["args"][c["args"].index("--chunk") + 1], "256")
         self.assertEqual((c["installer"]["fast_drafting"], c["installer"]["drafting"], c["installer"]["drafter"]),
