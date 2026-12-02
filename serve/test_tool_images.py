@@ -91,5 +91,46 @@ class ToolImages(unittest.TestCase):
                 self.assertEqual(svc.embeddings.path.read_bytes(), b"\x01\x02")
 
 
+    def test_step5_image_layout_is_owned_before_next_encode(self):
+        class Tokenizer(ByteTokenizer):
+            SPECIALS = ByteTokenizer.SPECIALS + ["<im_patch>"]
+
+        class Projector:
+            step5_layout = True
+            owed = False
+
+            def __init__(self, path):
+                self.dir = path
+                self.count = 0
+
+            def active(self):
+                return contextlib.nullcontext()
+
+            def encode(self, source):
+                self.count += 1
+                if self.count > 1:
+                    (self.dir / f"picture-{self.count-1}.sve.tokens").unlink()
+                picture = self.dir / f"picture-{self.count}.sve"
+                picture.write_bytes(bytes([self.count]))
+                Path(str(picture) + ".tokens").write_text("-1 " * self.count)
+                return picture, self.count
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            jinja = root / "step5.jinja"
+            jinja.write_text("{% for m in messages %}{% for p in m.content %}"
+                             "{% if p.type == 'image' %}<im_patch>{% else %}{{ p.text }}{% endif %}"
+                             "{% endfor %}{% endfor %}")
+            tok = Tokenizer()
+            svc = Service(MockEngine(tok, "ok", max_context=8192), tok, ChatTemplate(jinja), vision=Projector(root))
+            ids, _, _ = svc.prepare([{"role": "user", "content": [
+                {"type": "image", "source": "data:image/png;base64,cmVk"},
+                {"type": "text", "text": "compare"},
+                {"type": "image", "source": "data:image/png;base64,Ymx1ZQ=="},
+            ]}], None, {}, 10)
+            self.assertEqual(ids, [-1, *tok.encode("compare"), -1, -1])
+            self.assertEqual(svc.embeddings.path.read_bytes(), b"\x01\x02")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4525,6 +4525,7 @@ class Service:
                 self.engine_for("has pictures")          # (two GPUs: pictures are read on the AMD GPU alone)
                 with self.vision.active():
                     enc = []
+                    step5_layouts = []
                     combined = self.vision.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
                     try:
                         with open(combined, "wb") as target:
@@ -4533,6 +4534,12 @@ class Service:
                                     raise ValueError("image preparation was cancelled")
                                 item = self.vision.encode(src) if kind == "image" else self.vision.encode_video(src)
                                 enc.append((kind, item))
+                                if step5_image:
+                                    file, count = item
+                                    layout = [int(x) for x in Path(str(file)+".tokens").read_text().split()]
+                                    if layout.count(-1) != count or any(i < -1 for i in layout):
+                                        raise ValueError("Step-5 image layout does not match the encoder output")
+                                    step5_layouts.append(layout)
                                 # Own the bytes before the next encode can evict this cache entry. active()
                                 # holds the encoder lock, so another preparation cannot evict it mid-copy.
                                 with open(item[0], "rb") as source:
@@ -4554,11 +4561,7 @@ class Service:
             out, k = [], 0
             for j, t in enumerate(ids):
                 if step5_image and t == pad and k < len(encoded):
-                    file, count = encoded[k]
-                    layout = [int(x) for x in Path(str(file)+".tokens").read_text().split()]
-                    if layout.count(-1) != count:
-                        raise ValueError("Step-5 image layout does not match the encoder output")
-                    out.extend(-1 if i < 0 else i for i in layout)
+                    out.extend(step5_layouts[k])
                     k += 1
                 elif t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
                     out += [pad] * encoded[k][1]

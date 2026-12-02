@@ -101,7 +101,7 @@ def setup(api, a, prev):
     before=inst.get("draft_source","off") if same else "off"
     if how=="off":mode="off"
     elif how in ("mtp","on","auto","measure"):
-        mode=before if before in modes[1:] else modes[-1]
+        mode=before if before in modes[1:] else modes[1] if len(modes)>1 else "off"
     elif how:
         api.fail("Step-5 supports MTP drafting")
     else:
