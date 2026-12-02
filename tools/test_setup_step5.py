@@ -37,6 +37,15 @@ class Step5(unittest.TestCase):
         self.assertEqual(models.settings_of(off)["draft"],"none")
         self.assertEqual(models.apply(off,{"draft":"external"})["installer"]["draft_source"],"external")
 
+    def test_unset_drafting_matches_runtime_model_default(self):
+        cfg=template(["--pack","/models/step5"])
+        self.assertEqual(models.settings_of(cfg)["draft"],"mtp")
+        self.assertEqual(models.settings_of(template(cfg["args"],{"embedded_mtp":False}))["draft"],"none")
+        self.assertEqual(models.settings_of(template([*cfg["args"],"--drafter","/models/third.gguf"]))["draft"],"external")
+        disabled=template([*cfg["args"],"--draft","0"])
+        self.assertEqual(models.settings_of(disabled)["draft"],"none")
+        self.assertEqual(models.settings_of(models.apply(disabled,{"draft":"mtp"}))["draft"],"mtp")
+
     def test_unrelated_settings_keep_measured_drafting(self):
         old = template(["--pack", "/models/step5", "--drafting", "auto"])
         self.assertEqual(models.flag(models.apply(old, {"kv": "q8"})["args"], "--drafting"), "auto")
@@ -82,25 +91,42 @@ class Step5(unittest.TestCase):
                      "drafter": draft, "vision": projector}
             args = SimpleNamespace(yes=False, model_dir=d, port=None, no_vision=False,
                                    env=[], host=None, api_key=None, drafting=None, kv=None)
-            experimental = ["--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs"]
-            old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", *experimental],
+            experimental = ["--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
+            old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
                    "installer": {"model_dir": d, "draft_source": "external"}}
             with ExitStack() as stack:
                 for name, result in {
                     "setup_models_dir": folder, "review_downloaded_model": local,
                     "check_pc": {"backend": "cuda", "gpus": [{"index": 2}, {"index": 3}]},
-                    "choose_context": 8192, "choose": 2, "tools_step": folder, "build_step": {},
+                    "choose_context": 8192, "tools_step": folder, "build_step": {},
                     "exe_for_target": binary, "vision_encoder_ready": True, "write_run_script": folder,
                     "parse_env": {}, "step": None, "say": None, "ok": None,
                 }.items():
                     stack.enter_context(patch.object(maya, name, return_value=result))
                 stack.enter_context(patch.object(maya, "ROOT", folder))
-                stack.enter_context(patch.object(setup_local, "write", return_value={"embedded_mtp": True}))
+                stack.enter_context(patch.object(maya, "choose", side_effect=lambda *a:a[3]))
+                stack.enter_context(patch.object(setup_local, "write", side_effect=lambda *a: {"embedded_mtp": local["embedded_mtp"]}))
                 run = stack.enter_context(patch.object(setup_local.subprocess, "run",
                                                     return_value=SimpleNamespace(returncode=0, stderr="")))
-                path = setup_local.setup(maya,args,old)
-            cfg = json.loads(path.read_text())
+                cfg = json.loads(setup_local.setup(maya,args,old).read_text())
+                for embedded, external, previous, requested, mode in (
+                    (True, True, {}, None, "embedded"),
+                    (False, True, {}, None, "external"),
+                    (False, False, {}, None, "off"),
+                    (True, True, {"installer":{"model_dir":d}, "args":["--drafting","off"]}, None, "off"),
+                    (True, True, {}, "off", "off"),
+                ):
+                    with self.subTest(embedded=embedded,external=external,previous=previous,requested=requested):
+                        local.update(embedded_mtp=embedded,drafter=draft if external else None)
+                        args.drafting=requested
+                        fresh=json.loads(setup_local.setup(maya,args,previous).read_text())
+                        flags=fresh["args"]
+                        self.assertEqual(fresh["installer"]["draft_source"],mode)
+                        self.assertEqual(models.flag(flags,"--drafting"),"off" if mode=="off" else "mtp")
+                        self.assertEqual(models.flag(flags,"--expert-misses"),"auto")
+                        self.assertEqual(models.flag(flags,"--draft"),None if mode=="off" else "3")
+                        self.assertNotIn("--adaptive-mtp",flags)
             self.assertEqual(cfg["exe"],str(binary))
             self.assertEqual(cfg["port"],8092)
             self.assertEqual(cfg["gpu"],[2,3])
@@ -108,6 +134,8 @@ class Step5(unittest.TestCase):
             self.assertEqual(models.flag(cfg["args"],"--drafter"),str(draft))
             self.assertIn("--no-route-overlap",cfg["args"])
             self.assertTrue(set(experimental).issubset(cfg["args"]))
+            self.assertEqual(models.flag(cfg["args"],"--expert-misses"),"cpu")
+            self.assertEqual(models.flag(cfg["args"],"--draft"),"2")
             self.assertTrue(cfg["vision"]["step5_layout"])
             self.assertTrue(cfg["vision"]["gpu"])
             self.assertTrue(cfg["vision"]["resident"])

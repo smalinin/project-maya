@@ -8,7 +8,8 @@ Example setup on this host:
 
     ./maya.sh --setup --model step5 --model-dir /home/sergei/.models/smalinin/Step-5-Preview/ --gpus 0,1,2,3,4,5 --context 32768 --no-start
 
-Use the generated run script once setup has written the profile. The profile keeps the engine, pack, GPU order, context, KV type and drafting options in JSON. The setup starts with drafting off unless selected. The Models page can change KV and drafting separately. Setup with --drafting measure adds a calibration prompt
+Use the generated run script once setup has written the profile. The profile keeps the engine, pack, GPU order, context, KV type and drafting options in JSON.
+Setup defaults to fixed MTP with three proposed tokens when a compatible drafter is available. With no MTP, it uses target-only generation. An explicit previous selection is preserved. The Models page can change KV and drafting separately. Setup with --drafting measure adds a calibration prompt
 to the pack. The runtime compares zero to three draft tokens at the same placement and selects drafting only
 when it improves generation by at least 5% in the paired trials. This measures a short prompt on the selected
 hardware, so its result can differ from a long live workload.
@@ -24,7 +25,7 @@ hardware, so its result can differ from a long live workload.
 | --max-context N | 32768 | Number of token positions |
 | --chunk N | 128 | Prefill microbatch size |
 | --kv f16 or q8 | f16 | Main K and V format, separate from weight quantization |
-| --drafting off, mtp or auto | off | Target only, fixed MTP, or paired calibration |
+| --drafting off, mtp or auto | mtp if available | Target only, fixed MTP, or paired calibration |
 | --draft N | 3 | Maximum of 1–3 proposed tokens per round |
 | --drafter FILE.gguf | | Select an external single-file Step-5 MTP head set |
 | --cpu-threads N | half the logical CPUs | CPU expert workers |
@@ -38,9 +39,11 @@ hardware, so its result can differ from a long live workload.
 | --fused-csa | off | Use the tensor-core score/reduction kernel for long CSA prefill batches (32 or more queries). |
 | --indexed-attention | off | Use the indexed tensor-core kernel for 192-wide GQA16, including asynchronous Q8 KV loads. |
 | --cuda-graphs | off | Capture Q8 Q/K/V projection and normalization for one to four decode rows. |
+| --gpu-router | off | Select and group experts on the GPU for fully resident layers with grouped kernels and one to four rows. |
+| --expert-misses cpu, gpu or auto | auto | Choose how to compute off-VRAM experts during decode, MTP verification and prefill. |
 
 
-The CUDA engine maps quantized weights in place, reserves cache/working memory, and splits contiguous layers over the selected cards. Remaining experts are computed from the mapped CPU weights. The profile identifies the target files and their timestamps. The runtime starts from the saved counts and can promote hotter experts during generation. Prompt pipelining runs two chunks across separate devices when MTP is off. Grouped prefill uses different intermediate precision from separate expert calls. Use the same expert path and chunk size when comparing greedy answers. MTP uses its own per-head cache, so the trunk commits only tokens accepted by verification.
+The CUDA engine maps quantized weights in place, reserves cache/working memory, and splits contiguous layers over the selected cards. For remaining experts the runtime defaults to comparing the CPU path against GPU staging. The profile identifies the target files and their timestamps. The runtime starts from the saved counts and can promote hotter experts during generation. Prompt pipelining runs two chunks across separate devices when MTP is off. Grouped prefill uses different intermediate precision from separate expert calls. Use the same expert path and chunk size when comparing greedy answers. MTP uses its own per-head cache, so the trunk commits only tokens accepted by verification.
 
 The image encoder uses the Step3VL patch and overview markers and sends its F32 embeddings to the Step-5 engine. Setup defaults to the CPU encoder so the text model can keep more experts in GPU memory. The CUDA vision build supports both local projectors, BF16 and Q8_0. To keep the projector on the first selected GPU, set `"gpu": true` and `"resident": true` in the profile's vision section. It warms up before the text model plans its use of the remaining VRAM. The text engine handles causal position numbering for the embedding rows.
 
@@ -48,7 +51,7 @@ The GGUF advertises a 1M context. Treat that as a model metadata limit. Use the 
 
 ## Experimental paths
 
-The paths above are opt-in. The indexed kernel uses half-precision tiles with FP32 accumulators, so it
+The indexed kernel is opt-in. It uses half-precision tiles with FP32 accumulators, so it
 can change individual logits and greedy words. It stages the selected Q8 rows without making a full
 dequantized copy of the cache. Unsupported head layouts use the existing direct path. The QKV graphs do
 not capture the full model or its CPU routing. A scratch-buffer resize invalidates captured graphs.
@@ -57,14 +60,31 @@ Adaptive MTP starts each request at the configured maximum, shortens on poor acc
 extra token after four fully accepted drafts. The target still verifies each token. EOS, cancellation
 and a draft shortened by the remaining budget do not change the acceptance policy. Startup calibration
 continues to compare fixed widths, and the selected width becomes the adaptive cap.
+Prefill primes all loaded MTP heads and does not use the multi-device prompt pipeline while
+MTP is active. Measure prompt processing separately from token generation.
 
-The engine's local protocol accepts `adaptive=0|1`, `fused=0|1`, `indexed=0|1` and `graphs=0|1` per GEN
-request. The STAT counters show actual kernel use, graph replays and draft-width changes. This permits
-paired tests without loading the model twice.
+The resident GPU router performs the same expert selection and normalization as CPU routing. It does
+not skip experts. It falls back to CPU routing on partially resident layers, unsupported expert formats,
+and larger batches. When learning is on, it reads back the selected IDs in batches and updates the profile
+only for committed tokens. As with other GPU kernels, floating-point differences can affect near ties.
+
+`--expert-misses gpu` forces off-VRAM expert weights through a reusable buffer and runs
+the rows for each expert together. The bounded staging buffer is provisioned at startup, up to 32 MiB
+each of pinned host memory and device memory per eligible GPU. The CPU path is used when staging is
+unavailable. `auto` starts on CPU, samples both paths, and periodically rechecks the alternative.
+It compares observed layer latency per token on each GPU, including transfers and overlapping work.
+Decode, MTP verification and prompt batches have separate timing categories. GPU staging needs at least
+a 10% advantage. Low-reuse prompt batches stay on CPU. Timings are kept for the life of the engine.
+
+The local protocol accepts `adaptive=0|1`, `fused=0|1`, `indexed=0|1`, `graphs=0|1`, `gpu_router=0|1`
+and `misses=cpu|gpu|auto` per GEN request. The default `--expert-misses auto` provisions the GPU
+staging buffer. Starting with `--expert-misses cpu` omits it. The STAT counters report actual
+GPU-routed layers and CPU or GPU miss batches, in addition to kernel use, graph replays and draft-width changes.
 
 ## Checks
 
 - tools/step5/check_synthetic.py compares the synthetic CUDA forward against NumPy and checks F16/Q8_0, two GPUs, MTP and prompt replacement. It uses the GGUF Python writer and NumPy.
-- step5_csa_test checks stable region selection, ties, four provider groups and compression on CUDA.
+- step5_csa_test checks stable region selection, four provider groups, compression, and resident expert selection and grouping on CUDA.
+- step5_misses_test checks the CPU/GPU miss policy and the reuse threshold.
 - step5_plan_test checks contiguous six-device placement on the host.
 - tools.test_setup_step5 checks local links, native engine selection and profile settings.

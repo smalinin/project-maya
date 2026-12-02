@@ -39,11 +39,18 @@ static std::vector<int> ids(std::string_view text) {
     return out;
 }
 
+static MissMode miss_mode(std::string_view s) {
+    if(s=="cpu")return MissMode::cpu;
+    if(s=="gpu")return MissMode::gpu;
+    if(s=="auto")return MissMode::automatic;
+    throw std::runtime_error("expert misses must be cpu, gpu or auto");
+}
+
 struct Request {
     int n=0,top_k=0,penalty_n=0,think_budget=-1,think_end=-1;
     double temp=0,top_p=1,min_p=0,repeat=1,freq=0,present=0;
     uint64_t seed=0;
-    int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1;
+    int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1,gpu_router=-1,misses=-1;
     std::vector<int> tokens;
     std::filesystem::path image_file;
 };
@@ -78,6 +85,8 @@ static Request request(const std::string& line) {
         else if(k=="fused")r.fused=integer(v);
         else if(k=="indexed")r.indexed=integer(v);
         else if(k=="graphs")r.graphs=integer(v);
+        else if(k=="gpu_router")r.gpu_router=integer(v);
+        else if(k=="misses")r.misses=int(miss_mode(v));
         else if(k=="penalty_last_n")r.penalty_n=integer(v);
         else if(k=="penalty_repeat")r.repeat=number();
         else if(k=="penalty_freq")r.freq=number();
@@ -168,7 +177,9 @@ struct Session {
                         r.pipeline < 0 ? o.pipeline : r.pipeline != 0,drafting,o.learn&&!measuring,
                         r.fused < 0 ? o.fused_csa : r.fused != 0,
                         r.indexed < 0 ? o.indexed : r.indexed != 0,
-                        r.graphs < 0 ? o.graphs : r.graphs != 0);
+                        r.graphs < 0 ? o.graphs : r.graphs != 0,
+                        r.gpu_router < 0 ? o.gpu_router : r.gpu_router != 0,
+                        r.misses < 0 ? o.misses : static_cast<MissMode>(r.misses));
         const bool adaptive=drafting&&!measuring&&(r.adaptive < 0 ? o.adaptive : r.adaptive != 0);
         AdaptiveDraft policy(drafting?std::min(draft_limit,r.spec-1):0);
         std::array<int,4> lengths{};
@@ -227,6 +238,11 @@ struct Session {
                      <<" fused_batches="<<now.fused_batches-before.fused_batches
                      <<" indexed_calls="<<now.indexed_calls-before.indexed_calls
                      <<" graph_replays="<<now.graph_replays-before.graph_replays
+                     <<" gpu_routed="<<now.gpu_routed-before.gpu_routed
+                     <<" miss_cpu_batches="<<now.miss_cpu_batches-before.miss_cpu_batches
+                     <<" miss_gpu_batches="<<now.miss_gpu_batches-before.miss_gpu_batches
+                     <<" miss_gpu_rows="<<now.miss_gpu_rows-before.miss_gpu_rows
+                     <<" miss_gib="<<double(now.miss_bytes-before.miss_bytes)/(1ull<<30)
                      <<" draft_len1="<<lengths[1]<<" draft_len2="<<lengths[2]<<" draft_len3="<<lengths[3]<<std::endl;
         };
         int stat_after=16;
@@ -363,8 +379,10 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
     });
     std::cout<<"INFO engine_kind=step5 kv="<<(o.q8?"q8":"f16")<<" mtp="<<int(o.drafting)
              <<" drafting="<<(o.drafting?"mtp":"off")<<" adaptive_mtp="<<int(o.drafting&&o.adaptive)
-             <<" fused_csa="<<int(o.fused_csa)<<" indexed_attention="<<int(o.indexed)<<" cuda_graphs="<<int(o.graphs);
-    if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp;
+             <<" fused_csa="<<int(o.fused_csa)<<" indexed_attention="<<int(o.indexed)<<" cuda_graphs="<<int(o.graphs)
+             <<" gpu_router="<<int(o.gpu_router)<<" expert_misses="
+             <<(o.misses==MissMode::automatic?"auto":o.misses==MissMode::gpu?"gpu":"cpu");
+    if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp<<" draft_max="<<session.draft_limit;
     std::cout<<'\n';
     model.memory_report();
     std::cout<<"READY "<<o.context<<" stop"<<std::endl;
@@ -398,7 +416,8 @@ int main(int argc,char** argv) {
         std::vector<int> batch;
         std::filesystem::path images,dump;
         int gen=1,draft=3;
-        bool automatic=false;
+        enum class Drafting { available, off, fixed, measure };
+        auto drafting=Drafting::available;
         std::filesystem::path calibrate;
 #endif
         for(int i=1;i<argc;++i){
@@ -426,13 +445,15 @@ int main(int argc,char** argv) {
             else if(a=="--fused-csa")opt.fused_csa=true;
             else if(a=="--indexed-attention")opt.indexed=true;
             else if(a=="--cuda-graphs")opt.graphs=true;
-            else if(a=="--mtp")opt.drafting=true;
+            else if(a=="--gpu-router")opt.gpu_router=true;
+            else if(a=="--expert-misses")opt.misses=step5::miss_mode(next());
+            else if(a=="--mtp")drafting=Drafting::fixed;
             else if(a=="--draft")draft=step5::integer(next());
             else if(a=="--calibrate-ids")calibrate=next();
             else if(a=="--drafting"){
                 auto mode=next();
                 if(mode!="off"&&mode!="mtp"&&mode!="auto")throw std::runtime_error("--drafting must be off, mtp or auto");
-                opt.drafting=mode!="off";automatic=mode=="auto";
+                drafting=mode=="off"?Drafting::off:mode=="auto"?Drafting::measure:Drafting::fixed;
             }
             else if(a=="--kv"){
                 auto v=next();if(v!="q8"&&v!="f16")throw std::runtime_error("--kv q8|f16");
@@ -466,9 +487,9 @@ int main(int argc,char** argv) {
 #ifdef MAYA_STEP5_CUDA
         if(draft<0||draft>3||opt.threads<0||gen<0)throw std::runtime_error("invalid draft size, CPU thread count or generation length");
         if(opt.profile.empty()&&!pack.empty())opt.profile=pack/"expert-hot.bin";
-        opt.drafting=opt.drafting&&draft>0;
+        opt.drafting=draft>0&&(drafting==Drafting::available?p.has_mtp:drafting!=Drafting::off);
         std::vector<int> calibration;
-        if(automatic&&!opt.dry_run){
+        if(drafting==Drafting::measure&&opt.drafting&&!opt.dry_run){
             if(calibrate.empty()&&!pack.empty())calibrate=pack/"draft-calibration.ids";
             std::ifstream in(calibrate);
             std::string text;

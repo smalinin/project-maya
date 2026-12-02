@@ -1,4 +1,5 @@
 #include "step5_fast.cuh"
+#include "step5_route.cuh"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -133,7 +134,62 @@ static void indexed(bool q8,bool sparse) {
     std::cout << (q8?"Q8":"F16") << (sparse?" indexed CSA":" SWA ring") << " max error " << maxerr << '\n';
     if(maxerr>1.e-4f)throw std::runtime_error("indexed attention mismatch");
 }
+static void resident_router(int rows,bool normalize,bool masked=false) {
+    constexpr int E=352,used=8,stride=256;
+    const int n=rows*used;
+    std::vector<float> logits(rows*E),bias(E),weights(n);
+    std::vector<int> slots(E),picks(n),bounds(n+1),order(n),map(n),n_groups(1);
+    std::vector<unsigned long long> addresses(n);
+    std::iota(slots.begin(),slots.end(),0);
+    std::reverse(slots.begin(),slots.end());  // slots intentionally do not follow expert ID
+    for(int row=0;row<rows;++row)for(int e=0;e<E;++e)
+        logits[row*E+e]=row==0?0.f:float((e+row*2)%37-18)/4.f;
+    for(int e=0;e<E;++e)bias[e]=masked?-INFINITY:float((e%5)-2)/8.f;
+    Device<float> l(logits.size()),b(E),pweight(n),out_weight(n);
+    Device<int> s(E),p(n),g(1),bo(n+1),o(n),m(n);
+    Device<uint8_t> pool(E*stride);
+    Device<unsigned long long> ptr(n);
+    l.put(logits);b.put(bias);s.put(slots);
+    select_experts<<<rows,256>>>(l.p,b.p,E,1.5f,normalize,p.p,pweight.p);
+    group_resident<<<1,32>>>(p.p,pweight.p,s.p,pool.p,stride,n,ptr.p,bo.p,o.p,g.p,m.p,out_weight.p);
+    p.get(picks);out_weight.get(weights);ptr.get(addresses);g.get(n_groups);
+    bo.get(bounds);o.get(order);m.get(map);
+    std::vector<std::vector<int>> by_slot(E);
+    for(int row=0;row<rows;++row){
+        auto prob=[&](int i){return 1.f/(1.f+std::exp(-logits[row*E+i]));};
+        std::vector<int> ids(E);
+        std::iota(ids.begin(),ids.end(),0);
+        std::partial_sort(ids.begin(),ids.begin()+used,ids.end(),[&](int a,int b0){
+            const auto aa=prob(a)+bias[a],bb=prob(b0)+bias[b0];
+            return aa==bb?a<b0:aa>bb;
+        });
+        ids.resize(used);
+        float sum=0;
+        for(int j=0;j<used;++j){
+            if(ids[j]!=picks[row*used+j])throw std::runtime_error("GPU router picked different expert");
+            sum+=prob(ids[j]);
+        }
+        std::sort(ids.begin(),ids.end(),[&](int a,int b0){return slots[a]<slots[b0];});
+        for(int j=0;j<used;++j){
+            const int entry=row*used+j;
+            const float expected=1.5f*prob(ids[j])/(normalize?sum:1.f);
+            if(std::abs(weights[entry]-expected)>1e-6f||map[entry]!=entry)
+                throw std::runtime_error("GPU router weights or order mismatch");
+            by_slot[slots[ids[j]]].push_back(entry);
+        }
+    }
+    int group=0,entry=0;
+    for(int slot=0;slot<E;++slot){
+        if(by_slot[slot].empty())continue;
+        if(addresses[group]!=reinterpret_cast<unsigned long long>(pool.p+slot*stride)||bounds[group]!=entry)
+            throw std::runtime_error("GPU router group mismatch");
+        for(int e:by_slot[slot])
+            if(order[entry++]!=e)throw std::runtime_error("GPU router grouped lanes mismatch");
+        ++group;
+    }
+    if(n_groups[0]!=group||bounds[group]!=n)throw std::runtime_error("GPU router totals mismatch");
+}
 int main() {
-    try{topk();summaries();fused();for(bool q8:{false,true})for(bool sparse:{false,true})indexed(q8,sparse);std::cout<<"Step-5 CSA: CPU parity for top-k boundaries, ties, four providers and summaries\n";}
+    try{topk();summaries();fused();for(bool q8:{false,true})for(bool sparse:{false,true})indexed(q8,sparse);for(int r:{1,2,3,4})for(bool n:{false,true})resident_router(r,n);resident_router(4,true,true);std::cout<<"Step-5 CSA and resident router: CPU parity for top-k boundaries, ties, four providers and summaries\n";}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

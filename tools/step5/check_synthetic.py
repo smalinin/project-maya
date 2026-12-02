@@ -137,10 +137,17 @@ def check(exe: Path, second_gpu=False):
             inp="".join(f"GEN 9 {keys}{','.join(map(str,t))}\n" for keys in
                         ("","temperature=0.7 top_k=8 seed=37 ") for t in prompts)+"QUIT\n"
             expected_text=None
-            for extra in ([],["--mtp"],["--mtp","--drafter",str(sidecar)]):
+            for extra in (["--drafting","off","--expert-misses","cpu"],[],["--drafter",str(sidecar)]):
                 p=subprocess.run([*args,*extra],input=inp,text=True,capture_output=True,check=True)
                 done=[l for l in p.stdout.splitlines() if l.startswith("DONE ")]
                 assert len(done)==8 and "ERR " not in p.stdout,p.stdout
+                info=next(x for x in p.stdout.splitlines() if x.startswith("INFO engine_kind="))
+                if "--drafting" in extra:
+                    assert "drafting=off " in info and "expert_misses=cpu" in info,info
+                else:
+                    for opt in ("drafting=mtp ","adaptive_mtp=0 ","expert_misses=auto ","draft_max=3"):
+                        assert opt in info,info
+                    assert any(int(x.split()[7])>0 for x in done),p.stdout
                 texts=[l for l in p.stdout.splitlines() if l.startswith("T ")]
                 if expected_text is None: expected_text=texts
                 else: assert texts==expected_text, (texts,expected_text)

@@ -608,7 +608,10 @@ def settings_of(cfg: dict) -> dict:
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
         return out
     if family(cfg) == "step5":
-        draft = "none" if flag(args,"--drafting","off") == "off" else "external" if flag(args,"--drafter") else "mtp"
+        external = flag(args,"--drafter")
+        available = external or (cfg.get("installer") or {}).get("embedded_mtp") or "--mtp" in args
+        mode = flag(args,"--drafting","mtp" if available else "off")
+        draft = "none" if mode == "off" or _int(flag(args,"--draft"),3) == 0 else "external" if external else "mtp"
         out.update(images=bool(cfg.get("vision")), draft=draft, parallel=1, kv=flag(args,"--kv","f16"),
                    prefill_chunk=_int(flag(args,"--chunk"),128), cpu_threads=_int(flag(args,"--cpu-threads")),
                    reserve_mib=_int(flag(args,"--reserve-mib"),1024))
@@ -849,7 +852,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         inst["draft_source"] = {"mtp":"embedded","none":"off","external":"external"}[s["draft"]]
         preserve_auto = flag(args, "--drafting") == "auto" and s["draft"] == settings_of(cfg)["draft"]
         mode = "off" if s["draft"] == "none" else "auto" if preserve_auto else "mtp"
-        args = set_flag(args,"--drafting",mode)
+        args = set_flag([a for a in args if a != "--mtp"],"--drafting",mode)
+        if mode != "off" and _int(flag(args,"--draft"),3) == 0:
+            args = set_flag(args,"--draft",3)
         args = set_flag(args,"--drafter",drafter) if s["draft"] == "external" else drop_flag(args,"--drafter")
         args = set_flag(args,"--kv",s["kv"])
         chunk = _num(s,"prefill_chunk",3,1024,"Prompt chunk")

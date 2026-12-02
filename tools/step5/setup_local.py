@@ -98,10 +98,16 @@ def setup(api, a, prev):
         opts.append((f"External MTP: {drafter.name}",None,"Use the selected compatible MTP GGUF."))
         modes.append("external")
     how=getattr(a,"drafting",None)
-    before=inst.get("draft_source","off") if same else "off"
+    default=modes[1] if len(modes)>1 else "off"
+    previous=inst.get("draft_source") if same else None
+    if api.flag_value(args,"--drafting")=="off":
+        previous="off"
+    elif previous not in modes and api.flag_value(args,"--drafter"):
+        previous="external"
+    before=previous if previous in modes else default
     if how=="off":mode="off"
     elif how in ("mtp","on","auto","measure"):
-        mode=before if before in modes[1:] else modes[1] if len(modes)>1 else "off"
+        mode=before if before!="off" else default
     elif how:
         api.fail("Step-5 supports MTP drafting")
     else:
@@ -133,9 +139,13 @@ def setup(api, a, prev):
         api.set_arg(command,"--drafting","auto")
     if active_drafter:
         command+=["--drafter",str(active_drafter)]
-    api.keep_args(args,command,("--chunk","--cpu-threads","--reserve-mib","--draft"))
+    api.keep_args(args,command,("--chunk","--cpu-threads","--reserve-mib","--draft","--expert-misses"))
+    if "--expert-misses" not in command:
+        command+=["--expert-misses","auto"]
+    if mode!="off" and "--draft" not in command:
+        command+=["--draft","3"]
     command += [flag for flag in ("--separate-experts", "--no-prefill-pipeline", "--no-route-overlap", "--no-learn",
-                                          "--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs") if flag in args]
+                                          "--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router") if flag in args]
     api.keep_args(args,command,("--profile",))
     if "--chunk" not in command:
         command+=["--chunk","128"]

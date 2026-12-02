@@ -1,5 +1,6 @@
 #pragma once
 #include "step5_pack.hpp"
+#include "step5_misses.hpp"
 #include <cstdint>
 #include <memory>
 
@@ -9,12 +10,15 @@ struct Options {
     int reserve_mib = 1024;
     bool q8 = false, drafting = false, dry_run = false, learn = true, grouped = true, pipeline = true, route_overlap = true;
     bool adaptive = false, fused_csa = false, indexed = false, graphs = false;
+    bool gpu_router = false;
+    MissMode misses = MissMode::automatic;
     std::vector<int> gpus;
     std::filesystem::path profile;
 };
 struct Counters {
     uint64_t gpu = 0, cpu = 0, bytes = 0, swaps = 0;
     uint64_t fused_batches = 0, indexed_calls = 0, graph_replays = 0;
+    uint64_t gpu_routed = 0, miss_cpu_batches = 0, miss_gpu_batches = 0, miss_gpu_rows = 0, miss_bytes = 0;
 };
 class Model {
 public:
@@ -31,7 +35,7 @@ public:
     Counters counters() const;
     int cuda_device() const;
     int prefill_span() const;
-    void request_paths(bool grouped, bool pipeline, bool drafting, bool learn, bool fused, bool indexed, bool graphs);
+    void request_paths(bool grouped, bool pipeline, bool drafting, bool learn, bool fused, bool indexed, bool graphs, bool gpu_router, MissMode misses);
     void memory_report() const;
 private:
     struct Impl;

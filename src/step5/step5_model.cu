@@ -1,5 +1,6 @@
 #include "step5_model.hpp"
 #include "step5_fast.cuh"
+#include "step5_route.cuh"
 #include "ds4_iq.cuh"
 #include "ds4_gguf_cpu.hpp"
 #include "mm3_os.hpp"
@@ -78,6 +79,13 @@ struct Device {
     std::vector<float> transfer;
     std::vector<Work> routes;
     Counters stats;
+    std::vector<int> resident_routes;
+    std::vector<int> resident_readback;
+    uint8_t* miss_host=nullptr;
+    cudaEvent_t miss_uploaded=nullptr;
+    Buffer miss_weights;
+    bool miss_pending=false;
+    std::array<MissTune,kMissBands> miss_tune;
     cudaEvent_t route_ready=nullptr;
     float* route_host=nullptr;
     std::map<std::pair<int,uintptr_t>,cudaGraphExec_t> qkv_graphs;
@@ -103,6 +111,8 @@ struct Device {
         clear_graphs();
         if(route_host){cudaStreamSynchronize(s);cudaFreeHost(route_host);}
         if(route_ready)cudaEventDestroy(route_ready);
+        if(miss_host){cudaStreamSynchronize(s);cudaFreeHost(miss_host);}
+        if(miss_uploaded)cudaEventDestroy(miss_uploaded);
         if(handle)cublasDestroy(handle);
         if(s)cudaStreamDestroy(s);
     }
@@ -148,6 +158,26 @@ struct Device {
         try{qkv_graphs.emplace(key,exec);}
         catch(...){cudaGraphExecDestroy(exec);throw;}
         CUDA(cudaGraphLaunch(exec,s));
+    }
+    void prepare_misses(size_t bytes) {
+        set();
+        if(cudaMallocHost(reinterpret_cast<void**>(&miss_host),bytes)!=cudaSuccess){
+            miss_host=nullptr;(void)cudaGetLastError();return;
+        }
+        // A memory-pressure or event-allocation failure only disables staging.
+        miss_weights.dev=id;
+        if(cudaMalloc(&miss_weights.v,bytes)!=cudaSuccess ||
+           cudaEventCreateWithFlags(&miss_uploaded,cudaEventDisableTiming)!=cudaSuccess){
+            (void)cudaGetLastError();
+            miss_weights.clear();
+            cudaFreeHost(miss_host);miss_host=nullptr;
+            return;
+        }
+        miss_weights.size=bytes;
+    }
+    void wait_miss_upload() {
+        if(miss_pending)CUDA(cudaEventSynchronize(miss_uploaded));
+        miss_pending=false;
     }
     void upload(void* d,const void* h,size_t n) { CUDA(cudaMemcpyAsync(d,h,n,cudaMemcpyHostToDevice,s)); }
     void download(void* h,const void* d,size_t n) { CUDA(cudaMemcpyAsync(h,d,n,cudaMemcpyDeviceToHost,s));sync(); }
@@ -217,7 +247,7 @@ struct Device {
 struct LayerState {
     const Layer* l=nullptr;
     int id=0, device=0, slots=0;
-    Buffer dense, k, v, kz, summary, pool;
+    Buffer dense, k, v, kz, summary, pool, device_slots;
     std::map<std::string,Mat> mats;
     std::vector<int> by_expert, resident;
     std::vector<uint64_t> visits;
@@ -266,6 +296,8 @@ struct LayerState {
             by_expert.assign(pack.experts,-1);resident.assign(keep,-1);
             pool.use(size_t(keep)*expert_bytes);
             for(int i=0;i<keep;++i)load_expert(g,order[i],i);
+            if(keep==pack.experts)
+                g.upload(device_slots.use<int>(by_expert.size()),by_expert.data(),by_expert.size()*sizeof(int));
         }
         g.sync();
         // Keep only CPU-resident ranges mapped in RSS after the VRAM uploads complete.
@@ -367,7 +399,7 @@ struct Model::Impl {
         std::vector<DeviceRoom> rooms;
         std::vector<LayerCost> costs;
         int n=p.trunk+(o.drafting?p.mtp:0);
-        uint64_t draft_cost=0;
+        uint64_t draft_cost=0, max_expert=0;
         int max_width=std::max(2*p.embd,4096);
         for(int i=0;i<n;++i){
             auto& l=p.layers[i];
@@ -377,6 +409,7 @@ struct Model::Impl {
                 if(expert(t))c.expert+=t->bytes/p.experts;
                 else c.fixed+=(t->bytes+255)&~size_t(255);
             }
+            max_expert=std::max(max_expert,c.expert);
             // One CUDA allocation per layer cache and weight group, plus allocator granularity.
             c.fixed+=4*MiB;
             if(i<p.trunk)costs.push_back(c);
@@ -389,7 +422,8 @@ struct Model::Impl {
         }
         // Attention's tiled partials are the largest activation allocation. Score GEMMs are
         // sliced to <= 8 queries, so their scratch depends on context but not the prompt chunk.
-        const uint64_t work=192*MiB+uint64_t(o.chunk)*(max_width*18ull+128ull*17*194*4+uint64_t(p.used)*(p.embd*4+6144))+
+        const uint64_t miss_slot=o.misses!=MissMode::cpu&&max_expert<=32*MiB?max_expert:0;
+        const uint64_t work=192*MiB+miss_slot+uint64_t(o.chunk)*(max_width*18ull+128ull*17*194*4+uint64_t(p.used)*(p.embd*4+6144))+
                             uint64_t(o.context/8)*8*20*4;
         for(int id:o.gpus){
             if(id<0||id>=all||!unique.insert(id).second)throw std::runtime_error("invalid or duplicate GPU ID");
@@ -427,6 +461,12 @@ struct Model::Impl {
         const uint64_t ram=mm3::os::ram_avail();
         const size_t stage=ram>=route_bytes*o.gpus.size()+256*MiB ? route_bytes : 0;
         for(int id:o.gpus)cards.emplace_back(std::make_unique<Device>(id,stage));
+        // Reserve a single pinned staging slot per mixed GPU, never a pinned RAM tier.
+        if(miss_slot && ram>=512*MiB+miss_slot*cards.size()){
+            std::vector<bool> mixed(cards.size());
+            for(int i=0;i<p.trunk;++i)if(costs[i].count>plan[i].residents)mixed[plan[i].device]=true;
+            for(size_t d=0;d<cards.size();++d)if(mixed[d])cards[d]->prepare_misses(miss_slot);
+        }
         layers.resize(n);
         for(int i=0;i<n;++i){
             auto& l=layers[i];l.id=i;l.l=&p.layers[i];l.device=i<p.trunk?plan[i].device:headdev;
@@ -608,9 +648,49 @@ struct Model::Impl {
         gpu::attention_merge<<<rows*heads,192,0,g.s>>>(exp,scale,out,tiles);
     }
 
+    struct TokenPlan {
+        unsigned long long* ptr;
+        int *bounds,*order,*groups,*map;
+        float* weight;
+    };
+    TokenPlan token_plan(Device& g,int entries) {
+        return {g.get<unsigned long long>("route.ptr",entries),g.get<int>("route.bounds",entries+1),
+                g.get<int>("route.indices",entries),g.get<int>("route.n",1),
+                g.get<int>("route.map",entries),g.get("route.weight",entries)};
+    }
+    bool can_group(const LayerState& l) const {
+        return o.grouped&&p.used==8&&p.embd%256==0&&l.l->ff%256==0&&
+               iq::expert_supported(l.we[0]->type)&&iq::expert_supported(l.we[1]->type)&&
+               iq::down_supported(l.we[2]->type);
+    }
+    void token_experts(Device& g,LayerState& l,TokenPlan t,const float* x,float* y,
+                       int rows,int groups,int group_rows,bool partial) {
+        const int e=p.embd,ff=l.l->ff,E=p.experts,entries=rows*8;
+        auto* q=g.get<int8_t>("route.q",size_t(rows)*e);
+        auto* d=g.get("route.d",size_t(rows)*e/32);
+        auto* h=g.get("route.h",size_t(entries)*ff);
+        auto* hq=g.get<int8_t>("route.hq",size_t(entries)*ff);
+        auto* hd=g.get("route.hd",size_t(entries)*ff/32);
+        auto* v=g.get("route.out",size_t(entries)*e);
+        if(partial)CUDA(cudaMemsetAsync(h,0,size_t(entries)*ff*sizeof(float),g.s));
+        gpu::quant_act<<<dim3(e/32,rows),32,0,g.s>>>(x,q,d,e);
+        iq::Args a;
+        a.grp_ptr=t.ptr;a.grp_start=t.bounds;a.grp_ent=t.order;a.n_groups=t.groups;
+        a.tr[1]=l.we[0]->bytes/E;
+        a.tr[2]=a.tr[1]+l.we[1]->bytes/E;
+        a.n_embd=e;a.n_ff=ff;a.limit=-l.l->expert_clamp;
+        a.tg=l.we[0]->type;a.tu=l.we[1]->type==a.tg?0:l.we[1]->type;a.td=l.we[2]->type;
+        a.h=h;a.xq=q;a.xd=d;a.part=v;
+        if(!iq::gate_up(a,groups,group_rows,g.s))throw std::runtime_error("Step-5 grouped token gate/up failed");
+        gpu::quant_act<<<dim3(ff/32,entries),32,0,g.s>>>(h,hq,hd,ff);
+        a.hq=hq;a.hd=hd;
+        if(!iq::down(a,groups,group_rows,g.s))throw std::runtime_error("Step-5 grouped token down failed");
+        gpu::sum_routes<<<grid(size_t(rows)*e),256,0,g.s>>>(y,v,t.weight,t.map,rows,e,8);
+    }
+
     bool moe_token(Device& g,LayerState& l,const std::vector<std::vector<Route>>& grouped,
                    const float* x,float* y,int rows) {
-        const int e=p.embd,ff=l.l->ff,E=p.experts,entries=rows*8;
+        const int entries=rows*8;
         std::vector<unsigned long long> addresses;
         std::vector<int> bounds{0},order,map(entries,-1),count(rows);
         std::vector<float> weight(entries);
@@ -628,48 +708,41 @@ struct Model::Impl {
         }
         if(addresses.empty())return true;
         const int n=addresses.size();
-        auto* ps=g.get<unsigned long long>("route.ptr",n);
-        auto* bs=g.get<int>("route.bounds",bounds.size());
-        auto* es=g.get<int>("route.indices",order.size());
-        auto* groups=g.get<int>("route.n",1);
-        auto* route_map=g.get<int>("route.map",entries);
-        auto* w=g.get("route.weight",entries);
-        auto* q=g.get<int8_t>("route.q",size_t(rows)*e);
-        auto* d=g.get("route.d",size_t(rows)*e/32);
-        auto* h=g.get("route.h",size_t(entries)*ff);
-        auto* hq=g.get<int8_t>("route.hq",size_t(entries)*ff);
-        auto* hd=g.get("route.hd",size_t(entries)*ff/32);
-        auto* v=g.get("route.out",size_t(entries)*e);
-        CUDA(cudaMemsetAsync(h,0,size_t(entries)*ff*sizeof(float),g.s));
-        g.upload(ps,addresses.data(),n*sizeof(*ps));
-        g.upload(bs,bounds.data(),bounds.size()*sizeof(int));
-        g.upload(es,order.data(),order.size()*sizeof(int));
-        g.upload(groups,&n,sizeof(int));
-        g.upload(route_map,map.data(),map.size()*sizeof(int));
-        g.upload(w,weight.data(),weight.size()*sizeof(float));
-        gpu::quant_act<<<dim3(e/32,rows),32,0,g.s>>>(x,q,d,e);
-        iq::Args a;
-        a.grp_ptr=ps;a.grp_start=bs;a.grp_ent=es;a.n_groups=groups;
-        a.tr[1]=l.we[0]->bytes/E;
-        a.tr[2]=a.tr[1]+l.we[1]->bytes/E;
-        a.n_embd=e;a.n_ff=ff;a.limit=-l.l->expert_clamp;
-        a.tg=l.we[0]->type;a.tu=l.we[1]->type==a.tg?0:l.we[1]->type;a.td=l.we[2]->type;
-        a.h=h;a.xq=q;a.xd=d;a.part=v;
-        if(!iq::gate_up(a,n,largest,g.s))throw std::runtime_error("Step-5 grouped token gate/up failed");
-        gpu::quant_act<<<dim3(ff/32,entries),32,0,g.s>>>(h,hq,hd,ff);
-        a.hq=hq;a.hd=hd;
-        if(!iq::down(a,n,largest,g.s))throw std::runtime_error("Step-5 grouped token down failed");
-        gpu::sum_routes<<<grid(size_t(rows)*e),256,0,g.s>>>(y,v,w,route_map,rows,e,8);
-        g.sync();
+        auto plan=token_plan(g,entries);
+        g.upload(plan.ptr,addresses.data(),n*sizeof(*plan.ptr));
+        g.upload(plan.bounds,bounds.data(),bounds.size()*sizeof(int));
+        g.upload(plan.order,order.data(),order.size()*sizeof(int));
+        g.upload(plan.groups,&n,sizeof(int));
+        g.upload(plan.map,map.data(),map.size()*sizeof(int));
+        g.upload(plan.weight,weight.data(),weight.size()*sizeof(float));
+        token_experts(g,l,plan,x,y,rows,n,largest,int(order.size())<entries);
+        g.sync();  // host descriptors above are still in use
         return true;
+    }
+
+    void route_resident(Device& g,LayerState& l,const float* logits,const float* x,float* y,int rows) {
+        const int entries=rows*8;
+        // Only accepted/committed rows are learned later, in one readback per GPU.
+        int* picks=nullptr;
+        if(o.learn){
+            picks=g.get<int>("route.history",size_t(p.trunk)*32)+g.resident_routes.size()*32;
+            g.resident_routes.push_back(l.id);
+        }else picks=g.get<int>("route.picks",32);
+        auto* picked_w=g.get("route.picked_w",32);
+        auto plan=token_plan(g,entries);
+        gpu::select_experts<<<rows,256,0,g.s>>>(logits,l.fp("exp_probs_b.bias"),p.experts,p.expert_scale,
+                                             p.normalize_experts,picks,picked_w);
+        gpu::group_resident<<<1,32,0,g.s>>>(picks,picked_w,l.device_slots.ptr<int>(),l.pool.ptr(),l.expert_bytes,
+            entries,plan.ptr,plan.bounds,plan.order,plan.groups,plan.map,plan.weight);
+        token_experts(g,l,plan,x,y,rows,entries,rows,false);
+        g.stats.gpu+=entries;
+        ++g.stats.gpu_routed;
     }
 
     bool moe_grouped(Device& g,LayerState& l,const std::vector<std::vector<Route>>& grouped,
                      const float* x,float* y,int rows) {
         const int e=p.embd, ff=l.l->ff, E=p.experts;
-        if(!o.grouped||p.used!=8||e%256||ff%256||
-           !iq::expert_supported(l.we[0]->type)||!iq::expert_supported(l.we[1]->type)||
-           !iq::down_supported(l.we[2]->type))return false;
+        if(!can_group(l))return false;
         if(rows<=4)return moe_token(g,l,grouped,x,y,rows);
         int maximum=0;
         std::vector<int> bounds{0}, tokens;
@@ -733,6 +806,34 @@ struct Model::Impl {
         return true;
     }
 
+    void stream_misses(Device& g,LayerState& l,const std::vector<std::vector<Route>>& grouped,
+                       const float* normed,float* y,int rows) {
+        const int e=p.embd,E=p.experts;
+        auto* gx=g.get("expert.in",size_t(rows)*e);auto* gy=g.get("expert.out",size_t(rows)*e);
+        for(int id=0;id<E;++id){
+            const auto& group=grouped[id];
+            if(group.empty()||l.by_expert[id]>=0)continue;
+            g.wait_miss_upload();
+            auto* host=g.miss_host;
+            auto* dev=g.miss_weights.ptr();
+            Mat mats[3];
+            for(int p0=0;p0<3;++p0){
+                auto* t=l.we[p0];
+                const size_t bytes=t->bytes/E;
+                std::memcpy(host,t->data+size_t(id)*bytes,bytes);
+                mats[p0]={t,dev};host+=bytes;dev+=bytes;
+            }
+            g.upload(g.miss_weights.ptr(),g.miss_host,l.expert_bytes);
+            CUDA(cudaEventRecord(g.miss_uploaded,g.s));g.miss_pending=true;
+            for(size_t r=0;r<group.size();++r)g.device_copy(gx+r*e,normed+size_t(group[r].token)*e,e*sizeof(float));
+            mlp(g,mats[0],mats[1],mats[2],gx,gy,int(group.size()),l.l->expert_clamp);
+            for(size_t r=0;r<group.size();++r)
+                gpu::add<<<grid(e),256,0,g.s>>>(y+size_t(group[r].token)*e,gy+r*e,e,group[r].w);
+            g.stats.miss_bytes+=l.expert_bytes;
+        }
+        g.sync();g.miss_pending=false;
+    }
+
     void moe(Device& g,LayerState& l,const float* normed,float* y,int rows,int pos) {
         const int e=p.embd,E=p.experts,used=p.used,ff=l.l->ff;
         auto* logits=g.get("router",size_t(rows)*E);
@@ -745,6 +846,11 @@ struct Model::Impl {
             mlp(g,l.mat("ffn_gate_shexp.weight"),l.mat("ffn_up_shexp.weight"),l.mat("ffn_down_shexp.weight"),
                 normed,y,rows,l.l->shared_clamp);
         };
+        if(o.gpu_router&&rows<=4&&rows==batch&&pos==first&&!can_miss&&can_group(l)){
+            shared();
+            route_resident(g,l,logits,normed,y,rows);
+            return;
+        }
         if(overlap){
             CUDA(cudaMemcpyAsync(score_rows,logits,ns*sizeof(float),cudaMemcpyDeviceToHost,g.s));
             if(can_miss)CUDA(cudaMemcpyAsync(score_rows+ns,normed,ne*sizeof(float),cudaMemcpyDeviceToHost,g.s));
@@ -758,7 +864,7 @@ struct Model::Impl {
         std::vector<std::vector<Route>> grouped(E);
         const auto* bias=l.l->get("exp_probs_b.bias");
         std::vector<int> ids(E);
-        bool has_cpu=false;
+        int missing=0,missing_experts=0;
         for(int i=0;i<rows;++i){
             float* s=score_rows+size_t(i)*E;
             for(int j=0;j<E;++j)s[j]=1.f/(1.f+std::exp(-s[j]));
@@ -773,11 +879,24 @@ struct Model::Impl {
                 const int id=ids[j];
                 if(o.learn)g.routes.push_back({pos+i,l.id,id});
                 Route r{i,id,p.expert_scale*s[id]/(p.normalize_experts?std::max(sum,0.00006103515625f):1.f)};
+                if(l.by_expert[id]<0){
+                    ++missing;
+                    if(grouped[id].empty())++missing_experts;
+                }else ++g.stats.gpu;
                 grouped[id].push_back(r);
-                if(l.by_expert[id]<0){has_cpu=true;++g.stats.cpu;}
-                else ++g.stats.gpu;
             }
         }
+        const int band=miss_band(rows,missing,missing_experts);
+        auto* tune=o.misses==MissMode::automatic&&band>=0&&g.miss_host?&g.miss_tune[band]:nullptr;
+        const bool to_gpu=missing&&g.miss_host&&l.expert_bytes<=g.miss_weights.size&&
+                         (o.misses==MissMode::gpu||(tune&&tune->use_gpu()));
+        const bool has_cpu=missing&&!to_gpu;
+        if(has_cpu){g.stats.cpu+=missing;++g.stats.miss_cpu_batches;}
+        if(to_gpu){g.stats.gpu+=missing;g.stats.miss_gpu_rows+=missing;++g.stats.miss_gpu_batches;}
+        using Clock=std::chrono::steady_clock;
+        // Both branches end with a completed layer result. Time the critical path,
+        // including overlap, host accumulation and PCIe, not isolated GEMV latency.
+        const auto begun=tune?Clock::now():Clock::time_point{};
         std::vector<float> hx,hy,result;
         const float* cpu_input=nullptr;
         std::vector<Route> misses;
@@ -829,12 +948,17 @@ struct Model::Impl {
             for(size_t r=0;r<group.size();++r)
                 gpu::add<<<grid(e),256,0,g.s>>>(y+size_t(group[r].token)*e,gy+r*e,e,group[r].w);
         }
+        if(to_gpu)stream_misses(g,l,grouped,normed,y,rows);
         if(has_cpu){
             workers.get();
             for(size_t r=0;r<misses.size();++r)
                 for(int i=0;i<e;++i)hy[size_t(misses[r].token)*e+i]+=misses[r].w*result[r*e+i];
             auto* buf=g.get("expert.cpu",hy.size());g.upload(buf,hy.data(),hy.size()*sizeof(float));
             gpu::add<<<grid(hy.size()),256,0,g.s>>>(y,buf,hy.size());g.sync();
+        }
+        if(tune){
+            const auto us=std::chrono::duration<double,std::micro>(Clock::now()-begun).count();
+            (to_gpu?tune->gpu:tune->cpu).note(us,rows);
         }
     }
     void layer(Device& g,LayerState& l,float* x,int rows,int pos) {
@@ -913,7 +1037,7 @@ struct Model::Impl {
             throw std::runtime_error("Step-5 forward exceeds context/chunk");
         const int e=p.embd;
         pending.clear();first=start;batch=count;
-        for(auto& g:cards)g->routes.clear();
+        for(auto& g:cards){g->routes.clear();g->resident_routes.clear();}
         std::vector<float> embeddings(size_t(count)*e);
         const auto& t=p.get("token_embd.weight");
         for(int i=0;i<count;++i){
@@ -1032,6 +1156,11 @@ struct Model::Impl {
             result.fused_batches+=g->stats.fused_batches;
             result.indexed_calls+=g->stats.indexed_calls;
             result.graph_replays+=g->stats.graph_replays;
+            result.gpu_routed+=g->stats.gpu_routed;
+            result.miss_cpu_batches+=g->stats.miss_cpu_batches;
+            result.miss_gpu_batches+=g->stats.miss_gpu_batches;
+            result.miss_gpu_rows+=g->stats.miss_gpu_rows;
+            result.miss_bytes+=g->stats.miss_bytes;
         }
         result.bytes=writes;result.swaps=swaps;
         return result;
@@ -1061,6 +1190,16 @@ struct Model::Impl {
         // Statistics include only committed positions. Rejected verification rows are discarded.
         if(first==0)last_commit=0;
         if(through<first||through>first+batch)throw std::runtime_error("invalid Step-5 commit position");
+        for(auto& g:cards)if(!g->resident_routes.empty()){
+            g->set();g->resident_readback.resize(g->resident_routes.size()*32);
+            g->download(g->resident_readback.data(),g->get<int>("route.history",size_t(p.trunk)*32),
+                        g->resident_readback.size()*sizeof(int));
+            for(size_t l=0;l<g->resident_routes.size();++l)
+                for(int pos=std::max(first,last_commit);pos<through;++pos)
+                    for(int i=0;i<8;++i)
+                        pending.push_back({pos,g->resident_routes[l],g->resident_readback[l*32+(pos-first)*8+i]});
+            g->resident_routes.clear();
+        }
         for(const auto& w:pending)if(w.pos>=last_commit&&w.pos<through){
             auto& l=layers[w.layer];auto& v=l.visits[w.expert];
             if(v<UINT64_MAX)++v;
@@ -1101,7 +1240,8 @@ void Model::commit_routes(int pos){p->commit(pos);}
 void Model::save_profile()const{p->save();}
 Counters Model::counters()const{return p->counters();}
 int Model::prefill_span()const{return p->prefill_span();}
-void Model::request_paths(bool grouped,bool pipeline,bool drafting,bool learn,bool fused,bool indexed,bool graphs) {
+void Model::request_paths(bool grouped,bool pipeline,bool drafting,bool learn,bool fused,bool indexed,bool graphs,bool gpu_router,MissMode misses) {
+    p->o.gpu_router=gpu_router;p->o.misses=misses;
     p->o.grouped=grouped;p->o.pipeline=pipeline;p->o.drafting=drafting;p->o.learn=learn;
     p->o.fused_csa=fused;p->o.indexed=indexed;p->o.graphs=graphs;
 }
