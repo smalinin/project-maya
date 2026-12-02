@@ -51,6 +51,7 @@ class ChatTemplate:
 
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
         env.filters["tojson"] = tojson
+        env.filters["fromjson"] = json.loads
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
@@ -76,7 +77,8 @@ class ChatTemplate:
                      and "<function=" in self.source and "tool | tojson" in self.source)
         # ... and it keeps a past turn's thinking (reasoning_content) unless told preserve_thinking=false: a client that
         # sends the reasoning back gets the conversation as the model wrote it (the engine then goes on from it)
-        self.keeps_thinking = self.qwen and "preserve_thinking is undefined or preserve_thinking is true" in self.source
+        self.step5 = self.qwen and "<|im_start|>tool_response" in self.source and "<im_patch>" in self.source
+        self.keeps_thinking = self.step5 or (self.qwen and "preserve_thinking is undefined or preserve_thinking is true" in self.source)
         # GLM-5.3 (744B, glm-dsa: the server sets it from the pack): text only; its template gets the tool call ids
         # (it orders parallel results by them) and clear_thinking, and a parameter whose schema allows a string stays
         # one (openai_to_messages / anthropic_to_messages / OutputParser with glm_dsa).  Its effort words are read from
@@ -229,7 +231,7 @@ class ChatTemplate:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools]
         out = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                    **kwargs)
-        if off and add_generation_prompt and out.endswith("<think>"):
+        if (off or (self.step5 and kwargs.get("enable_thinking") is False)) and add_generation_prompt and out.endswith("<think>"):
             out += "</think>"
         if self.forced_thinking and add_generation_prompt and kwargs.get("enable_thinking") is False and \
                 out.endswith("<think>\n"):

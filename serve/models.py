@@ -543,6 +543,12 @@ def _choices(cfg: dict) -> dict:
         # (auto: the engine measures once on this PC which decodes fastest - no drafting or a drafter the pack holds)
         drafters = (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else [])
         return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg)}
+    if family(cfg) == "step5":
+        args = cfg.get("args") or []
+        inst = cfg.get("installer") or {}
+        modes = (["mtp"] if inst.get("embedded_mtp") else []) + (["external"] if inst.get("local_drafter") or flag(args,"--drafter") else [])
+        return {"draft": modes + ["none"], "images": bool(cfg.get("vision") or cfg.get("vision_off")),
+                "kv": ["f16", "q8"]}
     if family(cfg) == "ling":
         args = cfg.get("args") or []
         return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
@@ -600,6 +606,12 @@ def settings_of(cfg: dict) -> dict:
                    tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
+        return out
+    if family(cfg) == "step5":
+        draft = "none" if flag(args,"--drafting","off") == "off" else "external" if flag(args,"--drafter") else "mtp"
+        out.update(images=bool(cfg.get("vision")), draft=draft, parallel=1, kv=flag(args,"--kv","f16"),
+                   prefill_chunk=_int(flag(args,"--chunk"),128), cpu_threads=_int(flag(args,"--cpu-threads")),
+                   reserve_mib=_int(flag(args,"--reserve-mib"),1024))
         return out
     if family(cfg) == "ling":                          # (maya-ling's own defaults where the config names none)
         dr = ling_draft_of(args)
@@ -716,7 +728,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         raise ValueError("the settings must be a JSON object")
     fam = family(cfg)
     ds4 = fam == "deepseek"
-    known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS, "ling": LING_KEYS}.get(fam, GLM_KEYS)
+    known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS, "ling": LING_KEYS,
+             "step5": ("context","gpus","env","draft","images","kv","prefill_chunk","cpu_threads","reserve_mib")}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "hy4":
         not_yet = sorted(k for k in set(settings) & set(HY4_NOT_YET)
@@ -826,6 +839,32 @@ def apply(cfg: dict, settings: dict) -> dict:
             out["env"] = env2
         else:
             out.pop("env", None)
+    elif fam == "step5":
+        if s["draft"] not in can["draft"] or s["kv"] not in can["kv"]:
+            raise ValueError("Step-5: select a supported MTP source and F16 or Q8 KV")
+        drafter = flag(args,"--drafter") or (cfg.get("installer") or {}).get("local_drafter")
+        inst = out.setdefault("installer", {})
+        if drafter:
+            inst["local_drafter"] = drafter
+        inst["draft_source"] = {"mtp":"embedded","none":"off","external":"external"}[s["draft"]]
+        preserve_auto = flag(args, "--drafting") == "auto" and s["draft"] == settings_of(cfg)["draft"]
+        mode = "off" if s["draft"] == "none" else "auto" if preserve_auto else "mtp"
+        args = set_flag(args,"--drafting",mode)
+        args = set_flag(args,"--drafter",drafter) if s["draft"] == "external" else drop_flag(args,"--drafter")
+        args = set_flag(args,"--kv",s["kv"])
+        chunk = _num(s,"prefill_chunk",3,1024,"Prompt chunk")
+        threads = _num(s,"cpu_threads",1,64,"CPU threads")
+        args = set_flag(args,"--chunk",chunk or 128)
+        args = set_flag(args,"--cpu-threads",threads) if threads else drop_flag(args,"--cpu-threads")
+        if reserve is not None and reserve < 256:
+            raise ValueError("Step-5: reserve at least 256 MiB on each GPU")
+        args = set_flag(args,"--reserve-mib",reserve or 1024)
+        if s.get("images") and not out.get("vision"):
+            if not out.get("vision_off"):
+                raise ValueError("This Step-5 profile has no projector")
+            out["vision"] = out.pop("vision_off")
+        elif not s.get("images") and out.get("vision"):
+            out["vision_off"] = out.pop("vision")
     elif fam == "hy4":
         # (maya-hy4: --max-context above, the GPUs, drafting, tensor parallel, the VRAM kept free, the prompt chunk and
         #  the CPU lane's threads - empty: the engine's own.  --gpus counts the cards the config picks, in their order:
@@ -1235,7 +1274,8 @@ def describe(path: Path, running: str | None) -> dict:
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
-                         "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS}.get(family(cfg), GLM53_CONTEXTS if own else GLM_FLASH_CONTEXTS),
+                         "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS,
+                         "step5": (8192, 16384, 32768, 65536, 128000, 131072, 144000)}.get(family(cfg), GLM53_CONTEXTS if own else GLM_FLASH_CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
 

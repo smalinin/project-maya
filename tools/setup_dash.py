@@ -182,7 +182,13 @@ def speed(m: dict, width: int):
     if draft := eng.get("drafter_name"):
         if draft_format := eng.get("drafter_format"):
             draft += f" · {draft_format}"
+        if eng.get("engine_kind") == "step5" and eng.get("drafter_gpu") is not None:
+            draft += f" · GPU {eng['drafter_gpu']}"
         lines.append(label("Drafter", clip(draft, max(1, width - 9))))
+        kept = (tn or {}).get("draft_acc") if gen else (last or {}).get("drafts_accepted")
+        offered = (tn or {}).get("draft_off") if gen else (last or {}).get("drafts_offered")
+        if offered:
+            lines.append(label("Drafts kept", f"{fmt(kept)} / {fmt(offered)}"))
     ms = tn.get("ms_tok") if gen and tn else 1000 / rate if rate else None
     fresh = tn and tn.get("time") and time.time() - tn["time"] <= 30
     hit = tn.get("vram_hit") if fresh else last and last.get("hit_rate")
@@ -200,13 +206,15 @@ def tiers(m: dict, width: int):
     from RAM and the SSD - and the Monitor's advice when the numbers call for it."""
     t, eng = m.get("tiers") or {}, m.get("engine") or {}
     n, h = t.get("now"), t.get("history") or {}
-    if not n:
+    step5 = eng.get("engine_kind") == "step5"
+    if not n and not (step5 and eng.get("experts")):
         if eng.get("engine_kind") == "ik2":            # (maya-ik2 writes no STAT lines: nothing comes later)
             return Text("Inkling 2 Mini's engine keeps its experts in VRAM where the card holds them; it reports no "
                         "tiers.", f"italic {MUTED}")
         return Text("The engine tells where its experts live while it writes an answer.", f"italic {MUTED}")
     ds4 = eng.get("engine_kind") == "ds4"
-    hy4 = eng.get("engine_kind") == "hy4"
+    n = n or {}
+    hy4 = eng.get("engine_kind") == "hy4" or step5
     tier = ds4 and int(eng.get("ram_experts") or 0) > 0
     if hy4:   # Hy4-Flash: the experts in VRAM (INFO vram_slots), the others in RAM for the CPU lane - none on the SSD
         vu = int(eng.get("vram_slots") or 0)
@@ -226,7 +234,7 @@ def tiers(m: dict, width: int):
     cols.append(min(width - cols[0], round(width * ru / whole)))
     line = Text.assemble(gradient("█" * cols[0]), ("█" * cols[1], INFO_TEXT), ("█" * max(0, width - sum(cols)), WARN))
     legend = Table.grid(padding=(0, 1))
-    parts = ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM (run on the CPU)", ru, "")) if hy4 else \
+    parts = ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "Mapped GGUF / CPU" if step5 else "RAM (run on the CPU)", ru, "")) if hy4 else \
         (((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "Pinned RAM", ru, ""), (WARN, "SSD only", disk, "")) if tier else
              ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM cache / SSD (in place)", ru, ""))) if ds4 else \
         ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
@@ -235,7 +243,8 @@ def tiers(m: dict, width: int):
         legend.add_row(Text("■", color), Text(what, MUTED), Text(fmt(k), f"bold {INK}"), Text("experts" + extra, MUTED))
     rows = Table.grid(padding=(0, 2))
     mm3 = eng.get("engine_kind") in ("mm3", "qwen")   # (CYBER-FROST's Qwen path too: the CPU computes the others)
-    for key, name, color, unit in TIERS_HY4 if hy4 else TIERS_DS4 if ds4 else TIERS_MM3 if mm3 else TIERS:
+    step5_rows = (TIERS_HY4[0], ("promo", "Promoted", ACCENT, "/tok"))
+    for key, name, color, unit in step5_rows if step5 else TIERS_HY4 if hy4 else TIERS_DS4 if ds4 else TIERS_MM3 if mm3 else TIERS:
         rows.add_row(Text(name, MUTED), Text.assemble((fmt(n.get(key), 2), f"bold {INK}"), (unit, MUTED)),
                      spark(h.get(key), max(8, width - 32), color=color))
     stale = time.time() - (n.get("time") or 0) > 30

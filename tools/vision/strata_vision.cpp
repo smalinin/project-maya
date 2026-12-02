@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
     bool no_fa = false;   // the attention in full precision (flash attention keeps K/V in F16)
     bool warm = true;     // --no-warmup: started on demand into memory set aside for it (serve/server.py)
     bool measure = false;
+    bool step5_layout = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -80,6 +81,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-flash-attn") no_fa = true;
         else if (a == "--no-warmup") warm = false;
         else if (a == "--measure") measure = true;
+        else if (a == "--step5-layout") step5_layout = true;
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (mmproj.empty()) {
@@ -135,7 +137,7 @@ int main(int argc, char** argv) {
         if (k >= 0) n_embd = (int) gguf_get_val_u32(gg, k);
 #ifdef MAYA_VISION_LEAN
         // this build has no kernels for quantized weights (tools/vision/lean.cmake): said here, not mid-picture
-        for (int64_t i = 0; gg && i < gguf_get_n_tensors(gg); ++i) {
+        for (int64_t i = 0; gg && (!step5_layout || gpu) && i < gguf_get_n_tensors(gg); ++i) {
             if (!ggml_is_quantized(gguf_get_tensor_type(gg, i))) continue;
             std::printf("ERR the vision encoder %s has quantized weights (%s): this maya-vision is built for F32/F16 "
                         "ones (-DMAYA_VISION_FULL=ON builds the others)\n", mmproj.c_str(), gguf_get_tensor_name(gg, i));
@@ -250,6 +252,25 @@ int main(int argc, char** argv) {
             total_tokens += n;
         }
         if (f) std::fclose(f);
+        // Keep Step3VL's patch, newline and overview marker IDs from mtmd. A negative
+        // entry identifies one image embedding, in SVE1 record order.
+        if (err.empty() && step5_layout) {
+            FILE* layout = std::fopen((out + ".tokens").c_str(), "w");
+            if (!layout) err = "cannot write Step-5 image layout";
+            else {
+                for (size_t c = 0; c < mtmd_input_chunks_size(chunks); ++c) {
+                    const auto* ch = mtmd_input_chunks_get(chunks, c);
+                    if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                        for (size_t j = 0; j < mtmd_input_chunk_get_n_tokens(ch); ++j) std::fprintf(layout,"-1\n");
+                    } else if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                        size_t n = 0;
+                        const auto* ids = mtmd_input_chunk_get_tokens_text(ch,&n);
+                        for (size_t j = 0; j < n; ++j) std::fprintf(layout,"%d\n",ids[j]);
+                    }
+                }
+                if (std::fclose(layout) != 0) err = "cannot save Step-5 image layout";
+            }
+        }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (err.empty() && vid) std::printf("OK %d %d %.0f\n", n_frames, total_tokens, ms);
         else if (err.empty()) std::printf("OK %d %d %d %.0f\n", total_tokens, nx, ny, ms);

@@ -1254,6 +1254,14 @@ class StrataEngine:
             draft = paths.get("--draft") if loaded else None
             self.info["drafter_name"] = Path(draft).name if draft else None
             self.info["drafter_format"] = fmt if draft else None
+        if self.info.get("engine_kind") == "step5":
+            self.info["vram_slots"] = sum(row.get("slots", 0) for row in self.vram)
+            self.info["cpu_experts"] = sum(row.get("experts_cpu", 0) for row in self.vram)
+            self.info["experts"] = self.info["vram_slots"] + self.info["cpu_experts"]
+            if self.info.get("mtp"):
+                draft = paths.get("--drafter")
+                self.info["drafter_name"] = Path(draft).name if draft else "Step-5 embedded MTP"
+                self.info["drafter_format"] = "MTP"
         # (#1026) a start that came out short of its VRAM reserve (maya-ds4: INFO reserve_short=<MiB>) - the engine
         # measured what it allocates after its experts' plan and keeps that free from its next start on: started
         # once more now, so the first start after an update or a new setting never serves with the reserve used up
@@ -2240,6 +2248,9 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         # (no "model": no text model - Inkling 2's encoder reads its pictures from the mmproj alone)
         args = [cfg["exe"], "--mmproj", cfg["mmproj"]] + (["--model", cfg["model"]] if cfg.get("model") else [])
+        self.step5_layout = bool(cfg.get("step5_layout"))
+        if self.step5_layout:
+            args.append("--step5-layout")
         if cfg.get("gpu"):
             args.append("--gpu")
         if cfg.get("threads"):
@@ -2394,7 +2405,10 @@ class Vision:
             self.cache[key] = (out, int(line.split()[1]))
             if len(self.cache) > 64:                                   # oldest first
                 old = next(iter(self.cache))
-                self.cache.pop(old)[0].unlink(missing_ok=True)
+                expired = self.cache.pop(old)[0]
+                expired.unlink(missing_ok=True)
+                if self.step5_layout:
+                    Path(str(expired) + ".tokens").unlink(missing_ok=True)
             return self.cache[key]
 
     VIDEO_FPS = 4.0                                        # (llama.cpp's mtmd default: the frames a second it reads)
@@ -4486,10 +4500,15 @@ class Service:
                 # Inkling 2 writes <|content_image|><|unused_200054|><|end_message|>: the one placeholder becomes the
                 # picture's image tokens (each takes one of the encoder's rows); pictures only
                 image_pad, image_start = "<|unused_200054|>", "<|content_image|>"
+            step5_image = getattr(self.vision,"step5_layout",False)
+            if step5_image and any(kind != "image" for kind, _ in media):
+                raise ValueError("Step-5 reads pictures, not videos")
+            if step5_image:
+                image_pad = "<im_patch>"
             pad = self.tok.encode(image_pad, parse_special=True)[0]
             start = self.tok.encode(image_start, parse_special=True)[0]
             vp = vstart = iend = None
-            if not inkling:
+            if not inkling and not step5_image:
                 vp = self.tok.encode(video_pad, parse_special=True)[0]
                 vstart = self.tok.encode(video_start, parse_special=True)[0]
                 # every frame is an independent image: the image's own begin / end markers around its pads
@@ -4534,7 +4553,14 @@ class Service:
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
             out, k = [], 0
             for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
+                if step5_image and t == pad and k < len(encoded):
+                    file, count = encoded[k]
+                    layout = [int(x) for x in Path(str(file)+".tokens").read_text().split()]
+                    if layout.count(-1) != count:
+                        raise ValueError("Step-5 image layout does not match the encoder output")
+                    out.extend(-1 if i < 0 else i for i in layout)
+                    k += 1
+                elif t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
                     out += [pad] * encoded[k][1]
                     k += 1
                 elif t == pad:
@@ -7126,7 +7152,7 @@ def make_handler(svc: Service):
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities); DeepSeek's and
                                  # MiniMax's engine-run towers read pictures only
-                                 "videos": isinstance(svc.vision, Vision),
+                                 "videos": isinstance(svc.vision, Vision) and not svc.vision.step5_layout,
                                  "version": MAYA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there

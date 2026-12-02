@@ -389,13 +389,13 @@ class Picker(unittest.TestCase):
 
     def test_local_setup_is_listed_before_publication(self):
         got = self.rows()
-        self.assertEqual([row for row in got["rows"] if row != "Ling-3.2-air"][-4:],
+        self.assertEqual([row for row in got["rows"] if row not in ("Ling-3.2-air", "Step-5-Preview")][-4:],
                          ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
         self.assertEqual(got["family"], "glm")
 
     def test_listed_once_published(self):
         got = self.rows(man=manifest())
-        self.assertEqual([row for row in got["rows"] if row != "Ling-3.2-air"][-4:],
+        self.assertEqual([row for row in got["rows"] if row not in ("Ling-3.2-air", "Step-5-Preview")][-4:],
                          ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
         about = got["about"]["Hy4-Flash"]
         for part in ("Tencent's Hy4-flash", "Hy4-Flash-Maya-XS (108 GB)", "NVIDIA from V100 on", "Linux or Windows",

@@ -1,0 +1,122 @@
+"""Tests for Step-5 selection and config settings without model weights or GPU."""
+from pathlib import Path
+from types import SimpleNamespace
+import json
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from contextlib import ExitStack
+
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import maya
+from serve import models, server
+from step5 import setup_local
+
+
+def template(args,installer=None):
+    return {"exe":"/some/build/maya-step5","args":args,"gpu":[2,1,0],
+            "installer":{"family":"step5","embedded_mtp":True,
+                         "local_drafter":"/models/external MTP.gguf",**(installer or {})}}
+
+
+class Step5(unittest.TestCase):
+    def test_explicit_and_embedded_drafters_can_be_switched(self):
+        old=template(["--pack","/models/step5","--drafting","off"])
+        self.assertEqual(models.family(old),"step5")
+        self.assertEqual(models.choices(old)["draft"],["mtp","external","none"])
+        ext=models.apply(old,{"draft":"external","kv":"q8","prefill_chunk":256})
+        self.assertEqual(models.settings_of(ext)["draft"],"external")
+        self.assertEqual(models.flag(ext["args"],"--drafter"),"/models/external MTP.gguf")
+        self.assertEqual(models.flag(ext["args"],"--kv"),"q8")
+        self.assertEqual(models.flag(ext["args"],"--chunk"),"256")
+        embedded=models.apply(ext,{"draft":"mtp"})
+        self.assertEqual(models.settings_of(embedded)["draft"],"mtp")
+        self.assertNotIn("--drafter",embedded["args"])
+        off=models.apply(embedded,{"draft":"none"})
+        self.assertEqual(models.settings_of(off)["draft"],"none")
+        self.assertEqual(models.apply(off,{"draft":"external"})["installer"]["draft_source"],"external")
+
+    def test_unrelated_settings_keep_measured_drafting(self):
+        old = template(["--pack", "/models/step5", "--drafting", "auto"])
+        self.assertEqual(models.flag(models.apply(old, {"kv": "q8"})["args"], "--drafting"), "auto")
+        self.assertEqual(models.flag(models.apply(old, {"draft": "external"})["args"], "--drafting"), "mtp")
+
+    def test_step5_is_separate_engine_target(self):
+        a=SimpleNamespace(model="step5",mm3_quant=None)
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual(maya.choose_family(a,{}),"step5")
+        self.assertEqual(maya.exe_for_target("maya-step5").stem,"maya-step5")
+        self.assertIn("maya-step5",maya.ENGINE_TARGETS)
+        self.assertIn("maya-step5",maya.ENGINE_PROCESSES)
+
+    def test_link_keeps_complete_shard_set_in_place(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            models=root/"models";models.mkdir()
+            source=root/"download";source.mkdir()
+            a=source/"test-00001-of-00002.gguf"
+            b=source/"test-00002-of-00002.gguf"
+            vis=source/"projector.gguf"
+            for p in (a,b,vis):p.write_bytes(p.name.encode())
+            index={"files":[{"path":str(a)},{"path":str(b)}],"embedded_mtp":True}
+            chosen={"model":{"anchor":a},"drafter":None,"vision":{"anchor":vis}}
+            with patch.object(setup_local,"inspect",return_value=(index,{})):
+                out=setup_local.link(maya,models,chosen)
+            self.assertTrue(out["embedded_mtp"])
+            for p in (a,b,vis):
+                link=out["folder"]/p.name
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.resolve(),p)
+                self.assertEqual(p.read_bytes(),p.name.encode())
+
+    def test_setup_writes_runnable_profile_and_preserves_choice(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            source = folder / "first.gguf"
+            projector = folder / "projector.gguf"
+            draft = folder / "draft.gguf"
+            binary = folder / "maya-step5"
+            binary.touch()
+            local = {"folder": folder, "model": source, "embedded_mtp": True,
+                     "drafter": draft, "vision": projector}
+            args = SimpleNamespace(yes=False, model_dir=d, port=None, no_vision=False,
+                                   env=[], host=None, api_key=None, drafting=None, kv=None)
+            old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap"],
+                   "installer": {"model_dir": d, "draft_source": "external"}}
+            with ExitStack() as stack:
+                for name, result in {
+                    "setup_models_dir": folder, "review_downloaded_model": local,
+                    "check_pc": {"backend": "cuda", "gpus": [{"index": 2}, {"index": 3}]},
+                    "choose_context": 8192, "choose": 2, "tools_step": folder, "build_step": {},
+                    "exe_for_target": binary, "vision_encoder_ready": True, "write_run_script": folder,
+                    "parse_env": {}, "step": None, "say": None, "ok": None,
+                }.items():
+                    stack.enter_context(patch.object(maya, name, return_value=result))
+                stack.enter_context(patch.object(maya, "ROOT", folder))
+                stack.enter_context(patch.object(setup_local, "write", return_value={"embedded_mtp": True}))
+                run = stack.enter_context(patch.object(setup_local.subprocess, "run",
+                                                    return_value=SimpleNamespace(returncode=0, stderr="")))
+                path = setup_local.setup(maya,args,old)
+            cfg = json.loads(path.read_text())
+            self.assertEqual(cfg["exe"],str(binary))
+            self.assertEqual(cfg["port"],8092)
+            self.assertEqual(cfg["gpu"],[2,3])
+            self.assertEqual(models.flag(cfg["args"],"--chunk"),"64")
+            self.assertEqual(models.flag(cfg["args"],"--drafter"),str(draft))
+            self.assertIn("--no-route-overlap",cfg["args"])
+            self.assertTrue(cfg["vision"]["step5_layout"])
+            self.assertEqual(server.sampling_defaults_from_config(cfg)["top_k"],64)
+            self.assertEqual(run.call_args.args[0][-1],"--plan")
+
+    def test_vision_toggle_keeps_projector_configuration(self):
+        cfg=template(["--pack","/models/step5"])
+        cfg["vision"]={"exe":"/bin/maya-vision","mmproj":"/models/mmproj.gguf","step5_layout":True}
+        off=models.apply(cfg,{"images":False})
+        self.assertNotIn("vision",off)
+        self.assertEqual(off["vision_off"],cfg["vision"])
+        self.assertEqual(models.apply(off,{"images":True})["vision"],cfg["vision"])
+
+
+if __name__=="__main__":
+    unittest.main()

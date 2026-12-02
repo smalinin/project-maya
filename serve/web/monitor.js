@@ -87,7 +87,7 @@ function Throughput({m}) {
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
   const spec = speculationView(m);
   const draft = eng.drafter_name;
-  const draftLabel = draft ? ["DSpark", eng.drafter_format].filter(Boolean).join(" · ")
+  const draftLabel = draft ? eng.engine_kind === "step5" ? `MTP · GPU ${eng.drafter_gpu}` : ["DSpark", eng.drafter_format].filter(Boolean).join(" · ")
     : spec.state === "none" || spec.state === "off" ? "" : drafterName(spec.name);
   // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
   // it; from 32 tokens on: a few tokens' speed says little)
@@ -237,6 +237,10 @@ const TIER_SETS = {
     {key: "cpu", label: "On the CPU", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from RAM"},
     {key: "engram_ms", label: "N-gram memory", unit: " ms/tok", digits: 2, sub: "the n-gram table's read time"},
   ],
+  step5: [
+    {key: "cpu", label: "On the CPU", unit: "/tok", digits: 2, tone: "info", sub: "experts computed from mapped GGUF weights"},
+    {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
+  ],
   // the maya engine's Qwen path (CYBER-FROST, Qwen3.8-Flash-Next): the CPU computes the experts VRAM does not hold, from
   // RAM or read from the model file - its "disk" counts every expert read from the file, through the page cache or from
   // the SSD (the engine cannot tell which); the drafts' windows count too
@@ -264,6 +268,7 @@ export const tierSet = (eng) => TIER_SETS[eng && eng.engine_kind === "ds4" ? "ds
                                            : eng && eng.engine_kind === "qwen" ? "qwen"
                                            : eng && eng.engine_kind === "ik2" ? "ik2"
                                            : eng && eng.engine_kind === "ling" ? "ling"
+                                           : eng && eng.engine_kind === "step5" ? "step5"
                                            : eng && eng.engine_kind === "hy4" ? "hy4" : "glm"];
 // the card's advice, from the live reading n (stale: the last answer's), the SSD-only share (disk: experts with no home
 // in VRAM or RAM) and the helper pool.  The "more RAM" advice only where experts really live on the SSD alone: a model
@@ -282,7 +287,7 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
   }
   if (n.disk != null && n.disk >= 3 && disk > 0)
     return "Many experts are read from the SSD for every token: more RAM, a smaller model or a shorter context makes answers faster.";
-  if (mm3 || qwen || hy4 || ling) {   // (MiniMax, Qwen, Hy4, Ling: the CPU computes the experts VRAM does not hold)
+  if (mm3 || qwen || hy4 || ling || eng?.engine_kind === "step5") {   // (MiniMax, Qwen, Hy4, Ling: the CPU computes the experts VRAM does not hold)
     return n.vram_hit != null && n.vram_hit < 0.5 ? "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card." : "";
   }
   if (n.vram_hit != null && n.vram_hit < 0.85 && (n.ram_fetch || 0) >= 4)
@@ -290,7 +295,8 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
   return "";
 }
 function Tiers({t, eng}) {
-  const hy4 = !!(eng && eng.engine_kind === "hy4");
+  const step5 = eng?.engine_kind === "step5";
+  const hy4 = eng?.engine_kind === "hy4" || step5;
   // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
   //  an answer's readings; the others' from their STAT lines)
   if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return null;
@@ -317,7 +323,7 @@ function Tiers({t, eng}) {
       <span class="tierbar__disk" style=${`flex-grow:${disk}`}></span></div>
     ${hy4 ? html`<div class="legend">
       <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}</b></span>
-      <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
+      <span><i class="sw sw--ram"></i>${step5 ? "RAM / mapped GGUF, computed on the CPU" : "RAM, computed on the CPU"} <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
       <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
       <span><i class="sw sw--ram"></i>${ds4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
       <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}

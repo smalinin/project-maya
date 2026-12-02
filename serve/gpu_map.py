@@ -55,6 +55,8 @@ def merge(lines: list[dict]) -> list[dict]:
             if k not in ("total", "free"):
                 d[k] = d.get(k, 0) + r.get(k, 0)
         d["slots"] = d.get("slots", 0) + r.get("slots", 0)
+        if "experts_cpu" in r or "experts_cpu" in d:
+            d["experts_cpu"] = d.get("experts_cpu", 0) + r.get("experts_cpu", 0)
         d["free"] = min(d.get("free", 0), r.get("free", 0))
         if d.get("layers") and r.get("layers"):
             d["layers"] = [min(d["layers"][0], r["layers"][0]), max(d["layers"][1], r["layers"][1])]
@@ -123,7 +125,7 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
                     "window": r.get("window", 0), "drafter": r.get("drafter", 0), "tail": r.get("tail", 0),
                     "borrow": r.get("borrow", 0), "lendable": r.get("vision", 0), "vision_lent": lent,
                     "vision_own": inside,
-                    "slots": r.get("slots", 0), "layers": r.get("layers"), "ctx": r.get("ctx", 0),
+                    "slots": r.get("slots", 0), **({"experts_cpu": r["experts_cpu"]} if "experts_cpu" in r else {}), "layers": r.get("layers"), "ctx": r.get("ctx", 0),
                     "tp_n": r.get("tp_n", 0),
                     "kv_ram": r.get("kv_ram", 0), "measured": "nvml" if own is not None else "start"})
     return tp_rooms(out)

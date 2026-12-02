@@ -64,7 +64,7 @@ endif()
 #    (maya-vision refuses, at its start, an mmproj with a quantized tensor);
 #  - flash attention for quantized or BF16 keys/values (a text model's KV cache types; the encoder's are F16).
 option(MAYA_VISION_FULL "compile every projector and kernel of llama.cpp's image library, not only what Maya's towers use" OFF)
-set(MAYA_VISION_TOWERS "glm5next;inkling2v;qwen2vl;qwen3vl" CACHE STRING "tools/mtmd/models/<name>.cpp files that are compiled")
+set(MAYA_VISION_TOWERS "glm5next;inkling2v;qwen2vl;qwen3vl;step3vl" CACHE STRING "tools/mtmd/models/<name>.cpp files that are compiled")
 if(MAYA_VISION_FULL)
   unset(GGML_CUDA_FA_QUANTS CACHE)
 else()

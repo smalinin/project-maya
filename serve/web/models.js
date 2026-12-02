@@ -372,6 +372,27 @@ function fieldsOf(m, d) {
     <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "700" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
   if (m.family === "minimax") return mm3Fields(m, d, s, ch, images, gpus);
   if (m.family === "qwen") return qwenFields(m, d, s, ch, gpus);
+  if (m.family === "step5") return [
+    {label: "Model", rows: [
+      context, images,
+      html`<${Row} label="Drafting" flag="--drafting" changed=${ch("draft")}
+        hint="Choose the trained MTP blocks in the model, a linked external MTP, or turn drafting off.">
+        <${Seg} label="Drafting" value=${d.draft} options=${m.choices.draft.map((id) =>
+          ({id, label: {mtp: "Embedded MTP", external: "External MTP", none: "Off"}[id]}))}
+          onChange=${(v) => setDraft({draft: v})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpus, reserve,
+      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
+        hint="Q8 keeps more weights in VRAM. It is independent of the model's weight quant.">
+        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]}
+          onChange=${(v) => setDraft({kv: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
+        hint="Tokens per microbatch. A larger chunk uses more VRAM." warn=${whole(d.prefill_chunk) ? null : "A whole number."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="128" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
+        hint="Workers that compute experts which do not fit in VRAM." warn=${whole(d.cpu_threads) ? null : "A whole number."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
   if (m.family === "hy4") return hy4Fields(m, d, s, ch, images, gpus);
   if (m.family === "ik2") return ik2Fields(m, d, ch);
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
