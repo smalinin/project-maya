@@ -2285,7 +2285,10 @@ class Vision:
             if not self.on_gpu:
                 args = [x for x in args if x != "--gpu"] + \
                     (["--threads", str(self.cpu_threads)] if self.cpu_threads and "--threads" not in args else [])
-                env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
+        if "--gpu" not in args:
+            # The CPU encoder can still probe CUDA during GGML backend init and
+            # reserve VRAM on every visible card before the text model is planned.
+            env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
         try:
             self.proc = subprocess.Popen(args + (["--no-warmup"] if self.lend is not None or self.room is not None
                                                  else []),

@@ -2593,6 +2593,38 @@ class VisionFootprint(unittest.TestCase):
         self.assertIn("--measure", run.call_args[0][0])
 
 
+class VisionResidentEnvironment(unittest.TestCase):
+    def start(self, gpu, env):
+        from unittest import mock
+        from serve.server import Vision
+        proc = mock.Mock()
+        proc.stdout.readline.return_value = "READY 2304\n"
+        with mock.patch("serve.server.subprocess.Popen", return_value=proc) as popen, \
+             mock.patch("serve.server.track_spawned"):
+            vision = Vision({"exe": "maya-vision", "mmproj": "mmproj.gguf", "gpu": gpu}, env=env)
+            vision.close()
+        return popen.call_args
+
+    def test_cpu_vision_hides_cuda_without_changing_engine_env(self):
+        env = {"CUDA_VISIBLE_DEVICES": "0,2,4", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+        call = self.start(False, env)
+        self.assertNotIn("--gpu", call.args[0])
+        self.assertEqual(call.kwargs["env"], {**env, "CUDA_VISIBLE_DEVICES": ""})
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,2,4")
+
+    def test_cpu_vision_hides_inherited_cuda(self):
+        with unittest.mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2"}):
+            call = self.start(False, None)
+            self.assertEqual(call.kwargs["env"]["CUDA_VISIBLE_DEVICES"], "")
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "2")
+
+    def test_gpu_vision_keeps_cuda_visible(self):
+        env = {"CUDA_VISIBLE_DEVICES": "2"}
+        call = self.start(True, env)
+        self.assertIn("--gpu", call.args[0])
+        self.assertEqual(call.kwargs["env"], env)
+
+
 class VisionRoomOnDemand(unittest.TestCase):
     """Inkling 2's encoder (maya-ik2 lends no memory): started when a picture arrives - on the GPU while its free
     memory holds the encoder, else on the CPU with no GPU visible - and ended once the request's pictures are read."""
