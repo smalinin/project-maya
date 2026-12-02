@@ -1,0 +1,38 @@
+#pragma once
+#include "step5_pack.hpp"
+#include <cstdint>
+#include <memory>
+
+namespace step5 {
+struct Options {
+    int context = 32768, chunk = 128, threads = 0;
+    int reserve_mib = 1024;
+    bool q8 = false, drafting = false, dry_run = false, learn = true, grouped = true, pipeline = true, route_overlap = true;
+    std::vector<int> gpus;
+    std::filesystem::path profile;
+};
+struct Counters {
+    uint64_t gpu = 0, cpu = 0, bytes = 0, swaps = 0;
+};
+class Model {
+public:
+    Model(const Pack&, const Options&);
+    ~Model();
+    void forward(const int* tokens, int count, int start, const float* image_embeddings = nullptr);
+    // Logits for the last forward row, or for a specific row of its batch.
+    std::vector<float> logits(int row = -1);
+    // Seed a draft from committed trunk hidden states and the corresponding shifted tokens.
+    void draft_sync(const int* shifted_tokens, int count, int start);
+    std::vector<int> draft(int token, int pos, int count);
+    void commit_routes(int position);
+    void save_profile() const;
+    Counters counters() const;
+    int cuda_device() const;
+    int prefill_span() const;
+    void request_paths(bool grouped, bool pipeline, bool drafting, bool learn);
+    void memory_report() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p;
+};
+} // namespace step5

@@ -1,0 +1,183 @@
+"""Run a deterministic mixed SWA/CSA model and compare its logits with independent NumPy."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import math
+import subprocess
+import tempfile
+
+import gguf
+import numpy as np
+
+
+def fixture(file: Path, layers: int = 4, sidecar: Path | None = None, eos: int | None = None) -> dict:
+    rng = np.random.default_rng(42)
+    def writer(file):
+        w = gguf.GGUFWriter(file, "step35")
+        for key, n in {"block_count":layers+3,"embedding_length":32,"context_length":8192,
+                       "feed_forward_length":64,"attention.head_count":4,"attention.head_count_kv":4,
+                       "attention.key_length":192,"attention.value_length":192,"attention.sliding_window":512,
+                       "rope.dimension_count":64,"rope.dimension_count_swa":192,
+                       "nextn_predict_layers":3}.items():
+            w.add_uint32("step35."+key,n)
+        for key, v in {"attention.layer_norm_rms_epsilon":1e-5,"rope.freq_base":1e7,"rope.freq_base_swa":1e4}.items():
+            w.add_float32("step35."+key,v)
+        w.add_sliding_window_pattern([i != 3 for i in range(layers+3)])
+        w.add_tokenizer_model("no_vocab")
+        if eos is not None:
+            w.add_eos_token_id(eos)
+        return w
+
+    w=writer(file)
+    weights = {}
+
+    def add(name,shape,constant=None):
+        data = (rng.normal(0,.05,shape).astype(np.float32) if constant is None
+                else np.full(shape,constant,dtype=np.float32))
+        w.add_tensor(name,data)
+        weights[name]=data
+
+    add("token_embd.weight",(128,32))
+    add("output.weight",(128,32))
+    add("output_norm.weight",(32,),1)
+    for i in range(layers+3):
+        prefix=f"blk.{i}."
+        for name,shape in {"attn_q.weight":(768,32),"attn_k.weight":(768,32),"attn_v.weight":(768,32),
+                           "attn_gate.weight":(4,32),"attn_output.weight":(32,768),
+                           "ffn_gate.weight":(64,32),"ffn_up.weight":(64,32),"ffn_down.weight":(32,64)}.items():
+            add(prefix+name,shape)
+        for name,size in [("attn_norm.weight",32),("attn_q_norm.weight",192),("attn_k_norm.weight",192),
+                          ("ffn_norm.weight",32)]:
+            add(prefix+name,(size,),1)
+        if i==3:
+            for name,end in [("q_proj",4096),("k_proj",256),("z_proj",256),("proj",16)]:
+                add(prefix+f"indexer.{name}.weight",(end,32))
+            add(prefix+"indexer.q_norm.weight",(256,),0)
+            add(prefix+"indexer.k_norm.weight",(256,),1)
+            add(prefix+"indexer.k_norm.bias",(256,),0)
+            add(prefix+"attn_ssmax_s",(4,),0)
+        if i>=layers:
+            add(prefix+"nextn.eh_proj.weight",(32,64))
+            add(prefix+"nextn.enorm.weight",(32,),1)
+            add(prefix+"nextn.hnorm.weight",(32,),1)
+    def save(w):
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+
+    save(w)
+    if sidecar is not None:
+        d=writer(sidecar)
+        for name,value in weights.items():
+            if not name.startswith("blk.") or int(name.split(".")[1])>=layers:
+                d.add_tensor(name,value)
+        save(d)
+    return weights
+
+
+def target(w, ids, layers, q8=False):
+    x=w["token_embd.weight"][ids].copy()
+    positions=np.arange(len(ids),dtype=np.float32)
+    def rms(t):
+        return t/np.sqrt(np.mean(t*t,axis=-1,keepdims=True)+1e-5)
+    def rotary(v,d,theta):
+        ang=positions[:,None]*theta**(-np.arange(d//2,dtype=np.float32)/(d//2))
+        a,b=v[...,:d//2].copy(),v[...,d//2:d].copy()
+        v[...,:d//2]=a*np.cos(ang[:,None,:])-b*np.sin(ang[:,None,:])
+        v[...,d//2:d]=b*np.cos(ang[:,None,:])+a*np.sin(ang[:,None,:])
+        return v
+    def kv(v):
+        if not q8:return v.astype(np.float16).astype(np.float32)
+        d=v.reshape(*v.shape[:-1],-1,32)
+        s=np.max(np.abs(d),axis=-1,keepdims=True)/127
+        values=np.rint(d/np.where(s,s,1))*s.astype(np.float16)
+        return values.reshape(v.shape)
+    for i in range(layers):
+        p=f"blk.{i}."
+        z=rms(x)
+        mat=lambda n,vec=None: (z if vec is None else vec)@w[p+n+".weight"].T
+        d,theta=(64,1e7) if i==3 else (192,1e4)
+        q=rotary(rms(mat("attn_q").reshape(-1,4,192)),d,theta)
+        k=kv(rotary(rms(mat("attn_k").reshape(-1,4,192)),d,theta))
+        v=kv(mat("attn_v").reshape(-1,4,192))
+        score=np.einsum("qhd,khd->qhk",q,k)/math.sqrt(192)
+        score=np.where(positions[:,None,None]>=positions[None,None,:],score,-np.inf)
+        probability=np.exp(score-score.max(axis=-1,keepdims=True))
+        probability/=probability.sum(axis=-1,keepdims=True)
+        a=np.einsum("qhk,khd->qhd",probability,v)/(1+np.exp(-mat("attn_gate")))[:,:,None]
+        x+=mat("attn_output",a.reshape(-1,768))
+        z=rms(x)
+        a=mat("ffn_gate")
+        x+=mat("ffn_down",a/(1+np.exp(-a))*mat("ffn_up"))
+    return rms(x[-1])@w["output.weight"].T
+
+
+def check(exe: Path, second_gpu=False):
+    with tempfile.TemporaryDirectory() as d:
+        folder=Path(d)
+        model=folder/"synthetic.gguf"
+        sidecar=folder/"external draft.gguf"
+        w=fixture(model,sidecar=sidecar)
+        tokens=list(range(1,21))
+        for kv in ("f16","q8"):
+            args=[str(exe),"--model",str(model),"--chunk","8","--max-context","8192",
+                  "--gpus","0,1" if second_gpu else "0","--kv",kv]
+            dump=folder/"logits.bin"
+            p=subprocess.run([*args,"--ids",",".join(map(str,tokens)),"--gen","0","--dump-logits",str(dump)],
+                             text=True,capture_output=True,check=True)
+            out=np.fromfile(dump,dtype="<f4")
+            expected=target(w,tokens,4,kv=="q8")
+            np.testing.assert_allclose(out,expected,rtol=0,atol=6e-4)
+            assert out.argmax()==expected.argmax()
+            print(kv,"exact-forward max error",float(np.max(np.abs(out-expected))))
+            # Several requests in the same process, forcing prefix reuse, divergence and MTP verification.
+            prompts=[tokens,tokens+[7,8],tokens[:12]+[6],tokens]
+            inp="".join(f"GEN 9 {keys}{','.join(map(str,t))}\n" for keys in
+                        ("","temperature=0.7 top_k=8 seed=37 ") for t in prompts)+"QUIT\n"
+            expected_text=None
+            for extra in ([],["--mtp"],["--mtp","--drafter",str(sidecar)]):
+                p=subprocess.run([*args,*extra],input=inp,text=True,capture_output=True,check=True)
+                done=[l for l in p.stdout.splitlines() if l.startswith("DONE ")]
+                assert len(done)==8 and "ERR " not in p.stdout,p.stdout
+                texts=[l for l in p.stdout.splitlines() if l.startswith("T ")]
+                if expected_text is None: expected_text=texts
+                else: assert texts==expected_text, (texts,expected_text)
+            print(kv,"target-only, embedded and external MTP greedy and sampled sequences match in eight requests")
+
+
+        eos_file=folder/"with-eos.gguf"
+        eos=int(target(w,tokens,4).argmax())
+        fixture(eos_file,eos=eos)
+        args=[str(exe),"--model",str(eos_file),"--chunk","8","--max-context","8192"]
+        prompt=','.join(map(str,tokens))
+        p=subprocess.run([*args,"--ids",prompt,"--gen","3"],text=True,capture_output=True,check=True)
+        assert f"T {eos}" in p.stdout.splitlines(),p.stdout
+        assert any(row.startswith("DONE ") and row.split()[5]=="eos" for row in p.stdout.splitlines()),p.stdout
+        with subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1) as proc:
+            try:
+                for line in proc.stdout:
+                    if line.startswith("READY "):break
+                else:raise RuntimeError("no READY")
+                proc.stdin.write("GEN 4096 "+','.join(["1"]*1024)+"\n");proc.stdin.flush()
+                if not proc.stdout.readline().startswith("PP "):raise RuntimeError("no PP")
+                proc.stdin.write("STOP\n");proc.stdin.flush()
+                stop=next(row for row in proc.stdout if row.startswith("DONE "))
+                assert stop.split()[5]=="cancel",stop
+                proc.stdin.write(f"GEN 3 {prompt}\n");proc.stdin.flush()
+                assert next(row for row in proc.stdout if row.startswith("DONE ")).split()[5]=="eos"
+            finally:
+                proc.stdin.write("QUIT\n");proc.stdin.flush()
+                proc.wait(timeout=10)
+        print("EOS token and cancel followed by a new request passed")
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--exe",type=Path)
+    p.add_argument("--fixture",type=Path)
+    p.add_argument("--two-gpus",action="store_true")
+    a=p.parse_args()
+    if a.fixture:fixture(a.fixture)
+    if a.exe:check(a.exe,a.two_gpus)

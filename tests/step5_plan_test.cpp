@@ -1,0 +1,27 @@
+#include "step5_pack.hpp"
+#include <iostream>
+#include <stdexcept>
+
+int main() {
+    using namespace step5;
+    std::vector<LayerCost> costs(92,{24,8,352});
+    for(int i=0;i<3;++i) costs[i]={80,0,0};
+    std::vector<DeviceRoom> cards{{48000,2},{48000,2},{48000,2},{48000,2},{48000,2},{24000,1}};
+    auto plan=place(costs,cards);
+    if(plan.size()!=92)return 1;
+    std::vector<int> layers(6);
+    auto previous=-1;
+    for(size_t i=0;i<plan.size();++i){
+        auto [device,count]=plan[i];
+        if(device<0||device>=6||device<previous||count<0||count>costs[i].count)return 1;
+        cards[device].free-=costs[i].fixed+costs[i].expert*count;
+        if(cards[device].free>48000)return 1;
+        ++layers[device];previous=device;
+    }
+    for(int n:layers)if(n==0)return 1;
+    try {
+        place(costs,{{0,1},{0,1}});
+        return 2;
+    } catch (const std::runtime_error&) {}
+    std::cout<<"Step-5: six-card memory plan, valid split and insufficient-room rejection passed\n";
+}

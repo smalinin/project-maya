@@ -1,0 +1,1028 @@
+#include "step5_model.hpp"
+#include "step5_kernels.cuh"
+#include "ds4_iq.cuh"
+#include "ds4_gguf_cpu.hpp"
+#include "mm3_os.hpp"
+#include "ggml.h"
+#include <cublas_v2.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <future>
+#include <condition_variable>
+#include <mutex>
+#include <functional>
+#include <queue>
+#include <iostream>
+#include <numeric>
+#include <set>
+#include <stdexcept>
+#include <thread>
+
+namespace step5 {
+namespace iq = maya::ds4::gguf::iq;
+namespace cpu = maya::ds4::gguf;
+
+static void ck(cudaError_t v, const char* op) {
+    if (v != cudaSuccess) throw std::runtime_error(std::string(op) + ": " + cudaGetErrorString(v));
+}
+static void blas(cublasStatus_t v, const char* op) {
+    if (v != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string(op) + ": cuBLAS error " + std::to_string(v));
+}
+#define CUDA(op) ck((op),#op)
+#define BLAS(op) blas((op),#op)
+constexpr uint64_t MiB = 1024*1024;
+static unsigned grid(size_t n) { return unsigned((n+255)/256); }
+static bool expert(const Tensor* t) { return t->shape.size()==3; }
+
+// Each allocation remembers its device. Allocation is lazy for scratch but bounded by its preflight budget.
+struct Buffer {
+    void* v = nullptr;
+    size_t size = 0;
+    int dev = -1;
+    Buffer() = default;
+    Buffer(Buffer&& b) noexcept : v(b.v),size(b.size),dev(b.dev) { b.v=nullptr;b.size=0; }
+    Buffer& operator=(Buffer&&) = delete;
+    ~Buffer() { clear(); }
+    void clear() noexcept {
+        if(v){cudaSetDevice(dev);cudaFree(v);v=nullptr;size=0;}
+    }
+    template<class T=uint8_t> T* use(size_t n) {
+        size_t bytes=n*sizeof(T);
+        if(bytes>size) {
+            clear();
+            CUDA(cudaGetDevice(&dev));
+            CUDA(cudaMalloc(&v,bytes));
+            size=bytes;
+        }
+        return static_cast<T*>(v);
+    }
+    template<class T=uint8_t> T* ptr() const { return static_cast<T*>(v); }
+};
+
+struct Mat {
+    const Tensor* t = nullptr;
+    const uint8_t* d = nullptr;
+    explicit operator bool() const { return t && d; }
+};
+
+struct Work {int pos,layer,expert;};
+
+struct Device {
+    int id;
+    cudaStream_t s=nullptr;
+    cublasHandle_t handle=nullptr;
+    std::map<std::string, Buffer> buffers;
+    std::vector<float> transfer;
+    std::vector<Work> routes;
+    Counters stats;
+    cudaEvent_t route_ready=nullptr;
+    float* route_host=nullptr;
+    explicit Device(int id,size_t staging):id(id) {
+        set();
+        CUDA(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
+        try {
+            BLAS(cublasCreate(&handle)); BLAS(cublasSetStream(handle,s));
+            if(staging && cudaMallocHost(reinterpret_cast<void**>(&route_host),staging)==cudaSuccess)
+                CUDA(cudaEventCreateWithFlags(&route_ready,cudaEventDisableTiming));
+            else if(staging)(void)cudaGetLastError(); // pageable path if the host cannot pin the small staging area
+        }
+        catch(...) {
+            if(route_host)cudaFreeHost(route_host);
+            if(handle)cublasDestroy(handle);
+            cudaStreamDestroy(s);
+            throw;
+        }
+    }
+    ~Device(){
+        set_noexcept();
+        if(route_host){cudaStreamSynchronize(s);cudaFreeHost(route_host);}
+        if(route_ready)cudaEventDestroy(route_ready);
+        if(handle)cublasDestroy(handle);
+        if(s)cudaStreamDestroy(s);
+    }
+    void set() const { CUDA(cudaSetDevice(id)); }
+    void set_noexcept() const noexcept { cudaSetDevice(id); }
+    void sync() { CUDA(cudaStreamSynchronize(s)); }
+    template<class T=float> T* get(const char* key,size_t n) { return buffers[key].use<T>(n); }
+    void upload(void* d,const void* h,size_t n) { CUDA(cudaMemcpyAsync(d,h,n,cudaMemcpyHostToDevice,s)); }
+    void download(void* h,const void* d,size_t n) { CUDA(cudaMemcpyAsync(h,d,n,cudaMemcpyDeviceToHost,s));sync(); }
+    void device_copy(void* d,const void* src,size_t n) { CUDA(cudaMemcpyAsync(d,src,n,cudaMemcpyDeviceToDevice,s)); }
+    void from(Device& src,float* dst,const float* x,size_t n) {
+        if(&src==this){set();device_copy(dst,x,n*sizeof(float));return;}
+        src.set();src.sync();set();
+        int peer=0;CUDA(cudaDeviceCanAccessPeer(&peer,id,src.id));
+        if(peer) { CUDA(cudaMemcpyPeerAsync(dst,id,x,src.id,n*sizeof(float),s)); }
+        else {
+            transfer.resize(n);src.set();src.download(transfer.data(),x,n*sizeof(float));
+            set();upload(dst,transfer.data(),n*sizeof(float));
+            // The reusable host staging row remains live until the upload completes.
+            sync();
+        }
+    }
+    void mm_index(Mat m,const float* x,float* y,int batch) {
+        if(m.t->type != 30){mm(m,x,y,batch);return;}
+        const int k=m.t->shape[0],n=m.t->shape[1];
+        auto* xb=get<__nv_bfloat16>("xbf",size_t(k)*batch);
+        gpu::to_bf16<<<grid(size_t(k)*batch),256,0,s>>>(x,xb,size_t(k)*batch);
+        constexpr float one=1,zero=0;
+        BLAS(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,n,batch,k,&one,m.d,CUDA_R_16BF,k,
+            xb,CUDA_R_16BF,k,&zero,y,CUDA_R_32F,n,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+    }
+    void mm(Mat m,const float* x,float* y,int batch) {
+        const int k=m.t->shape[0],n=m.t->shape[1],type=m.t->type;
+        constexpr float one=1,zero=0;
+        if(type==0){
+            BLAS(cublasSgemm(handle,CUBLAS_OP_T,CUBLAS_OP_N,n,batch,k,&one,
+                 reinterpret_cast<const float*>(m.d),k,x,k,&zero,y,n));
+            return;
+        }
+        if(type==30 || type==1){
+            auto* weights=get("float_weights",size_t(k)*std::min(n,256));
+            for(int i=0;i<n;i+=256){
+                const int b=std::min(n-i,256);
+                const auto* w=reinterpret_cast<const uint16_t*>(m.d+size_t(i)*m.t->row_bytes);
+                if(type==30)gpu::narrow_to_f32<true><<<grid(size_t(b)*k),256,0,s>>>(w,weights,size_t(b)*k);
+                else gpu::narrow_to_f32<false><<<grid(size_t(b)*k),256,0,s>>>(w,weights,size_t(b)*k);
+                BLAS(cublasSgemm(handle,CUBLAS_OP_T,CUBLAS_OP_N,b,batch,k,&one,weights,k,x,k,&zero,y+i,n));
+            }
+            return;
+        }
+        if(batch<8){
+            auto* q=get<int8_t>("xq",size_t(k)*batch);
+            auto* d=get("xd",size_t(k/32)*batch);
+            gpu::quant_act<<<dim3(k/32,batch),32,0,s>>>(x,q,d,k);
+            iq::MvJob j{m.d,m.t->row_bytes,type,k,n,batch,q,d,y,size_t(n)};
+            if (!iq::mv(&j,1,s)) throw std::runtime_error("unsupported Step-5 quant GEMV");
+        } else {
+            auto* xh=get<__half>("xhalf",size_t(k)*batch);
+            auto* w=get<__half>("whalf",size_t(k)*256);
+            gpu::to_f16<<<grid(size_t(k)*batch),256,0,s>>>(x,xh,size_t(k)*batch);
+            for(int i=0;i<n;i+=256){
+                const int b=std::min(n-i,256);
+                if (!iq::f16_rows(type,m.d+size_t(i)*m.t->row_bytes,k,b,(uint16_t*)w,k,s))
+                    throw std::runtime_error("unsupported Step-5 quant GEMM");
+                BLAS(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,b,batch,k,&one,w,CUDA_R_16F,k,
+                     xh,CUDA_R_16F,k,&zero,y+i,CUDA_R_32F,n,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+            }
+        }
+        CUDA(cudaPeekAtLastError());
+    }
+};
+
+struct LayerState {
+    const Layer* l=nullptr;
+    int id=0, device=0, slots=0;
+    Buffer dense, k, v, kz, summary, pool;
+    std::map<std::string,Mat> mats;
+    std::vector<int> by_expert, resident;
+    std::vector<uint64_t> visits;
+    std::vector<float> recent;
+    size_t expert_bytes=0;
+    const Tensor* we[3]{};
+    Mat mat(const char* name) const {
+        auto it=mats.find(name);return it==mats.end()?Mat{}:it->second;
+    }
+    const float* fp(const char* name) const { return reinterpret_cast<const float*>(mat(name).d); }
+    uint8_t* slot(int i) const {return pool.ptr()+size_t(i)*expert_bytes;}
+    void load_expert(Device& g,int id,int slot_id) {
+        auto* p=slot(slot_id);
+        for(auto* t:we){
+            const auto bytes=t->bytes/t->shape[2];
+            g.upload(p,t->data+bytes*id,bytes);p+=bytes;
+        }
+        const int old=resident[slot_id];
+        if(old>=0)by_expert[old]=-1;
+        by_expert[id]=slot_id;resident[slot_id]=id;
+    }
+    void load(Device& g,const Pack& pack,int keep,int ctx,int chunk,bool q8) {
+        size_t all=0;
+        for(auto& [name,t]:l->weights)if(!expert(t))all+=(t->bytes+255)&~size_t(255);
+        auto* d=dense.use(all);
+        for(auto& [name,t]:l->weights)if(!expert(t)){
+            g.upload(d,t->data,t->bytes);
+            if(name=="indexer.proj.weight" && t->type==0){
+                const size_t n=t->bytes/sizeof(float);
+                auto* f=reinterpret_cast<float*>(d);
+                gpu::round_bf16<<<grid(n),256,0,g.s>>>(f,f,n);
+            }
+            mats[name]={t,d};d+=(t->bytes+255)&~size_t(255);
+        }
+        const int row=q8?204:384;
+        slots=l->sliding?std::min(ctx,pack.window+chunk+3):ctx;
+        k.use(size_t(slots)*l->kv_heads*row);v.use(size_t(slots)*l->kv_heads*row);
+        if(!l->sliding){kz.use(size_t(slots)*1024);summary.use(size_t(slots/8)*512);}
+        if(l->moe){
+            for(int i=0;i<3;++i) {
+                we[i]=l->get(i==0?"ffn_gate_exps.weight":i==1?"ffn_up_exps.weight":"ffn_down_exps.weight");
+                expert_bytes+=we[i]->bytes/pack.experts;
+            }
+            std::vector<int> order(pack.experts);std::iota(order.begin(),order.end(),0);
+            std::stable_sort(order.begin(),order.end(),[&](int a,int b){return visits[a]>visits[b];});
+            by_expert.assign(pack.experts,-1);resident.assign(keep,-1);
+            pool.use(size_t(keep)*expert_bytes);
+            for(int i=0;i<keep;++i)load_expert(g,order[i],i);
+        }
+        g.sync();
+        // Keep only CPU-resident ranges mapped in RSS after the VRAM uploads complete.
+        for(const auto& [_,t]:l->weights)if(!expert(t))mm3::os::drop_mapped(t->data,t->bytes);
+        if(keep){
+            for(const auto* t:we){
+                const size_t bytes=t->bytes/pack.experts;
+                for(int i=0;i<pack.experts;){
+                    if(by_expert[i]<0){++i;continue;}
+                    int end=i+1;
+                    while(end<pack.experts&&by_expert[end]>=0)++end;
+                    mm3::os::drop_mapped(t->data+bytes*i,bytes*(end-i));
+                    i=end;
+                }
+            }
+        }
+    }
+};
+
+static void decode_row(const Tensor& t,int index,float* y) {
+    const auto* p=t.data+t.row_bytes*index;
+    const auto* traits=ggml_get_type_traits(static_cast<ggml_type>(t.type));
+    if(t.type==0)std::memcpy(y,p,t.row_bytes);
+    else if(traits && traits->to_float)traits->to_float(p,y,t.shape[0]);
+    else throw std::runtime_error("unsupported embedding row");
+}
+static int argmax(const std::vector<float>& logits) {
+    return int(std::max_element(logits.begin(),logits.end())-logits.begin());
+}
+
+class CpuLane {
+    std::mutex mutex;
+    std::condition_variable work;
+    std::queue<std::packaged_task<void()>> jobs;
+    std::vector<std::thread> threads;
+    bool closed=false;
+public:
+    explicit CpuLane(int n) {
+        try {
+            for(int i=0;i<n;++i)threads.emplace_back([this]{
+                for(;;){
+                    std::packaged_task<void()> fn;
+                    {
+                        std::unique_lock lock(mutex);
+                        work.wait(lock,[&]{return closed||!jobs.empty();});
+                        if(jobs.empty())return;
+                        fn=std::move(jobs.front());jobs.pop();
+                    }
+                    fn();
+                }
+            });
+        } catch(...) {stop();throw;}
+    }
+    void stop() noexcept {
+        {std::lock_guard lock(mutex);closed=true;}
+        work.notify_all();
+        for(auto& t:threads)if(t.joinable())t.join();
+    }
+    ~CpuLane(){stop();}
+    template<class F> std::future<void> submit(F&& f) {
+        std::packaged_task<void()> fn(std::forward<F>(f));
+        auto done=fn.get_future();
+        {std::lock_guard lock(mutex);jobs.push(std::move(fn));}
+        work.notify_one();
+        return done;
+    }
+};
+struct JoiningJobs {
+    std::vector<std::future<void>> tasks;
+    ~JoiningJobs(){for(auto& t:tasks)if(t.valid())t.wait();}
+    void get(){for(auto& t:tasks)t.get();}
+};
+
+struct Route { int token,id; float w; };
+struct Model::Impl {
+    const Pack& p;
+    Options o;
+    std::vector<std::unique_ptr<Device>> cards;
+    std::vector<LayerState> layers;
+    Buffer out, output_norm, draft_head, draft_norm;
+    Mat lm, dlm;
+    const Tensor* draft_tokens=nullptr;
+    int headdev=0,batch=0,first=0,cpu_threads=1;
+    uint64_t profile_id=0;
+    std::unique_ptr<CpuLane> lane;
+    std::vector<float> hhost,prev_h,media;
+    std::vector<Work> pending;
+    uint64_t writes=0,swaps=0;
+    int last_commit=0,draft_pos=0,decodes=0;
+    float* hidden=nullptr;
+
+    Impl(const Pack& pack,const Options& options):p(pack),o(options) {
+        if(o.context<1||o.context>p.context||o.chunk<3||o.chunk>1024||o.reserve_mib<256)
+            throw std::runtime_error("invalid context, chunk (3..1024), or VRAM reserve (>=256 MiB)");
+        if(o.drafting&&!p.has_mtp)throw std::runtime_error("drafting requires all three MTP blocks");
+        int all=0; CUDA(cudaGetDeviceCount(&all));
+        if(o.gpus.empty())for(int i=0;i<all;++i)o.gpus.push_back(i);
+        std::set<int> unique;
+        std::vector<DeviceRoom> rooms;
+        std::vector<LayerCost> costs;
+        int n=p.trunk+(o.drafting?p.mtp:0);
+        uint64_t draft_cost=0;
+        int max_width=std::max(2*p.embd,4096);
+        for(int i=0;i<n;++i){
+            auto& l=p.layers[i];
+            max_width=std::max({max_width,l.ff,l.heads*192});
+            LayerCost c{cache_bytes(p,l,o.context,o.chunk,o.q8),0,l.moe?p.experts:0};
+            for(auto& [name,t]:l.weights){
+                if(expert(t))c.expert+=t->bytes/p.experts;
+                else c.fixed+=(t->bytes+255)&~size_t(255);
+            }
+            // One CUDA allocation per layer cache and weight group, plus allocator granularity.
+            c.fixed+=4*MiB;
+            if(i<p.trunk)costs.push_back(c);
+            else { if(l.moe)throw std::runtime_error("this Step-5 MTP runtime supports dense MTP blocks");draft_cost+=c.fixed; }
+        }
+        uint64_t head=p.get("output.weight").bytes+p.get("output_norm.weight").bytes;
+        if(o.drafting){
+            if(auto* t=p.find("draft.output.weight"))draft_cost+=t->bytes;
+            if(auto* t=p.find("draft.output_norm.weight"))draft_cost+=t->bytes;
+        }
+        // Attention's tiled partials are the largest activation allocation. Score GEMMs are
+        // sliced to <= 8 queries, so their scratch depends on context but not the prompt chunk.
+        const uint64_t work=192*MiB+uint64_t(o.chunk)*(max_width*18ull+128ull*17*194*4+uint64_t(p.used)*(p.embd*4+6144))+
+                            uint64_t(o.context/8)*8*20*4;
+        for(int id:o.gpus){
+            if(id<0||id>=all||!unique.insert(id).second)throw std::runtime_error("invalid or duplicate GPU ID");
+            CUDA(cudaSetDevice(id));
+            size_t free,total;CUDA(cudaMemGetInfo(&free,&total));
+            cudaDeviceProp prop{};CUDA(cudaGetDeviceProperties(&prop,id));
+            if(prop.major<8)throw std::runtime_error("Step-5 requires CUDA compute capability 8.0 or newer");
+            const uint64_t reserved=work+uint64_t(o.reserve_mib)*MiB+
+                (id==o.gpus.back()?head+draft_cost:0);
+            if(free<=reserved)throw std::runtime_error("GPU "+std::to_string(id)+" cannot reserve Step-5 workspace");
+            rooms.push_back({free-reserved,double(prop.multiProcessorCount)});
+            std::fprintf(stderr,"INFO Step-5 GPU %d %s, free %.1f GiB, planning budget %.1f GiB\n",
+                         id,prop.name,double(free)/(1ull<<30),double(rooms.back().free)/(1ull<<30));
+        }
+        const auto plan=place(costs,rooms);
+        for(size_t d=0;d<rooms.size();++d){
+            int start=-1,end=-1,on=0,off=0;uint64_t bytes=0;
+            for(int i=0;i<p.trunk;++i)if(plan[i].device==int(d)){
+                if(start<0)start=i;
+                end=i;on+=plan[i].residents; off+=costs[i].count-plan[i].residents;
+                bytes+=costs[i].fixed+plan[i].residents*costs[i].expert;
+            }
+            std::fprintf(stderr,"INFO Step-5 GPU %d: layers %d..%d, %.2f GiB, experts VRAM %d CPU %d\n",
+                         o.gpus[d],start,end,double(bytes)/(1ull<<30),on,off);
+        }
+        if(o.dry_run)return;
+        cpu_threads=o.threads?o.threads:std::max(1u,std::thread::hardware_concurrency()/2);
+        cpu_threads=std::min(cpu_threads,64);
+        bool has_cpu=false;
+        for(int i=0;i<p.trunk;++i)has_cpu|=costs[i].count>plan[i].residents;
+        if(has_cpu)lane=std::make_unique<CpuLane>(cpu_threads);
+        profile_id=p.identity();
+        headdev=int(o.gpus.size())-1;
+        const size_t route_bytes=o.route_overlap ? size_t(o.chunk)*(p.experts+p.embd)*sizeof(float) : 0;
+        const uint64_t ram=mm3::os::ram_avail();
+        const size_t stage=ram>=route_bytes*o.gpus.size()+256*MiB ? route_bytes : 0;
+        for(int id:o.gpus)cards.emplace_back(std::make_unique<Device>(id,stage));
+        layers.resize(n);
+        for(int i=0;i<n;++i){
+            auto& l=layers[i];l.id=i;l.l=&p.layers[i];l.device=i<p.trunk?plan[i].device:headdev;
+            if(l.l->moe){l.visits.assign(p.experts,0);l.recent.assign(p.experts,0);}
+        }
+        load_profile();
+        for(int i=0;i<n;++i){
+            auto& l=layers[i];auto& g=*cards[l.device];g.set();
+            l.load(g,p,i<p.trunk?plan[i].residents:0,o.context,o.chunk,o.q8);
+            if(i%8==0||i==n-1)std::fprintf(stderr,"INFO Step-5 loading layer %d/%d\n",i+1,n);
+        }
+        auto& hd=*cards[headdev];hd.set();
+        auto upload=[&](Buffer& b,const Tensor* t)->Mat{
+            if(!t)return {};
+            auto* dst=b.use(t->bytes);hd.upload(dst,t->data,t->bytes);return {t,dst};
+        };
+        lm=upload(out,&p.get("output.weight"));
+        upload(output_norm,&p.get("output_norm.weight"));
+        if(o.drafting){
+            dlm=upload(draft_head,p.find("draft.output.weight"));
+            upload(draft_norm,p.find("draft.output_norm.weight"));
+            draft_tokens=p.find("draft.token_embd.weight");
+        }
+        for(auto& g:cards){
+            g->set();g->sync();
+            if(const auto* t=p.find("rope_freqs.weight"))g->upload(g->get<uint8_t>("rope",t->bytes),t->data,t->bytes);
+            g->sync();
+        }
+    }
+
+    void load_profile() {
+        if(o.profile.empty())return;
+        std::ifstream in(o.profile,std::ios::binary);
+        uint64_t header[4]{};
+        if(!in.read(reinterpret_cast<char*>(header),sizeof(header)) || header[0]!=0x315046584535ull ||
+           header[1]!=profile_id || header[2]!=uint64_t(p.trunk) || header[3]!=uint64_t(p.experts))return;
+        std::vector<uint64_t> counts;
+        for(auto& l:layers)if(l.l->moe){
+            counts.resize(p.experts);
+            if(!in.read(reinterpret_cast<char*>(counts.data()),counts.size()*sizeof(uint64_t))){
+                for(auto& x:layers)std::fill(x.visits.begin(),x.visits.end(),0);
+                return;
+            }
+            l.visits=counts;
+        }
+        std::fprintf(stderr,"INFO Step-5 loaded expert profile %s\n",o.profile.string().c_str());
+    }
+    void save() const {
+        if(o.profile.empty()||!o.learn||layers.empty())return;
+        auto file=o.profile;
+        std::filesystem::create_directories(file.parent_path().empty()?".":file.parent_path());
+        auto tmp=file;tmp+=".tmp";
+        std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
+        uint64_t header[4]{0x315046584535ull,profile_id,uint64_t(p.trunk),uint64_t(p.experts)};
+        out.write(reinterpret_cast<const char*>(header),sizeof(header));
+        for(auto& l:layers)if(l.l->moe)out.write(reinterpret_cast<const char*>(l.visits.data()),l.visits.size()*sizeof(uint64_t));
+        out.close();
+        if(!out)throw std::runtime_error("cannot save Step-5 expert profile");
+        std::filesystem::rename(tmp,file);
+    }
+
+    void norm(Device& g,const float* x,const float* w,float* y,int rows,int d) {
+        gpu::norm<<<rows,256,0,g.s>>>(x,w,nullptr,y,d,p.eps,0);
+    }
+    void mlp(Device& g,Mat a,Mat b,Mat c,const float* x,float* y,int rows,float clamp) {
+        const size_t n=size_t(rows)*a.t->shape[1];
+        auto* gate=g.get("ffn.gate",n);auto* up=g.get("ffn.up",n);
+        g.mm(a,x,gate,rows);g.mm(b,x,up,rows);
+        gpu::activation<<<grid(n),256,0,g.s>>>(gate,up,gate,n,clamp);
+        g.mm(c,gate,y,rows);
+    }
+    void attn(Device& g,LayerState& l,float* x,int rows,int pos) {
+        const int H=l.l->heads,K=l.l->kv_heads,e=p.embd;
+        auto* normed=g.get("norm",size_t(rows)*e);
+        auto* q=g.get("q",size_t(rows)*H*192);
+        auto* k=g.get("k",size_t(rows)*K*192);
+        auto* v=g.get("v",size_t(rows)*K*192);
+        auto* a=g.get("attn",size_t(rows)*H*192);
+        norm(g,x,l.fp("attn_norm.weight"),normed,rows,e);
+        g.mm(l.mat("attn_q.weight"),normed,q,rows);
+        g.mm(l.mat("attn_k.weight"),normed,k,rows);
+        g.mm(l.mat("attn_v.weight"),normed,v,rows);
+        if(auto* w=l.fp("attn_q_norm.weight"))norm(g,q,w,q,rows*H,192);
+        if(auto* w=l.fp("attn_k_norm.weight"))norm(g,k,w,k,rows*K,192);
+        const float* freq=nullptr;
+        if(!l.l->sliding && p.find("rope_freqs.weight"))freq=g.buffers.at("rope").ptr<float>();
+        gpu::rope<<<rows*H,128,0,g.s>>>(q,192,H,l.l->rope,pos,l.l->theta,freq,0);
+        gpu::rope<<<rows*K,128,0,g.s>>>(k,192,K,l.l->rope,pos,l.l->theta,freq,0);
+        gpu::store_kv<<<rows*K,192,0,g.s>>>(k,l.k.ptr(),pos,l.slots,K,o.q8);
+        gpu::store_kv<<<rows*K,192,0,g.s>>>(v,l.v.ptr(),pos,l.slots,K,o.q8);
+        if(!l.l->sliding){
+            auto* ix=g.get("ix.input",size_t(rows)*e);
+            auto* ik=g.get("ix.key",size_t(rows)*256);
+            auto* iz=g.get("ix.z",size_t(rows)*256);
+            gpu::round_bf16<<<grid(size_t(rows)*e),256,0,g.s>>>(normed,ix,size_t(rows)*e);
+            g.mm_index(l.mat("indexer.k_proj.weight"),ix,ik,rows);
+            g.mm_index(l.mat("indexer.z_proj.weight"),ix,iz,rows);
+            gpu::norm<<<rows,256,0,g.s>>>(ik,l.fp("indexer.k_norm.weight"),l.fp("indexer.k_norm.bias"),ik,256,p.eps,2);
+            gpu::rope<<<rows,32,0,g.s>>>(ik,256,1,32,pos,l.l->theta,nullptr,1);
+            gpu::store_index<<<rows,256,0,g.s>>>(ik,iz,l.kz.ptr<__nv_bfloat16>(),pos);
+            const int r0=pos/8,r1=(pos+rows)/8;
+            if(r1>r0)gpu::summarize<<<r1-r0,256,0,g.s>>>(l.kz.ptr<__nv_bfloat16>(),l.summary.ptr<__half>(),r0);
+            if((pos+rows-1)/8>gpu::budget){
+                auto* iq=g.get("ix.query",size_t(rows)*4096);
+                auto* weights=g.get("ix.weight",size_t(rows)*16);
+                auto* ih=g.get<__half>("ix.proxy",size_t(rows)*4096);
+                g.mm_index(l.mat("indexer.q_proj.weight"),ix,iq,rows);
+                g.mm(l.mat("indexer.proj.weight"),ix,weights,rows);
+                gpu::norm<<<rows*16,256,0,g.s>>>(iq,l.fp("indexer.q_norm.weight"),nullptr,iq,256,p.eps,1);
+                gpu::rope<<<rows*16,32,0,g.s>>>(iq,256,16,32,pos,l.l->theta,nullptr,1);
+                gpu::query_proxy<<<grid(size_t(rows)*4096),256,0,g.s>>>(iq,ih,size_t(rows)*4096);
+                constexpr float one=1,zero=0;
+                for(int s=0;s<rows;s+=8){
+                    int b=std::min(8,rows-s),nr=(pos+s+b-1)/8;
+                    if(nr<=gpu::budget){attention(g,l,q+size_t(s)*H*192,a+size_t(s)*H*192,nullptr,b,pos+s);continue;}
+                    auto* dots=g.get("ix.dots",size_t(nr)*b*16);
+                    auto* scores=g.get("ix.scores",size_t(nr)*b*4);
+                    auto* ids=g.get<int>("ix.ids",size_t(b)*4*gpu::selected);
+                    BLAS(cublasGemmEx(g.handle,CUBLAS_OP_T,CUBLAS_OP_N,nr,b*16,256,&one,l.summary.ptr(),
+                        CUDA_R_16F,256,ih+size_t(s)*4096,CUDA_R_16F,256,&zero,dots,CUDA_R_32F,nr,
+                        CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+                    gpu::reduce_scores<<<grid(size_t(nr)*b*4),256,0,g.s>>>(dots,weights+size_t(s)*16,scores,nr,b,pos+s);
+                    gpu::select_regions<<<b*4,256,0,g.s>>>(scores,ids,nr,pos+s,b);
+                    attention(g,l,q+size_t(s)*H*192,a+size_t(s)*H*192,ids,b,pos+s);
+                }
+            } else attention(g,l,q,a,nullptr,rows,pos);
+        } else attention(g,l,q,a,nullptr,rows,pos);
+        if(auto gate=l.mat("attn_gate.weight")){
+            auto* w=g.get("attn.head_gate",size_t(rows)*H);
+            g.mm(gate,normed,w,rows);
+            gpu::attn_gate<<<grid(size_t(rows)*H*192),256,0,g.s>>>(a,w,size_t(rows)*H*192,192);
+        }
+        auto* y=g.get("layer.result",size_t(rows)*e);
+        g.mm(l.mat("attn_output.weight"),a,y,rows);
+        gpu::add<<<grid(size_t(rows)*e),256,0,g.s>>>(x,y,size_t(rows)*e);
+    }
+    void attention(Device& g,LayerState& l,const float* q,float* out,const int* ids,int rows,int pos) {
+        int count=l.l->sliding?std::min(p.window,pos+rows):ids?gpu::selected:pos+rows;
+        int tiles=(count+gpu::tile-1)/gpu::tile;
+        const int heads=l.l->heads;
+        size_t groups=size_t(rows)*heads*tiles;
+        auto* exp=g.get("attn.partial",groups*192);auto* scale=g.get("attn.stats",groups*2);
+        gpu::attention<<<(groups+3)/4,128,0,g.s>>>(q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,rows,heads,
+                       l.l->kv_heads,l.slots,l.l->sliding?p.window:0,tiles,o.q8);
+        gpu::attention_merge<<<rows*heads,192,0,g.s>>>(exp,scale,out,tiles);
+    }
+
+    bool moe_token(Device& g,LayerState& l,const std::vector<std::vector<Route>>& grouped,
+                   const float* x,float* y,int rows) {
+        const int e=p.embd,ff=l.l->ff,E=p.experts,entries=rows*8;
+        std::vector<unsigned long long> addresses;
+        std::vector<int> bounds{0},order,map(entries,-1),count(rows);
+        std::vector<float> weight(entries);
+        int largest=0;
+        for(int id:l.resident){
+            const auto& group=grouped[id];
+            if(group.empty())continue;
+            addresses.push_back(reinterpret_cast<unsigned long long>(l.slot(l.by_expert[id])));
+            largest=std::max(largest,int(group.size()));
+            for(const auto& r:group){
+                int j=r.token*8+count[r.token]++;
+                order.push_back(j);map[j]=j;weight[j]=r.w;
+            }
+            bounds.push_back(int(order.size()));
+        }
+        if(addresses.empty())return true;
+        const int n=addresses.size();
+        auto* ps=g.get<unsigned long long>("route.ptr",n);
+        auto* bs=g.get<int>("route.bounds",bounds.size());
+        auto* es=g.get<int>("route.indices",order.size());
+        auto* groups=g.get<int>("route.n",1);
+        auto* route_map=g.get<int>("route.map",entries);
+        auto* w=g.get("route.weight",entries);
+        auto* q=g.get<int8_t>("route.q",size_t(rows)*e);
+        auto* d=g.get("route.d",size_t(rows)*e/32);
+        auto* h=g.get("route.h",size_t(entries)*ff);
+        auto* hq=g.get<int8_t>("route.hq",size_t(entries)*ff);
+        auto* hd=g.get("route.hd",size_t(entries)*ff/32);
+        auto* v=g.get("route.out",size_t(entries)*e);
+        CUDA(cudaMemsetAsync(h,0,size_t(entries)*ff*sizeof(float),g.s));
+        g.upload(ps,addresses.data(),n*sizeof(*ps));
+        g.upload(bs,bounds.data(),bounds.size()*sizeof(int));
+        g.upload(es,order.data(),order.size()*sizeof(int));
+        g.upload(groups,&n,sizeof(int));
+        g.upload(route_map,map.data(),map.size()*sizeof(int));
+        g.upload(w,weight.data(),weight.size()*sizeof(float));
+        gpu::quant_act<<<dim3(e/32,rows),32,0,g.s>>>(x,q,d,e);
+        iq::Args a;
+        a.grp_ptr=ps;a.grp_start=bs;a.grp_ent=es;a.n_groups=groups;
+        a.tr[1]=l.we[0]->bytes/E;
+        a.tr[2]=a.tr[1]+l.we[1]->bytes/E;
+        a.n_embd=e;a.n_ff=ff;a.limit=-l.l->expert_clamp;
+        a.tg=l.we[0]->type;a.tu=l.we[1]->type==a.tg?0:l.we[1]->type;a.td=l.we[2]->type;
+        a.h=h;a.xq=q;a.xd=d;a.part=v;
+        if(!iq::gate_up(a,n,largest,g.s))throw std::runtime_error("Step-5 grouped token gate/up failed");
+        gpu::quant_act<<<dim3(ff/32,entries),32,0,g.s>>>(h,hq,hd,ff);
+        a.hq=hq;a.hd=hd;
+        if(!iq::down(a,n,largest,g.s))throw std::runtime_error("Step-5 grouped token down failed");
+        gpu::sum_routes<<<grid(size_t(rows)*e),256,0,g.s>>>(y,v,w,route_map,rows,e,8);
+        g.sync();
+        return true;
+    }
+
+    bool moe_grouped(Device& g,LayerState& l,const std::vector<std::vector<Route>>& grouped,
+                     const float* x,float* y,int rows) {
+        const int e=p.embd, ff=l.l->ff, E=p.experts;
+        if(!o.grouped||p.used!=8||e%256||ff%256||
+           !iq::expert_supported(l.we[0]->type)||!iq::expert_supported(l.we[1]->type)||
+           !iq::down_supported(l.we[2]->type))return false;
+        if(rows<=4)return moe_token(g,l,grouped,x,y,rows);
+        int maximum=0;
+        std::vector<int> bounds{0}, tokens;
+        std::vector<float> weight;
+        for(int id:l.resident){
+            const auto& group=grouped[id];
+            maximum=std::max(maximum,int(group.size()));
+            for(const auto& r:group){tokens.push_back(r.token);weight.push_back(r.w);}
+            bounds.push_back(int(tokens.size()));
+        }
+        if(tokens.empty())return true;
+        const int n=tokens.size();
+        auto* b=g.get<int>("routes.bounds",bounds.size());
+        auto* idx=g.get<int>("routes.tokens",n);
+        auto* w=g.get("routes.weight",n);
+        auto* out=g.get("routes.output",size_t(n)*e);
+        auto* h=g.get<__half>("routes.hidden",size_t(n)*ff);
+        g.upload(b,bounds.data(),bounds.size()*sizeof(int));
+        g.upload(idx,tokens.data(),n*sizeof(int));
+        g.upload(w,weight.data(),n*sizeof(float));
+        iq::SetArgs a;
+        a.wbase=l.pool.ptr();
+        a.stride=l.expert_bytes;
+        a.tr[1]=l.we[0]->bytes/E;
+        a.tr[2]=a.tr[1]+l.we[1]->bytes/E;
+        a.bounds=b;
+        a.max_rows=maximum;
+        a.n_exp=l.resident.size();
+        a.n_embd=e;
+        a.n_ff=ff;
+        a.limit=-l.l->expert_clamp; // the shared kernel's post-SiLU clamp
+        a.xf=x;
+        a.idx=idx;
+        a.ldx=e;
+        a.h=reinterpret_cast<uint16_t*>(h);
+        a.ldo=ff;
+        a.tg=l.we[0]->type;
+        a.tu=l.we[0]->type==l.we[1]->type?0:l.we[1]->type;
+        a.td=l.we[2]->type;
+        if(a.tu)a.graw=g.get("routes.gate",size_t(n)*ff);
+        // The small expert groups use dot kernels; busy groups share dequantized tiles.
+        if(!iq::set_gate_up(a,g.s))
+            throw std::runtime_error("Step-5 grouped gate/up failed");
+        a.xf=nullptr;
+        a.idx=nullptr;
+        a.xh=a.h;
+        a.h=nullptr;
+        a.ldx=ff;
+        a.ldo=e;
+        a.y=out;
+        if(!iq::set_down(a,g.s))
+            throw std::runtime_error("Step-5 grouped down failed");
+        // Gather at most eight routed contributions per token without global atomics.
+        std::vector<int> map(size_t(rows)*p.used,-1);
+        std::vector<int> count(rows,0);
+        for(int i=0;i<n;++i)map[size_t(tokens[i])*p.used+count[tokens[i]]++]=i;
+        auto* route_map=g.get<int>("routes.map",map.size());
+        g.upload(route_map,map.data(),map.size()*sizeof(int));
+        gpu::sum_routes<<<grid(size_t(rows)*e),256,0,g.s>>>(y,out,w,route_map,rows,e,p.used);
+        g.sync();
+        return true;
+    }
+
+    void moe(Device& g,LayerState& l,const float* normed,float* y,int rows,int pos) {
+        const int e=p.embd,E=p.experts,used=p.used,ff=l.l->ff;
+        auto* logits=g.get("router",size_t(rows)*E);
+        g.mm(l.mat("ffn_gate_inp.weight"),normed,logits,rows);
+        const size_t ns=size_t(rows)*E,ne=size_t(rows)*e;
+        const bool overlap=g.route_ready!=nullptr,can_miss=int(l.resident.size())<E;
+        std::vector<float> scores;
+        float* score_rows=g.route_host;
+        auto shared=[&]{
+            mlp(g,l.mat("ffn_gate_shexp.weight"),l.mat("ffn_up_shexp.weight"),l.mat("ffn_down_shexp.weight"),
+                normed,y,rows,l.l->shared_clamp);
+        };
+        if(overlap){
+            CUDA(cudaMemcpyAsync(score_rows,logits,ns*sizeof(float),cudaMemcpyDeviceToHost,g.s));
+            if(can_miss)CUDA(cudaMemcpyAsync(score_rows+ns,normed,ne*sizeof(float),cudaMemcpyDeviceToHost,g.s));
+            CUDA(cudaEventRecord(g.route_ready,g.s));
+            shared();
+            CUDA(cudaEventSynchronize(g.route_ready));
+        }else{
+            scores.resize(ns);score_rows=scores.data();
+            g.download(score_rows,logits,ns*sizeof(float));
+        }
+        std::vector<std::vector<Route>> grouped(E);
+        const auto* bias=l.l->get("exp_probs_b.bias");
+        std::vector<int> ids(E);
+        bool has_cpu=false;
+        for(int i=0;i<rows;++i){
+            float* s=score_rows+size_t(i)*E;
+            for(int j=0;j<E;++j)s[j]=1.f/(1.f+std::exp(-s[j]));
+            std::iota(ids.begin(),ids.end(),0);
+            auto score=[&](int id){float b=0;if(bias)std::memcpy(&b,bias->data+sizeof(float)*id,sizeof(float));return s[id]+b;};
+            std::partial_sort(ids.begin(),ids.begin()+used,ids.end(),[&](int a,int b){
+                const float va=score(a),vb=score(b);
+                return va==vb?a<b:va>vb;
+            });
+            float sum=0;for(int j=0;j<used;++j)sum+=s[ids[j]];
+            for(int j=0;j<used;++j){
+                const int id=ids[j];
+                if(o.learn)g.routes.push_back({pos+i,l.id,id});
+                Route r{i,id,p.expert_scale*s[id]/(p.normalize_experts?std::max(sum,0.00006103515625f):1.f)};
+                grouped[id].push_back(r);
+                if(l.by_expert[id]<0){has_cpu=true;++g.stats.cpu;}
+                else ++g.stats.gpu;
+            }
+        }
+        std::vector<float> hx,hy,result;
+        const float* cpu_input=nullptr;
+        std::vector<Route> misses;
+        JoiningJobs workers;
+        if(has_cpu){
+            hy.assign(ne,0);
+            if(overlap)cpu_input=score_rows+ns;
+            else{
+                hx.resize(ne);
+                g.download(hx.data(),normed,ne*sizeof(float));
+                cpu_input=hx.data();
+            }
+            for(int id=0;id<E;++id)if(l.by_expert[id]<0)
+                misses.insert(misses.end(),grouped[id].begin(),grouped[id].end());
+            result.resize(misses.size()*size_t(e));
+            const unsigned jobs=std::min<size_t>(cpu_threads,misses.size());
+            workers.tasks.reserve(jobs);
+            for(unsigned j=0;j<jobs;++j)workers.tasks.push_back(lane->submit([&,j,jobs]{
+                std::vector<float> a(ff),b(ff);
+                std::vector<uint64_t> activation(size_t(std::max(e,ff)));
+                for(size_t r=j;r<misses.size();r+=jobs){
+                    const auto route=misses[r];
+                    auto product=[&](int which,const float* src,float* dst,int k,int n){
+                        auto* t=l.we[which];
+                        const int typ=cpu::iq_cpu_act_type(t->type);
+                        cpu::iq_cpu_quant(typ,src,k,activation.data());
+                        const void* act=activation.data();
+                        auto* weight=t->data+(t->bytes/E)*route.id;
+                        cpu::iq_cpu_rows(t->type,weight,t->row_bytes,k,&act,1,&dst,0,n);
+                    };
+                    product(0,cpu_input+size_t(route.token)*e,a.data(),e,ff);
+                    product(1,cpu_input+size_t(route.token)*e,b.data(),e,ff);
+                    for(int k=0;k<ff;++k){
+                        float sw=a[k]/(1.f+std::exp(-a[k])),lim=l.l->expert_clamp;
+                        a[k]=lim>0?std::min(sw,lim)*std::clamp(b[k],-lim,lim):sw*b[k];
+                    }
+                    product(2,a.data(),result.data()+r*e,ff,e);
+                }
+            }));
+        }
+        if(!overlap)shared();
+        auto* gx=g.get("expert.in",size_t(rows)*e);auto* gy=g.get("expert.out",size_t(rows)*e);
+        if(!moe_grouped(g,l,grouped,normed,y,rows))for(int id=0;id<E;++id){
+            const auto& group=grouped[id];if(group.empty()||l.by_expert[id]<0)continue;
+            Mat mats[3];auto* w=l.slot(l.by_expert[id]);
+            for(int j=0;j<3;++j){mats[j]={l.we[j],w};w+=l.we[j]->bytes/E;}
+            for(size_t r=0;r<group.size();++r)g.device_copy(gx+r*e,normed+size_t(group[r].token)*e,e*sizeof(float));
+            mlp(g,mats[0],mats[1],mats[2],gx,gy,int(group.size()),l.l->expert_clamp);
+            for(size_t r=0;r<group.size();++r)
+                gpu::add<<<grid(e),256,0,g.s>>>(y+size_t(group[r].token)*e,gy+r*e,e,group[r].w);
+        }
+        if(has_cpu){
+            workers.get();
+            for(size_t r=0;r<misses.size();++r)
+                for(int i=0;i<e;++i)hy[size_t(misses[r].token)*e+i]+=misses[r].w*result[r*e+i];
+            auto* buf=g.get("expert.cpu",hy.size());g.upload(buf,hy.data(),hy.size()*sizeof(float));
+            gpu::add<<<grid(hy.size()),256,0,g.s>>>(y,buf,hy.size());g.sync();
+        }
+    }
+    void layer(Device& g,LayerState& l,float* x,int rows,int pos) {
+        attn(g,l,x,rows,pos);
+        const size_t ne=size_t(rows)*p.embd;
+        auto* normed=g.get("norm",ne),*y=g.get("layer.result",ne);
+        norm(g,x,l.fp("ffn_norm.weight"),normed,rows,p.embd);
+        if(l.l->moe)moe(g,l,normed,y,rows,pos);
+        else mlp(g,l.mat("ffn_gate.weight"),l.mat("ffn_up.weight"),l.mat("ffn_down.weight"),normed,y,rows,0);
+        gpu::add<<<grid(ne),256,0,g.s>>>(x,y,ne);
+        CUDA(cudaPeekAtLastError());
+    }
+
+    void pipeline(const float* embeddings,int count,int start) {
+        const int e=p.embd,ch=o.chunk;
+        // Each GPU advances through two chunks in order, which keeps its own KV causal.
+        // Transfer buffers are limited to one activation per boundary.
+        std::vector<std::vector<float>> handoff(cards.size()-1);
+        for(auto& h:handoff)h.resize(size_t(ch)*e);
+        std::vector<int> sent(cards.size()-1,-1),read(cards.size()-1,-1);
+        std::mutex lock;
+        std::condition_variable cv;
+        bool failed=false;
+        std::vector<std::future<void>> workers;
+        try {
+            for(size_t d=0;d<cards.size();++d)workers.push_back(std::async(std::launch::async,[&,d]{
+                try {
+                    auto& g=*cards[d];g.set();
+                    for(int i=0,offset=0;offset<count;++i,offset+=ch){
+                        const int n=std::min(ch,count-offset);
+                        auto* x=g.get("state",size_t(n)*e);
+                        if(d==0)g.upload(x,embeddings+size_t(offset)*e,size_t(n)*e*sizeof(float));
+                        else{
+                            std::unique_lock g_lock(lock);
+                            cv.wait(g_lock,[&]{return failed||sent[d-1]==i;});
+                            if(failed)return;
+                            g.upload(x,handoff[d-1].data(),size_t(n)*e*sizeof(float));
+                            // The pageable staging buffer may be written again as soon as the copy completes.
+                            g.sync();
+                            read[d-1]=i;
+                            cv.notify_all();
+                        }
+                        for(int l=0;l<p.trunk;++l)if(layers[l].device==int(d))
+                            layer(g,layers[l],x,n,start+offset);
+                        if(d+1<cards.size()){
+                            {
+                                std::unique_lock g_lock(lock);
+                                cv.wait(g_lock,[&]{return failed||read[d]==i-1;});
+                                if(failed)return;
+                            }
+                            g.download(handoff[d].data(),x,size_t(n)*e*sizeof(float));
+                            {
+                                std::lock_guard g_lock(lock);
+                                sent[d]=i;
+                            }
+                            cv.notify_all();
+                        } else {g.sync();hidden=x+size_t(n-1)*e;}
+                    }
+                }catch(...){
+                    {std::lock_guard g_lock(lock);failed=true;}
+                    cv.notify_all();throw;
+                }
+            }));
+        }catch(...){
+            {std::lock_guard g_lock(lock);failed=true;}
+            cv.notify_all();throw;
+        }
+        for(auto& f:workers) f.get();
+    }
+
+    int prefill_span() const {
+        return o.pipeline&&!o.drafting&&cards.size()>1 ? o.chunk*2 : o.chunk;
+    }
+    void forward(const int* tokens,int count,int start,const float* em) {
+        if(start<0||count<=0||count>prefill_span()||start>o.context-count)
+            throw std::runtime_error("Step-5 forward exceeds context/chunk");
+        const int e=p.embd;
+        pending.clear();first=start;batch=count;
+        for(auto& g:cards)g->routes.clear();
+        std::vector<float> embeddings(size_t(count)*e);
+        const auto& t=p.get("token_embd.weight");
+        for(int i=0;i<count;++i){
+            if(tokens[i]<0 && em) std::copy_n(em+size_t(i)*e,e,embeddings.data()+size_t(i)*e);
+            else {
+                if(tokens[i]<0||tokens[i]>=p.vocab)throw std::runtime_error("token ID outside vocabulary");
+                decode_row(t,tokens[i],embeddings.data()+size_t(i)*e);
+            }
+        }
+        if(count>o.chunk){
+            pipeline(embeddings.data(),count,start);
+            // The final row is retained for prompt logits; proposal batches use the normal path.
+            for(auto& g:cards)pending.insert(pending.end(),g->routes.begin(),g->routes.end());
+            return;
+        }
+        if(o.drafting) {
+            media.assign(count*size_t(e),0);
+            for(int i=0;i<count;++i)if(tokens[i]<0)std::copy_n(embeddings.data()+size_t(i)*e,e,media.data()+size_t(i)*e);
+        }
+        auto& a=*cards.front();a.set();
+        float* x=a.get("state",size_t(count)*e);
+        a.upload(x,embeddings.data(),embeddings.size()*sizeof(float));a.sync();
+        int last=0;
+        for(int i=0;i<p.trunk;++i){
+            auto& l=layers[i];auto& g=*cards[l.device];g.set();
+            if(l.device!=last) {
+                auto* dst=g.get("state",size_t(count)*e);
+                g.from(*cards[last],dst,x,size_t(count)*e);x=dst;last=l.device;
+            }
+            layer(g,l,x,count,start);
+        }
+        hidden=x;
+        auto& h=*cards[headdev];
+        if(o.drafting) { hhost.resize(size_t(count)*e);h.download(hhost.data(),x,hhost.size()*sizeof(float)); }
+        for(auto& g:cards)pending.insert(pending.end(),g->routes.begin(),g->routes.end());
+    }
+
+    std::vector<float> logits(Device& g,const float* x,Mat w,const float* wn) {
+        g.set();
+        auto* nx=g.get("out.norm",p.embd);auto* ny=g.get("out.logits",p.vocab);
+        norm(g,x,wn,nx,1,p.embd);g.mm(w,nx,ny,1);
+        std::vector<float> logits(p.vocab);g.download(logits.data(),ny,logits.size()*sizeof(float));
+        return logits;
+    }
+
+    float* mtp_forward(int head,const int* tokens,const float* h,int rows,int pos,bool sync_media=false) {
+        auto& l=layers[p.trunk+head];auto& g=*cards[headdev];g.set();
+        const int e=p.embd;
+        std::vector<float> embeddings(size_t(rows)*e);
+        auto* t=l.l->get("nextn.embed_tokens.weight");
+        if(!t)t=draft_tokens?draft_tokens:&p.get("token_embd.weight");
+        for(int i=0;i<rows;++i){
+            if(tokens[i]<0 && sync_media)
+                std::copy_n(media.data()+size_t(pos-first+i)*e,e,embeddings.data()+size_t(i)*e);
+            else decode_row(*t,tokens[i],embeddings.data()+size_t(i)*e);
+        }
+        auto* d=g.get("draft.h",size_t(rows)*e);
+        auto* a=g.get("draft.embedding",size_t(rows)*e);
+        auto* z=g.get("draft.concat",size_t(rows)*2*e);
+        auto* x=g.get("draft.state",size_t(rows)*e);
+        g.upload(d,h,size_t(rows)*e*sizeof(float));g.upload(a,embeddings.data(),embeddings.size()*sizeof(float));
+        norm(g,d,l.fp("nextn.hnorm.weight"),d,rows,e);
+        norm(g,a,l.fp("nextn.enorm.weight"),a,rows,e);
+        for(int i=0;i<rows;++i){
+            g.device_copy(z+size_t(i)*2*e,a+size_t(i)*e,e*sizeof(float));
+            g.device_copy(z+size_t(i)*2*e+e,d+size_t(i)*e,e*sizeof(float));
+        }
+        g.mm(l.mat("nextn.eh_proj.weight"),z,x,rows);
+        layer(g,l,x,rows,pos);
+        g.sync();
+        return x;
+    }
+    void sync_draft(const int* tokens,int count,int start) {
+        if(!o.drafting||count<=0)return;
+        if(start==0){prev_h.assign(p.embd,0);draft_pos=0;}
+        if(start!=draft_pos||count>batch||start!=first)throw std::runtime_error("MTP cache does not match the committed prefix");
+        const int skip=0;
+        const int e=p.embd,n=count-skip;
+        std::vector<float> h(size_t(n)*e);
+        if(n){
+            std::copy(prev_h.begin(),prev_h.end(),h.begin());
+            if(n>1)std::copy_n(hhost.data(),size_t(n-1)*e,h.data()+e);
+            for(int head=0;head<p.mtp;++head)mtp_forward(head,tokens,h.data(),n,start,true);
+        }
+        prev_h.assign(hhost.data()+size_t(count-1)*e,hhost.data()+size_t(count)*e);
+        draft_pos=start+count;
+    }
+    std::vector<int> draft(int token,int pos,int count) {
+        if(!o.drafting||prev_h.empty()||count<=0)return {};
+        if(draft_pos!=pos)throw std::runtime_error("MTP seed is outside its committed prefix");
+        count=std::min({count,p.mtp,o.context-pos});
+        std::vector<float> h=prev_h;
+        std::vector<int> ids={token},out;
+        auto& g=*cards[headdev];
+        for(int head=0;head<count;++head){
+            const auto& l=layers[p.trunk+head];
+            auto* x=mtp_forward(head,ids.data(),h.data(),int(ids.size()),pos);
+            auto* tail=x+size_t(head)*p.embd;
+            Mat w=l.mat("nextn.shared_head_head.weight");if(!w)w=dlm?dlm:lm;
+            const float* wn=l.fp("nextn.shared_head_norm.weight");
+            if(!wn)wn=draft_norm.v?draft_norm.ptr<float>():output_norm.ptr<float>();
+            const auto y=logits(g,tail,w,wn);
+            const int next=argmax(y);out.push_back(next);
+            if(next==p.eos)break;
+            ids.push_back(next);
+            h.resize(h.size()+p.embd);
+            g.download(h.data()+size_t(head+1)*p.embd,tail,p.embd*sizeof(float));
+        }
+        return out;
+    }
+
+    Counters counters() const {
+        Counters result;
+        for(auto& g:cards){result.cpu+=g->stats.cpu;result.gpu+=g->stats.gpu;}
+        result.bytes=writes;result.swaps=swaps;
+        return result;
+    }
+    void memory_report() const {
+        for(size_t d=0;d<cards.size();++d){
+            auto& g=*cards[d];g.set();
+            size_t free,total;CUDA(cudaMemGetInfo(&free,&total));
+            char pci[32]{};CUDA(cudaDeviceGetPCIBusId(pci,sizeof(pci),g.id));
+            uint64_t weights=0,kv=0,drafter=0,pool=0;
+            int first=-1,last=-1,slots=0,missing=0;
+            for(const auto& l:layers)if(l.device==int(d)){
+                const auto k=l.k.size+l.v.size+l.kz.size+l.summary.size;
+                if(l.id>=p.trunk){drafter+=l.dense.size+k;continue;}
+                if(first<0)first=l.id;
+                last=l.id;weights+=l.dense.size;pool+=l.pool.size;kv+=k;
+                slots+=int(l.resident.size());missing+=int(l.by_expert.size()-l.resident.size());
+            }
+            if(d==size_t(headdev)){weights+=out.size+output_norm.size;drafter+=draft_head.size+draft_norm.size;}
+            std::cout<<"VRAM dev="<<g.id<<" pci="<<pci<<" total="<<total<<" free="<<free
+                <<" layers="<<first<<'-'<<last<<" weights="<<weights<<" kv="<<kv<<" pool="<<pool<<" slots="<<slots
+                <<" experts_cpu="<<missing<<" drafter="<<drafter<<'\n';
+        }
+    }
+
+    void commit(int through) {
+        // Statistics include only committed positions. Rejected verification rows are discarded.
+        if(first==0)last_commit=0;
+        if(through<first||through>first+batch)throw std::runtime_error("invalid Step-5 commit position");
+        for(const auto& w:pending)if(w.pos>=last_commit&&w.pos<through){
+            auto& l=layers[w.layer];auto& v=l.visits[w.expert];
+            if(v<UINT64_MAX)++v;
+            l.recent[w.expert]+=1;
+        }
+        pending.clear();last_commit=through;
+        if(!o.learn||batch>4||++decodes%32)return;
+        int swaps=0;
+        for(auto& l:layers)if(l.l->moe){
+            for(auto& v:l.recent)v*=.8f;
+            if(l.resident.empty()||swaps>=16)continue;
+            int hot=-1,cold=-1;
+            for(int id=0;id<p.experts;++id){
+                if(l.by_expert[id]<0 && (hot<0||l.recent[id]>l.recent[hot]))hot=id;
+                if(l.by_expert[id]>=0 && (cold<0||l.recent[id]<l.recent[cold]))cold=id;
+            }
+            if(hot>=0&&cold>=0&&l.recent[hot]>l.recent[cold]+1.6f){
+                auto& g=*cards[l.device];g.set();l.load_expert(g,hot,l.by_expert[cold]);g.sync();
+                ++this->swaps;writes+=l.expert_bytes;++swaps;
+            }
+        }
+    }
+};
+
+Model::Model(const Pack& p,const Options& o):p(std::make_unique<Impl>(p,o)){}
+Model::~Model()=default;
+void Model::forward(const int* t,int n,int s,const float* em){p->forward(t,n,s,em);}
+std::vector<float> Model::logits(int r){
+    if(r<0)r=p->batch-1;
+    if(r<0||r>=p->batch)throw std::runtime_error("bad Step-5 logits row");
+    if(p->batch>p->o.chunk&&r!=p->batch-1)throw std::runtime_error("Step-5 prefill retains the last logits only");
+    size_t off=p->batch>p->o.chunk?0:size_t(r)*p->p.embd;
+    return p->logits(*p->cards[p->headdev],p->hidden+off,p->lm,p->output_norm.ptr<float>());
+}
+void Model::draft_sync(const int* t,int n,int s) {p->sync_draft(t,n,s);}
+std::vector<int> Model::draft(int t,int pos,int n){return p->draft(t,pos,n);}
+void Model::commit_routes(int pos){p->commit(pos);}
+void Model::save_profile()const{p->save();}
+Counters Model::counters()const{return p->counters();}
+int Model::prefill_span()const{return p->prefill_span();}
+void Model::request_paths(bool grouped,bool pipeline,bool drafting,bool learn) {
+    p->o.grouped=grouped;p->o.pipeline=pipeline;p->o.drafting=drafting;p->o.learn=learn;
+}
+int Model::cuda_device()const{return p->cards[p->headdev]->id;}
+void Model::memory_report()const{p->memory_report();}
+} // namespace step5

@@ -1,0 +1,459 @@
+#include "step5_pack.hpp"
+#include <iostream>
+#include <sstream>
+#include <fstream>
+#include <cmath>
+#include <algorithm>
+#include <chrono>
+#include <numeric>
+#include <random>
+#include <array>
+#include <charconv>
+#ifdef MAYA_STEP5_CUDA
+#include "step5_model.hpp"
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <deque>
+#include <atomic>
+#include <cstring>
+
+namespace step5 {
+using Clock = std::chrono::steady_clock;
+static double ms(Clock::time_point a) { return std::chrono::duration<double,std::milli>(Clock::now()-a).count(); }
+static int integer(std::string_view s) {
+    int value=0;
+    auto [end,e]=std::from_chars(s.data(),s.data()+s.size(),value);
+    if(e!=std::errc{}||end!=s.data()+s.size())throw std::runtime_error("invalid integer: "+std::string(s));
+    return value;
+}
+static std::vector<int> ids(std::string_view text) {
+    std::vector<int> out;
+    while(!text.empty()){
+        auto end=text.find(',');
+        out.push_back(integer(text.substr(0,end)));
+        if(end==text.npos)break;
+        text.remove_prefix(end+1);
+    }
+    return out;
+}
+
+struct Request {
+    int n=0,top_k=0,penalty_n=0,think_budget=-1,think_end=-1;
+    double temp=0,top_p=1,min_p=0,repeat=1,freq=0,present=0;
+    uint64_t seed=0;
+    int spec=4,grouped=-1,pipeline=-1;
+    std::vector<int> tokens;
+    std::filesystem::path image_file;
+};
+static Request request(const std::string& line) {
+    bool images=line.starts_with("GENI ");
+    std::istringstream s(line.substr(images?5:4));
+    Request r;
+    if(!(s>>r.n)||r.n<0)throw std::runtime_error("invalid generation length");
+    for(std::string tok;s>>tok;){
+        auto at=tok.find('=');
+        if(at==tok.npos){
+            if(images&&r.image_file.empty()){r.image_file=tok;continue;}
+            if(!r.tokens.empty())throw std::runtime_error("expected a single comma-separated token list");
+            r.tokens=ids(tok);continue;
+        }
+        auto k=tok.substr(0,at),v=tok.substr(at+1);
+        auto number=[&]{
+            size_t end=0;
+            double n=std::stod(v,&end);
+            if(end!=v.size()||!std::isfinite(n))throw std::runtime_error("invalid sampling parameter "+k);
+            return n;
+        };
+        if(k=="temperature")r.temp=number();
+        else if(k=="top_p")r.top_p=number();
+        else if(k=="top_k")r.top_k=integer(v);
+        else if(k=="min_p")r.min_p=number();
+        else if(k=="seed")r.seed=std::stoull(v);
+        else if(k=="spec")r.spec=std::clamp(integer(v),1,4);
+        else if(k=="grouped")r.grouped=integer(v);
+        else if(k=="pipeline")r.pipeline=integer(v);
+        else if(k=="penalty_last_n")r.penalty_n=integer(v);
+        else if(k=="penalty_repeat")r.repeat=number();
+        else if(k=="penalty_freq")r.freq=number();
+        else if(k=="penalty_present")r.present=number();
+        else if(k=="think_budget")r.think_budget=integer(v);
+        else if(k=="think_end")r.think_end=integer(v);
+    }
+    if(r.tokens.empty()||r.temp<0||r.top_k<0||r.top_p<=0||r.top_p>1||r.min_p<0||r.min_p>1||r.repeat<=0)
+        throw std::runtime_error("empty prompt or invalid sampling options");
+    return r;
+}
+static int sample(std::vector<float> logits,const Request& r,const std::vector<int>& history,std::mt19937_64& rng) {
+    if(r.penalty_n!=0&&(r.repeat!=1||r.freq!=0||r.present!=0)){
+        std::map<int,int> count;
+        size_t begin=r.penalty_n<0?0:history.size()-std::min(history.size(),size_t(r.penalty_n));
+        for(size_t i=begin;i<history.size();++i) if(history[i]>=0)++count[history[i]];
+        for(auto [id,n]:count) {
+            double v=logits[id];
+            logits[id]=float((v<0?v*r.repeat:v/r.repeat)-r.freq*n-r.present);
+        }
+    }
+    for(float& x:logits)if(!std::isfinite(x))x=-INFINITY;
+    auto top=std::max_element(logits.begin(),logits.end());
+    if(!std::isfinite(*top))throw std::runtime_error("nonfinite target logits");
+    if(r.temp==0)return int(top-logits.begin());
+    std::vector<int> order(logits.size());
+    std::iota(order.begin(),order.end(),0);
+    const int k=r.top_k?std::min(int(order.size()),r.top_k):int(order.size());
+    auto cmp=[&](int a,int b){return logits[a]==logits[b]?a<b:logits[a]>logits[b];};
+    std::partial_sort(order.begin(),order.begin()+k,order.end(),cmp);
+    std::vector<double> weights;weights.reserve(k);
+    double sum=0;
+    for(int i=0;i<k;++i){
+        double w=std::exp((logits[order[i]]-*top)/r.temp);
+        if(w<r.min_p)break;
+        sum+=w;weights.push_back(w);
+    }
+    double keep=0;size_t count=0;
+    for(;count<weights.size()&&keep<r.top_p*sum;++count)keep+=weights[count];
+    double draw=std::generate_canonical<double,53>(rng)*keep;
+    for(size_t i=0;i<count;++i)if((draw-=weights[i])<=0)return order[i];
+    return order[0];
+}
+
+// Maya vision's file format: SVE1, number of spans, then start/count/width and F32 image rows.
+struct Images {
+    std::map<int,std::vector<float>> rows;
+    Images(const std::filesystem::path& path,int embd,const std::vector<int>& tokens) {
+        std::vector<int> positions;
+        for (size_t i=0;i<tokens.size();++i) if(tokens[i]<0)positions.push_back(int(i));
+        if(path.empty()){
+            if(!positions.empty())throw std::runtime_error("image slots require an embedding file");
+            return;
+        }
+        std::ifstream in(path,std::ios::binary);
+        int32_t hdr[5];
+        size_t used=0;
+        while(in.peek()!=EOF){
+            if(!in.read(reinterpret_cast<char*>(hdr),sizeof(hdr))||hdr[0]!=0x31455653||
+               hdr[1]<=0||hdr[4]!=embd||used+hdr[1]>positions.size()||used+hdr[1]>16384)
+                throw std::runtime_error("invalid Step-5 SVE1 image record");
+            for(int j=0;j<hdr[1];++j){
+                std::vector<float> row(embd);
+                if(!in.read(reinterpret_cast<char*>(row.data()),embd*sizeof(float)))
+                    throw std::runtime_error("truncated image rows");
+                rows.emplace(positions[used++],std::move(row));
+            }
+        }
+        if(!in.is_open()||used!=positions.size()||used==0)
+            throw std::runtime_error("image slots do not match the embedding file");
+    }
+};
+
+struct Session {
+    const Pack& p;
+    const Options& o;
+    Model& m;
+    int draft_limit;
+    std::vector<int> history;
+    std::map<int,std::vector<float>> past_images;
+    std::vector<float> current;
+    bool cached_draft=false, measuring=false;
+    void reset(){history.clear();past_images.clear();current.clear();cached_draft=false;}
+    double run(Request r,const std::atomic<bool>& stop) {
+        const bool drafting=o.drafting&&draft_limit>0&&r.spec>1;
+        if(drafting&&!cached_draft)reset();
+        m.request_paths(r.grouped < 0 ? o.grouped : r.grouped != 0,
+                        r.pipeline < 0 ? o.pipeline : r.pipeline != 0,drafting,o.learn&&!measuring);
+        const int n=int(r.tokens.size());
+        if(n>o.context||r.n>o.context-n)throw std::runtime_error("prompt plus generation exceeds Step-5 context");
+        for(int tok:r.tokens)if(tok<-1||tok>=p.vocab)throw std::runtime_error("token ID outside vocabulary");
+        Images images(r.image_file,p.embd,r.tokens);
+        size_t reuse=history.size();
+        bool same=reuse<=r.tokens.size() && std::equal(history.begin(),history.end(),r.tokens.begin());
+        if(same){
+            for(const auto& [pos,row]:past_images) {
+                auto it=images.rows.find(pos);
+                if(it==images.rows.end()||it->second!=row){same=false;break;}
+            }
+            for(const auto& [pos,row]:images.rows)
+                if(pos<int(reuse)&&!past_images.count(pos)){same=false;break;}
+        }
+        if(!same){ reset();reuse=0; }
+        std::mt19937_64 rng(r.seed);
+        const auto start=Clock::now();
+        for(int at=int(reuse);at<n&&!stop.load();){
+            const int count=std::min(m.prefill_span(),n-at);
+            std::vector<int> actual(r.tokens.begin()+at,r.tokens.begin()+at+count);
+            std::vector<float> embedding;
+            for(int i=0;i<count;++i)if(auto it=images.rows.find(at+i);it!=images.rows.end()){
+                if(embedding.empty())embedding.resize(size_t(count)*p.embd);
+                actual[i]=-1; std::copy(it->second.begin(),it->second.end(),embedding.data()+size_t(i)*p.embd);
+                past_images[at+i]=it->second;
+            }
+            m.forward(actual.data(),count,at,embedding.empty()?nullptr:embedding.data());
+            m.draft_sync(actual.data(),count,at);
+            m.commit_routes(at+count);
+            history.insert(history.end(),r.tokens.begin()+at,r.tokens.begin()+at+count);
+            at+=count;
+            const auto dt=ms(start);
+            std::cout<<"PP "<<at<<' '<<n<<' '<<dt<<' '<<(1000*(at-reuse)/std::max(dt,.001))<<' '<<reuse<<std::endl;
+        }
+        if(history.size()>reuse)current=m.logits();
+        const auto begin=Clock::now();
+        const auto prefill=ms(start);
+        const auto old=m.counters();
+        int produced=0,drafted=0,accepted=0,seed=-1,thinking=0;
+        bool closed=false;
+        double draft_ms=0,verify_ms=0;
+        auto stats=[&](double tg){
+            const auto now=m.counters();
+            const uint64_t cpu=now.cpu-old.cpu,gpu=now.gpu-old.gpu;
+            std::cout<<"STAT tok_s="<<1000*produced/std::max(tg,.001)
+                     <<" vram_hit="<<(cpu+gpu?double(gpu)/(cpu+gpu):0)
+                     <<" cpu="<<double(cpu)/std::max(produced,1)
+                     <<" promo="<<double(now.swaps-old.swaps)/std::max(produced,1)
+                     <<" draft_acc="<<accepted<<" draft_off="<<drafted
+                     <<" draft_ms="<<draft_ms<<" verify_ms="<<verify_ms<<std::endl;
+        };
+        int stat_after=16;
+        const char* reason="limit";
+        while(produced<r.n&&!stop.load()){
+            int pos=int(history.size());
+            const bool force_end=!closed&&r.think_end>=0&&r.think_end<p.vocab&&r.think_budget>=0&&thinking>=r.think_budget;
+            const int tok=force_end?r.think_end:seed>=0?seed:sample(current,r,history,rng);
+            seed=-1;
+            if(tok==p.eos){
+                std::cout<<"T "<<tok<<std::endl;++produced;
+                reason="eos";break;
+            }
+            std::cout<<"T "<<tok<<std::endl;
+            ++produced;
+            closed|=tok==r.think_end;
+            if(!closed)++thinking;
+            const int cap=std::min({draft_limit,r.spec-1,r.n-produced,o.chunk-1,o.context-pos-1});
+            const int allowed=(!closed&&r.think_budget>=0)
+                ? std::min(cap,r.think_budget-thinking):cap;
+            const auto draft_start=Clock::now();
+            auto proposals=drafting&&allowed>0&&!stop.load()?m.draft(tok,pos,allowed):std::vector<int>{};
+            if(drafting)draft_ms+=ms(draft_start);
+            drafted+=int(proposals.size());
+            std::vector<int> verify(1,tok); verify.insert(verify.end(),proposals.begin(),proposals.end());
+            const auto verify_start=Clock::now();
+            m.forward(verify.data(),int(verify.size()),pos);
+            int keep=1;
+            history.push_back(tok);
+            bool ended=false;
+            for(int guess:proposals){
+                if(stop.load())break;
+                current=m.logits(keep-1);
+                const int next=sample(current,r,history,rng);
+                if(next==p.eos){
+                    std::cout<<"T "<<next<<std::endl;++produced;
+                    if(next==guess)++accepted;
+                    reason="eos";ended=true;break;
+                }
+                if(guess!=next){seed=next;break;}
+                std::cout<<"T "<<guess<<std::endl;
+                ++produced;++accepted;++keep;history.push_back(guess);
+                closed|=guess==r.think_end;
+                if(!closed)++thinking;
+            }
+            if(seed<0&&!ended)current=m.logits(keep-1);
+            m.draft_sync(verify.data(),keep,pos);
+            m.commit_routes(pos+keep);
+            verify_ms+=ms(verify_start);
+            if(produced>=stat_after){stats(ms(begin));stat_after=produced+16;}
+            if(ended)break;
+        }
+        if(stop.load())reason="cancel";
+        double tg=ms(begin);
+        auto now=m.counters();
+        const uint64_t cpu=now.cpu-old.cpu,gpu=now.gpu-old.gpu;
+        stats(tg);
+        std::cout<<"DONE "<<produced<<' '<<n<<' '<<prefill<<' '<<tg<<' '<<reason
+                 <<' '<<accepted<<' '<<drafted<<' '<<reuse<<' '<<gpu<<' '<<(gpu+cpu)<<std::endl;
+        cached_draft=drafting;
+        if(!measuring)try{m.save_profile();}
+        catch(const std::exception& e){std::cerr<<"Step-5 profile: "<<e.what()<<'\n';}
+        return produced>=8 ? 1000*produced/std::max(tg,.001):0;
+    }
+};
+
+static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int gen,
+                 const std::filesystem::path& images,const std::filesystem::path& dump,const std::vector<int>& calibration) {
+    Model model(p,o);
+    if(o.dry_run)return 0;
+    Session session{p,o,model,draft,{},{},{}};
+    std::atomic<bool> stop=false;
+    if(!calibration.empty()){
+        if(calibration.size()+24>size_t(o.context))
+            throw std::runtime_error("the Step-5 calibration prompt exceeds context");
+        // Compare repeat runs at the same placement. Keep the no-draft path unless the
+        // measured median-like pair mean leaves a margin for timing noise.
+        session.measuring=true;
+        const int cap=std::min(draft,3);
+        auto trial=[&](int limit){
+            session.reset();
+            Request r;r.n=24;r.tokens=calibration;r.spec=limit+1;
+            std::ostringstream sink;
+            struct Restore {
+                std::streambuf* old;
+                ~Restore(){std::cout.rdbuf(old);}
+            } restore{std::cout.rdbuf(sink.rdbuf())};
+            return session.run(std::move(r),stop);
+        };
+        trial(0); // warm the mapped CPU experts and CUDA code before timing
+        std::array<double,4> rates{};
+        for(int i=0;i<=cap;++i)rates[i]+=trial(i);
+        for(int i=cap;i>=0;--i)rates[i]+=trial(i);
+        int selected=0;
+        double best=rates[0]*1.05;
+        for(int i=0;i<=cap;++i){
+            std::fprintf(stderr,"INFO Step-5 drafting trial %d: %.3f tok/s at fixed placement\n",i,rates[i]/2);
+            if(i&&rates[0]>0 && rates[i]>best){selected=i;best=rates[i];}
+        }
+        session.reset();session.measuring=false;session.draft_limit=selected;
+        o.drafting=selected>0;
+        std::fprintf(stderr,"INFO Step-5 selected %d draft tokens\n",selected);
+    }
+    if(!batch.empty()){
+        Request r;r.n=gen;r.tokens=std::move(batch);r.image_file=images;
+        session.run(std::move(r),stop);
+        if(!dump.empty()){
+            std::ofstream out(dump,std::ios::binary);
+            out.write(reinterpret_cast<const char*>(session.current.data()),session.current.size()*sizeof(float));
+            if(!out)throw std::runtime_error("cannot write Step-5 logits");
+        }
+        return 0;
+    }
+    std::mutex lock;
+    std::condition_variable cv;
+    using Cancel=std::shared_ptr<std::atomic<bool>>;
+    std::deque<std::pair<std::string,Cancel>> input;
+    bool eof=false;
+    std::thread reader([&]{
+        Cancel last;
+        for(std::string line;std::getline(std::cin,line);){
+            if(line=="STOP"){if(last)*last=true;continue;}
+            bool quit=line=="QUIT";
+            last=std::make_shared<std::atomic<bool>>(false);
+            {std::lock_guard g(lock);input.emplace_back(std::move(line),last);}
+            cv.notify_one();
+            if(quit)break;
+        }
+        {std::lock_guard g(lock);eof=true;}
+        cv.notify_one();
+    });
+    std::cout<<"INFO engine_kind=step5 kv="<<(o.q8?"q8":"f16")<<" mtp="<<int(o.drafting)
+             <<" drafting="<<(o.drafting?"mtp":"off");
+    if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp;
+    std::cout<<'\n';
+    model.memory_report();
+    std::cout<<"READY "<<o.context<<" stop"<<std::endl;
+    while(true){
+        std::string line;
+        Cancel cancel;
+        {
+            std::unique_lock g(lock);
+            cv.wait(g,[&]{return eof||!input.empty();});
+            if(input.empty())break;
+            line=std::move(input.front().first);cancel=std::move(input.front().second);input.pop_front();
+        }
+        if(line=="QUIT")break;
+        if(line=="WRAP"){session.reset();std::cout<<"OK"<<std::endl;continue;}
+        if(!line.starts_with("GEN ")&&!line.starts_with("GENI ")){std::cout<<"ERR unsupported Step-5 command"<<std::endl;continue;}
+        try{session.run(request(line),*cancel);}
+        catch(const std::exception& e){session.reset();std::cout<<"ERR "<<e.what()<<"\nDONE 0 0 0 0 error 0 0 0 0 0"<<std::endl;}
+    }
+    reader.join();
+    return 0;
+}
+} // namespace step5
+#endif
+
+int main(int argc,char** argv) {
+    try {
+        std::filesystem::path model,drafter,pack;
+        bool check=false;
+#ifdef MAYA_STEP5_CUDA
+        step5::Options opt;
+        std::vector<int> batch;
+        std::filesystem::path images,dump;
+        int gen=1,draft=3;
+        bool automatic=false;
+        std::filesystem::path calibrate;
+#endif
+        for(int i=1;i<argc;++i){
+            std::string a=argv[i];
+            auto next=[&](){if(i+1>=argc)throw std::runtime_error(a+" needs a value");return std::string(argv[++i]);};
+            if(a=="--check")check=true;
+            else if(a=="--model")model=next();
+            else if(a=="--pack")pack=next();
+            else if(a=="--drafter")drafter=next();
+#ifdef MAYA_STEP5_CUDA
+            else if(a=="--serve") {}
+            else if(a=="--plan")opt.dry_run=true;
+            else if(a=="--max-context")opt.context=step5::integer(next());
+            else if(a=="--chunk")opt.chunk=step5::integer(next());
+            else if(a=="--cpu-threads")opt.threads=step5::integer(next());
+            else if(a=="--reserve-mib")opt.reserve_mib=step5::integer(next());
+            else if(a=="--gpus")opt.gpus=step5::ids(next());
+            else if(a=="--layer-split"){if(next()!="auto")throw std::runtime_error("Step-5 uses automatic layer split");}
+            else if(a=="--profile")opt.profile=next();
+            else if(a=="--no-learn")opt.learn=false;
+            else if(a=="--separate-experts")opt.grouped=false;
+            else if(a=="--no-prefill-pipeline")opt.pipeline=false;
+            else if(a=="--no-route-overlap")opt.route_overlap=false;
+            else if(a=="--mtp")opt.drafting=true;
+            else if(a=="--draft")draft=step5::integer(next());
+            else if(a=="--calibrate-ids")calibrate=next();
+            else if(a=="--drafting"){
+                auto mode=next();
+                if(mode!="off"&&mode!="mtp"&&mode!="auto")throw std::runtime_error("--drafting must be off, mtp or auto");
+                opt.drafting=mode!="off";automatic=mode=="auto";
+            }
+            else if(a=="--kv"){
+                auto v=next();if(v!="q8"&&v!="f16")throw std::runtime_error("--kv q8|f16");
+                opt.q8=v=="q8";
+            }
+            else if(a=="--ids"){
+                auto v=next();
+                if(v.starts_with('@')){std::ifstream in(v.substr(1));std::getline(in,v);}
+                batch=step5::ids(v);
+            }
+            else if(a=="--gen")gen=step5::integer(next());
+            else if(a=="--images")images=next();
+            else if(a=="--dump-logits")dump=next();
+#endif
+            else throw std::runtime_error("unknown argument "+a);
+        }
+        if(!pack.empty()){
+            if(!model.empty())throw std::runtime_error("select --model or --pack");
+            std::ifstream in(pack/"model.txt");std::string file;std::getline(in,file);
+            if(file.empty())throw std::runtime_error("missing Step-5 pack model.txt");
+            model=file;
+        }
+        if(model.empty())throw std::runtime_error("usage: maya-step5 --model FIRST.gguf [--check | --plan | --serve]");
+        step5::Pack p(model,drafter);
+        if(check){
+            std::cout<<"Step-5: "<<p.paths.size()<<" file(s), "<<p.tensors.size()<<" tensors, "
+                     <<p.trunk<<" layers, "<<(p.has_mtp?p.mtp:0)<<" MTP blocks, "
+                     <<p.experts<<" experts, "<<p.used<<" active, "<<p.vocab<<" tokens\n";
+            return 0;
+        }
+#ifdef MAYA_STEP5_CUDA
+        if(draft<0||draft>3||opt.threads<0||gen<0)throw std::runtime_error("invalid draft size, CPU thread count or generation length");
+        if(opt.profile.empty()&&!pack.empty())opt.profile=pack/"expert-hot.bin";
+        opt.drafting=opt.drafting&&draft>0;
+        std::vector<int> calibration;
+        if(automatic&&!opt.dry_run){
+            if(calibrate.empty()&&!pack.empty())calibrate=pack/"draft-calibration.ids";
+            std::ifstream in(calibrate);
+            std::string text;
+            if(!std::getline(in,text)||text.empty())
+                throw std::runtime_error("--drafting auto needs --calibrate-ids FILE, or draft-calibration.ids in its pack");
+            calibration=step5::ids(text);
+        }
+        return step5::serve(p,opt,draft,std::move(batch),gen,images,dump,calibration);
+#else
+        throw std::runtime_error("CUDA runtime is not built");
+#endif
+    } catch(const std::exception& e){std::cerr<<"maya-step5: "<<e.what()<<'\n';return 1;}
+}
