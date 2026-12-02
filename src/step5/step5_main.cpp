@@ -394,7 +394,8 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
     std::cout<<"INFO engine_kind=step5 kv="<<(o.q8?"q8":"f16")<<" mtp="<<int(o.drafting)
              <<" drafting="<<(o.drafting?"mtp":"off")<<" adaptive_mtp="<<int(o.drafting&&o.adaptive)
              <<" fused_csa="<<int(o.fused_csa)<<" indexed_attention="<<int(o.indexed)<<" cuda_graphs="<<int(o.graphs)
-             <<" gpu_router="<<int(o.gpu_router)<<" mtp_prefill="<<int(o.mtp_prefill)<<" expert_misses="
+             <<" gpu_router="<<int(o.gpu_router)<<" mtp_prefill="<<int(o.mtp_prefill)
+             <<" expert_batch_profile="<<int(o.drafting&&!o.batch_profile.empty())<<" expert_misses="
              <<(o.misses==MissMode::automatic?"auto":o.misses==MissMode::gpu?"gpu":"cpu");
     if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp<<" draft_max="<<session.draft_limit;
     std::cout<<'\n';
@@ -430,6 +431,7 @@ int main(int argc,char** argv) {
         std::vector<int> batch;
         std::filesystem::path images,dump;
         int gen=1,draft=3;
+        bool no_batch_profile=false;
         enum class Drafting { available, off, fixed, measure };
         auto drafting=Drafting::available;
         std::filesystem::path calibrate;
@@ -452,6 +454,7 @@ int main(int argc,char** argv) {
             else if(a=="--layer-split"){if(next()!="auto")throw std::runtime_error("Step-5 uses automatic layer split");}
             else if(a=="--profile")opt.profile=next();
             else if(a=="--expert-batch-profile")opt.batch_profile=next();
+            else if(a=="--no-expert-batch-profile")no_batch_profile=true;
             else if(a=="--expert-batch-gpu")opt.batch_profile_gpu=step5::integer(next());
             else if(a=="--no-learn")opt.learn=false;
             else if(a=="--separate-experts")opt.grouped=false;
@@ -505,6 +508,12 @@ int main(int argc,char** argv) {
         if(draft<0||draft>3||opt.threads<0||gen<0)throw std::runtime_error("invalid draft size, CPU thread count or generation length");
         if(opt.profile.empty()&&!pack.empty())opt.profile=pack/"expert-hot.bin";
         opt.drafting=draft>0&&(drafting==Drafting::available?p.has_mtp:drafting!=Drafting::off);
+        if(no_batch_profile){
+            opt.batch_profile.clear();opt.batch_profile_gpu=-1;
+        }else if(opt.drafting&&opt.batch_profile.empty()&&!opt.profile.empty()){
+            opt.batch_profile=opt.profile;
+            opt.batch_profile.replace_extension(".mtp-batches.bin");
+        }
         std::vector<int> calibration;
         if(drafting==Drafting::measure&&opt.drafting&&!opt.dry_run){
             if(calibrate.empty()&&!pack.empty())calibrate=pack/"draft-calibration.ids";

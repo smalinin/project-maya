@@ -31,7 +31,8 @@ hardware, so its result can differ from a long live workload.
 | --cpu-threads N | half the logical CPUs | CPU expert workers |
 | --reserve-mib N | 1024 | Per GPU reserve beyond the planned buffers |
 | --profile FILE | pack/expert-hot.bin | Expert counts for initial residency and future runs |
-| --expert-batch-profile FILE | off | Learn and use a separate profile of distinct experts in MTP verification batches. |
+| --expert-batch-profile FILE | `expert-hot.mtp-batches.bin` with MTP and an expert profile | Learn and use a separate profile of distinct experts in MTP verification batches. |
+| --no-expert-batch-profile | | Use token visits alone for placement, even if a batch profile path is supplied. |
 | --expert-batch-gpu ID | all mixed GPUs | Restrict batch ranking and learning to one selected, CUDA-visible GPU ID. |
 | --no-learn | | Keep initial expert placement without updating the profile |
 | --no-prefill-pipeline | | Process one prompt microbatch at a time across the devices |
@@ -54,8 +55,11 @@ The GGUF advertises a 1M context. Treat that as a model metadata limit. Use the 
 
 ## MTP expert placement
 
-`--expert-batch-profile FILE` is opt-in. It leaves GPU layer splits and per-layer resident quotas
-unchanged. At the next startup it ranks experts in partially resident layers using an equal mix
+With MTP and a regular expert profile (`--profile` or the default from `--pack`), Step-5 enables
+batch ranking by default and derives the filename by replacing the visit profile's extension with
+`.mtp-batches.bin`. Use `--expert-batch-profile FILE` to choose another file or
+`--no-expert-batch-profile` to disable the sidecar. GPU layer splits and per-layer resident quotas
+remain unchanged. At the next startup it ranks experts in partially resident layers using an equal mix
 of normalized lifetime token visits and normalized verification batch counts. A batch counts each
 expert once even when several rows use it, including rows the target later rejects. Prefill is not
 counted. Missing or incompatible batch profiles leave the original visit ranking in place.

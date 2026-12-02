@@ -91,7 +91,7 @@ class Step5(unittest.TestCase):
                      "drafter": draft, "vision": projector}
             args = SimpleNamespace(yes=False, model_dir=d, port=None, no_vision=False,
                                    env=[], host=None, api_key=None, drafting=None, kv=None)
-            experimental = ["--adaptive-mtp", "--no-mtp-prefill-opt", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
+            experimental = ["--adaptive-mtp", "--no-expert-batch-profile", "--no-mtp-prefill-opt", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
             old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu",
                                          "--expert-batch-profile", "expert-batches.bin", "--expert-batch-gpu", "1", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
@@ -128,6 +128,7 @@ class Step5(unittest.TestCase):
                         self.assertEqual(models.flag(flags,"--expert-misses"),"auto")
                         self.assertEqual(models.flag(flags,"--draft"),None if mode=="off" else "3")
                         self.assertNotIn("--adaptive-mtp",flags)
+                        self.assertNotIn("--no-expert-batch-profile",flags)
             self.assertEqual(cfg["exe"],str(binary))
             self.assertEqual(cfg["port"],8092)
             self.assertEqual(cfg["gpu"],[2,3])
