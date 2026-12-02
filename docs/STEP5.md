@@ -33,6 +33,7 @@ hardware, so its result can differ from a long live workload.
 | --profile FILE | pack/expert-hot.bin | Expert counts for initial residency and future runs |
 | --no-learn | | Keep initial expert placement without updating the profile |
 | --no-prefill-pipeline | | Process one prompt microbatch at a time across the devices |
+| --no-mtp-prefill-opt | | Restore full MTP prefill and disable the prompt pipeline while MTP is active |
 | --separate-experts | | Use separate expert matvecs in place of grouped kernels |
 | --no-route-overlap | | Use blocking route downloads instead of CUDA events and a bounded pinned host buffer |
 | --adaptive-mtp | off | Adapt the draft width within 1–`--draft` during each request. Requires MTP. |
@@ -43,7 +44,7 @@ hardware, so its result can differ from a long live workload.
 | --expert-misses cpu, gpu or auto | auto | Choose how to compute off-VRAM experts during decode, MTP verification and prefill. |
 
 
-The CUDA engine maps quantized weights in place, reserves cache/working memory, and splits contiguous layers over the selected cards. For remaining experts the runtime defaults to comparing the CPU path against GPU staging. The profile identifies the target files and their timestamps. The runtime starts from the saved counts and can promote hotter experts during generation. Prompt pipelining runs two chunks across separate devices when MTP is off. Grouped prefill uses different intermediate precision from separate expert calls. Use the same expert path and chunk size when comparing greedy answers. MTP uses its own per-head cache, so the trunk commits only tokens accepted by verification.
+The CUDA engine maps quantized weights in place, reserves cache/working memory, and splits contiguous layers over the selected cards. For remaining experts the runtime defaults to comparing the CPU path against GPU staging. The profile identifies the target files and their timestamps. The runtime starts from the saved counts and can promote hotter experts during generation. Prompt pipelining runs two chunks across separate devices. Grouped prefill uses different intermediate precision from separate expert calls. Use the same expert path and chunk size when comparing greedy answers. MTP uses its own per-head cache, so the trunk commits only tokens accepted by verification.
 
 The image encoder uses the Step3VL patch and overview markers and sends its F32 embeddings to the Step-5 engine. Setup defaults to the CPU encoder so the text model can keep more experts in GPU memory. The CUDA vision build supports both local projectors, BF16 and Q8_0. To keep the projector on the first selected GPU, set `"gpu": true` and `"resident": true` in the profile's vision section. It warms up before the text model plans its use of the remaining VRAM. The text engine handles causal position numbering for the embedding rows.
 
@@ -60,8 +61,13 @@ Adaptive MTP starts each request at the configured maximum, shortens on poor acc
 extra token after four fully accepted drafts. The target still verifies each token. EOS, cancellation
 and a draft shortened by the remaining budget do not change the acceptance policy. Startup calibration
 continues to compare fixed widths, and the selected width becomes the adaptive cap.
-Prefill primes all loaded MTP heads and does not use the multi-device prompt pipeline while
-MTP is active. Measure prompt processing separately from token generation.
+MTP prefill now prepares only the K/V projections of its three sliding-attention heads. Prompt
+microbatches entirely outside the final 512-token window are skipped. The microbatch that overlaps
+the boundary keeps its original size so the quantized matmul follows the same path. The model still
+processes the entire prompt and drafts only after prefill. MTP works with the two-microbatch GPU
+pipeline. Compare it with the original path using `mtp_prefill=0` or with just the pipeline off using
+`pipeline=0` in the local GEN protocol. `trace_draft=1` returns proposed token IDs for diagnostics.
+STAT reports `mtp_prefill_rows` and `mtp_prefill_pipeline` to confirm the actual path.
 
 The resident GPU router performs the same expert selection and normalization as CPU routing. It does
 not skip experts. It falls back to CPU routing on partially resident layers, unsupported expert formats,

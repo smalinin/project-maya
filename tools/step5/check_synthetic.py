@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import math
+import struct
 import subprocess
 import tempfile
 
@@ -114,6 +115,74 @@ def target(w, ids, layers, q8=False):
     return rms(x[-1])@w["output.weight"].T
 
 
+def check_mtp_prefill(args, folder):
+    args=[*args,"--chunk","128"]
+    ids=lambda n: [1+i%60 for i in range(n)]
+    csv=lambda seq: ",".join(map(str,seq))
+    modes=("mtp_prefill=0", "mtp_prefill=1 pipeline=0", "mtp_prefill=1 pipeline=1")
+    frames=[]
+    commands=[]
+    for length in (511,512,513,640,1025):
+        for mode in modes:
+            commands.extend([f"GEN 12 trace_draft=1 {mode} "+csv(ids(length)),"WRAP"])
+            frames.append((length,0))
+    # Exact prefix extension from a prefill that intentionally skipped old cache rows.
+    for mode in modes:
+        commands.extend([f"GEN 0 {mode} "+csv(ids(640)),
+                         f"GEN 12 trace_draft=1 {mode} "+csv(ids(777)),"WRAP"])
+        frames.extend([(640,0),(777,640)])
+    # The skipped and retained parts can both include external image embeddings.
+    image=folder/"prefill-embeddings.bin"
+    image.write_bytes((struct.pack("<5i",0x31455653,1,1,1,32)+np.linspace(-.2,.2,32,dtype="<f4").tobytes())*2)
+    media=ids(666);media[21]=media[588]=-1
+    for mode in modes:
+        commands.extend([f"GENI 12 trace_draft=1 {mode} {image} "+csv(media),"WRAP"])
+        frames.append((666,0))
+    p=subprocess.run(args,input="\n".join([*commands,"QUIT"])+"\n",text=True,capture_output=True,check=True)
+    assert "ERR " not in p.stdout,p.stdout
+    batches=[];out=[];draft=[];stat={}
+    for line in p.stdout.splitlines():
+        if line.startswith("T "):out.append(line)
+        if line.startswith("DRAFT "):draft.append(line)
+        if line.startswith("STAT "):stat=dict(kv.split("=",1) for kv in line.split()[1:])
+        if line.startswith("DONE "):
+            batches.append((out,draft,stat,line.split()));out=[];draft=[];stat={}
+    assert len(batches)==len(frames),p.stdout
+    for (length,reuse),(out,draft,stat,done) in zip(frames,batches):
+        assert int(done[2])==length and int(done[8])==reuse,done
+        assert int(stat["mtp_prefill_rows"])<=length-reuse,stat
+        if int(done[1]):assert out and draft,(out,draft,done)
+    def outputs(i):return batches[i][:2]
+    for offset in range(0,15,3):
+        assert outputs(offset)==outputs(offset+1)==outputs(offset+2),(frames[offset],batches[offset:offset+3])
+    assert outputs(16)==outputs(18)==outputs(20),batches[15:21]
+    assert outputs(21)==outputs(22)==outputs(23),batches[21:]
+    assert [int(batches[12+i][2]["mtp_prefill_rows"]) for i in range(3)]==[1025,513,513],batches[12:15]
+    expected_pipe=int(args[args.index("--gpus")+1]=="0,1")
+    assert bool(int(batches[14][2]["mtp_prefill_pipeline"]))==bool(expected_pipe),batches[14]
+    print("MTP prefill: exact proposals and outputs across window boundaries, reuse, and image embeddings")
+
+    # A prefix cancelled before the retained window must not be used by a later MTP request.
+    with subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1) as proc:
+        def send(s):proc.stdin.write(s+"\n");proc.stdin.flush()
+        try:
+            assert any(line.startswith("READY ") for line in proc.stdout)
+            send("GEN 12 "+csv(ids(4096)))
+            assert any(line.startswith("PP ") for line in proc.stdout)
+            send("STOP")
+            for line in proc.stdout:
+                if line.startswith("PP "):assert int(line.split()[1])<=640,line
+                if line.startswith("DONE "):
+                    assert line.split()[5]=="cancel",line
+                    break
+            send("GEN 12 "+csv(ids(640)))
+            actual=next(line.split() for line in proc.stdout if line.startswith("DONE "))
+            assert int(actual[8])==0 and actual[5]=="limit",actual
+        finally:
+            send("QUIT");proc.wait(timeout=10)
+    print("MTP prefill: cancelled prompt was not reused")
+
+
 def check(exe: Path, second_gpu=False):
     with tempfile.TemporaryDirectory() as d:
         folder=Path(d)
@@ -152,6 +221,7 @@ def check(exe: Path, second_gpu=False):
                 if expected_text is None: expected_text=texts
                 else: assert texts==expected_text, (texts,expected_text)
             print(kv,"target-only, embedded and external MTP greedy and sampled sequences match in eight requests")
+            check_mtp_prefill(args,folder)
 
 
         eos_file=folder/"with-eos.gguf"

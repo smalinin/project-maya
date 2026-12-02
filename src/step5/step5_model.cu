@@ -385,7 +385,9 @@ struct Model::Impl {
     std::unique_ptr<CpuLane> lane;
     std::vector<float> hhost,prev_h,media;
     std::vector<Work> pending;
-    uint64_t writes=0,swaps=0;
+    uint64_t writes=0,swaps=0,mtp_prefill_rows=0,mtp_prefill_pipeline=0;
+    int mtp_warm_from=0;
+    bool prompt_batch=false;
     int last_commit=0,draft_pos=0,decodes=0;
     float* hidden=nullptr;
 
@@ -538,6 +540,23 @@ struct Model::Impl {
         gpu::activation<<<grid(n),256,0,g.s>>>(gate,up,gate,n,clamp);
         g.mm(c,gate,y,rows);
     }
+    void store_kv(Device& g,LayerState& l,float* k,const float* v,int rows,int pos,const float* freq=nullptr) {
+        const int K=l.l->kv_heads;
+        gpu::rope<<<rows*K,128,0,g.s>>>(k,192,K,l.l->rope,pos,l.l->theta,freq,0);
+        gpu::store_kv<<<rows*K,192,0,g.s>>>(k,l.k.ptr(),pos,l.slots,K,o.q8);
+        gpu::store_kv<<<rows*K,192,0,g.s>>>(v,l.v.ptr(),pos,l.slots,K,o.q8);
+    }
+    void draft_kv(Device& g,LayerState& l,const float* x,int rows,int pos) {
+        const int K=l.l->kv_heads,e=p.embd;
+        auto* normed=g.get("norm",size_t(rows)*e);
+        auto* k=g.get("k",size_t(rows)*K*192);
+        auto* v=g.get("v",size_t(rows)*K*192);
+        norm(g,x,l.fp("attn_norm.weight"),normed,rows,e);
+        g.mm(l.mat("attn_k.weight"),normed,k,rows);
+        g.mm(l.mat("attn_v.weight"),normed,v,rows);
+        if(const auto* knorm=l.fp("attn_k_norm.weight"))norm(g,k,knorm,k,rows*K,192);
+        store_kv(g,l,k,v,rows,pos); // MTP layers always use sliding attention and plain RoPE.
+    }
     void attn(Device& g,LayerState& l,float* x,int rows,int pos) {
         const int H=l.l->heads,K=l.l->kv_heads,e=p.embd;
         auto* normed=g.get("norm",size_t(rows)*e);
@@ -572,9 +591,7 @@ struct Model::Impl {
         const float* freq=nullptr;
         if(!l.l->sliding && p.find("rope_freqs.weight"))freq=g.buffers.at("rope").ptr<float>();
         gpu::rope<<<rows*H,128,0,g.s>>>(q,192,H,l.l->rope,pos,l.l->theta,freq,0);
-        gpu::rope<<<rows*K,128,0,g.s>>>(k,192,K,l.l->rope,pos,l.l->theta,freq,0);
-        gpu::store_kv<<<rows*K,192,0,g.s>>>(k,l.k.ptr(),pos,l.slots,K,o.q8);
-        gpu::store_kv<<<rows*K,192,0,g.s>>>(v,l.v.ptr(),pos,l.slots,K,o.q8);
+        store_kv(g,l,k,v,rows,pos,freq);
         if(!l.l->sliding){
             auto* ix=g.get("ix.input",size_t(rows)*e);
             auto* ik=g.get("ix.key",size_t(rows)*256);
@@ -972,6 +989,14 @@ struct Model::Impl {
         CUDA(cudaPeekAtLastError());
     }
 
+    void gather_draft(Device& g,const float* x,int offset,int rows) {
+        if(!o.drafting){g.sync();return;}
+        // For skipped prompt chunks preserve only the target hidden row that seeds the next chunk.
+        const int skip=first+offset+rows<=mtp_warm_from?rows-1:0;
+        const size_t e=p.embd;
+        g.download(hhost.data()+size_t(offset+skip)*e,x+size_t(skip)*e,size_t(rows-skip)*e*sizeof(float));
+    }
+
     void pipeline(const float* embeddings,int count,int start) {
         const int e=p.embd,ch=o.chunk;
         // Each GPU advances through two chunks in order, which keeps its own KV causal.
@@ -1015,7 +1040,7 @@ struct Model::Impl {
                                 sent[d]=i;
                             }
                             cv.notify_all();
-                        } else {g.sync();hidden=x+size_t(n-1)*e;}
+                        } else {gather_draft(g,x,offset,n);hidden=x+size_t(n-1)*e;}
                     }
                 }catch(...){
                     {std::lock_guard g_lock(lock);failed=true;}
@@ -1030,13 +1055,15 @@ struct Model::Impl {
     }
 
     int prefill_span() const {
-        return o.pipeline&&!o.drafting&&cards.size()>1 ? o.chunk*2 : o.chunk;
+        return o.pipeline&&(!o.drafting||o.mtp_prefill)&&cards.size()>1 ? o.chunk*2 : o.chunk;
     }
-    void forward(const int* tokens,int count,int start,const float* em) {
+    void forward(const int* tokens,int count,int start,const float* em,int prompt_end) {
         if(start<0||count<=0||count>prefill_span()||start>o.context-count)
             throw std::runtime_error("Step-5 forward exceeds context/chunk");
         const int e=p.embd;
         pending.clear();first=start;batch=count;
+        prompt_batch=prompt_end>0;
+        mtp_warm_from=prompt_batch&&o.mtp_prefill?std::max(0,prompt_end-p.window):0;
         for(auto& g:cards){g->routes.clear();g->resident_routes.clear();}
         std::vector<float> embeddings(size_t(count)*e);
         const auto& t=p.get("token_embd.weight");
@@ -1047,15 +1074,17 @@ struct Model::Impl {
                 decode_row(t,tokens[i],embeddings.data()+size_t(i)*e);
             }
         }
+        if(o.drafting) {
+            hhost.resize(size_t(count)*e);
+            if(em)media=embeddings;
+            else media.clear();
+        }
         if(count>o.chunk){
+            if(o.drafting&&prompt_batch)++mtp_prefill_pipeline;
             pipeline(embeddings.data(),count,start);
-            // The final row is retained for prompt logits; proposal batches use the normal path.
+            // Retain the final logit row and the committed target hidden rows for MTP.
             for(auto& g:cards)pending.insert(pending.end(),g->routes.begin(),g->routes.end());
             return;
-        }
-        if(o.drafting) {
-            media.assign(count*size_t(e),0);
-            for(int i=0;i<count;++i)if(tokens[i]<0)std::copy_n(embeddings.data()+size_t(i)*e,e,media.data()+size_t(i)*e);
         }
         auto& a=*cards.front();a.set();
         float* x=a.get("state",size_t(count)*e);
@@ -1070,8 +1099,7 @@ struct Model::Impl {
             layer(g,l,x,count,start);
         }
         hidden=x;
-        auto& h=*cards[headdev];
-        if(o.drafting) { hhost.resize(size_t(count)*e);h.download(hhost.data(),x,hhost.size()*sizeof(float)); }
+        if(o.drafting)gather_draft(*cards[headdev],x,0,count);
         for(auto& g:cards)pending.insert(pending.end(),g->routes.begin(),g->routes.end());
     }
 
@@ -1083,7 +1111,7 @@ struct Model::Impl {
         return logits;
     }
 
-    float* mtp_forward(int head,const int* tokens,const float* h,int rows,int pos,bool sync_media=false) {
+    float* mtp_forward(int head,const int* tokens,const float* h,int rows,int pos,bool sync_media=false,bool kv_only=false) {
         auto& l=layers[p.trunk+head];auto& g=*cards[headdev];g.set();
         const int e=p.embd;
         std::vector<float> embeddings(size_t(rows)*e);
@@ -1101,12 +1129,14 @@ struct Model::Impl {
         g.upload(d,h,size_t(rows)*e*sizeof(float));g.upload(a,embeddings.data(),embeddings.size()*sizeof(float));
         norm(g,d,l.fp("nextn.hnorm.weight"),d,rows,e);
         norm(g,a,l.fp("nextn.enorm.weight"),a,rows,e);
-        for(int i=0;i<rows;++i){
+        if(kv_only)gpu::concat_rows<<<grid(size_t(rows)*2*e),256,0,g.s>>>(a,d,z,rows,e);
+        else for(int i=0;i<rows;++i){
             g.device_copy(z+size_t(i)*2*e,a+size_t(i)*e,e*sizeof(float));
             g.device_copy(z+size_t(i)*2*e+e,d+size_t(i)*e,e*sizeof(float));
         }
         g.mm(l.mat("nextn.eh_proj.weight"),z,x,rows);
-        layer(g,l,x,rows,pos);
+        if(kv_only)draft_kv(g,l,x,rows,pos);
+        else layer(g,l,x,rows,pos);
         g.sync();
         return x;
     }
@@ -1114,15 +1144,24 @@ struct Model::Impl {
         if(!o.drafting||count<=0)return;
         if(start==0){prev_h.assign(p.embd,0);draft_pos=0;}
         if(start!=draft_pos||count>batch||start!=first)throw std::runtime_error("MTP cache does not match the committed prefix");
-        const int skip=0;
-        const int e=p.embd,n=count-skip;
-        std::vector<float> h(size_t(n)*e);
-        if(n){
-            std::copy(prev_h.begin(),prev_h.end(),h.begin());
-            if(n>1)std::copy_n(hhost.data(),size_t(n-1)*e,h.data()+e);
-            for(int head=0;head<p.mtp;++head)mtp_forward(head,tokens,h.data(),n,start,true);
+        const int e=p.embd;
+        const bool kv_only=prompt_batch&&o.mtp_prefill;
+        // Keep the original microbatch sizes at the window boundary and after pipelining.
+        // A short slice could switch quant GEMM to GEMV and change the draft cache numerics.
+        for(int offset=0;offset<count;offset+=o.chunk){
+            const int n=std::min(o.chunk,count-offset),pos=start+offset;
+            const auto* src=hhost.data()+size_t(offset)*e;
+            if(pos+n>mtp_warm_from){
+                std::vector<float> h(size_t(n)*e);
+                std::copy(prev_h.begin(),prev_h.end(),h.begin());
+                if(n>1)std::copy_n(src,size_t(n-1)*e,h.data()+e);
+                // Match the existing QKV graph path for short graph-enabled chunks.
+                for(int head=0;head<p.mtp;++head)mtp_forward(head,tokens+offset,h.data(),n,pos,true,
+                                                          kv_only&&!(o.graphs&&n<=4));
+                if(prompt_batch)mtp_prefill_rows+=n;
+            }
+            prev_h.assign(src+size_t(n-1)*e,src+size_t(n)*e);
         }
-        prev_h.assign(hhost.data()+size_t(count-1)*e,hhost.data()+size_t(count)*e);
         draft_pos=start+count;
     }
     std::vector<int> draft(int token,int pos,int count) {
@@ -1163,6 +1202,7 @@ struct Model::Impl {
             result.miss_bytes+=g->stats.miss_bytes;
         }
         result.bytes=writes;result.swaps=swaps;
+        result.mtp_prefill_rows=mtp_prefill_rows;result.mtp_prefill_pipeline=mtp_prefill_pipeline;
         return result;
     }
     void memory_report() const {
@@ -1226,7 +1266,7 @@ struct Model::Impl {
 
 Model::Model(const Pack& p,const Options& o):p(std::make_unique<Impl>(p,o)){}
 Model::~Model()=default;
-void Model::forward(const int* t,int n,int s,const float* em){p->forward(t,n,s,em);}
+void Model::forward(const int* t,int n,int s,const float* em,int end){p->forward(t,n,s,em,end);}
 std::vector<float> Model::logits(int r){
     if(r<0)r=p->batch-1;
     if(r<0||r>=p->batch)throw std::runtime_error("bad Step-5 logits row");
@@ -1240,7 +1280,8 @@ void Model::commit_routes(int pos){p->commit(pos);}
 void Model::save_profile()const{p->save();}
 Counters Model::counters()const{return p->counters();}
 int Model::prefill_span()const{return p->prefill_span();}
-void Model::request_paths(bool grouped,bool pipeline,bool drafting,bool learn,bool fused,bool indexed,bool graphs,bool gpu_router,MissMode misses) {
+void Model::request_paths(bool grouped,bool pipeline,bool drafting,bool learn,bool fused,bool indexed,bool graphs,bool gpu_router,MissMode misses,bool mtp_prefill) {
+    p->o.mtp_prefill=mtp_prefill;
     p->o.gpu_router=gpu_router;p->o.misses=misses;
     p->o.grouped=grouped;p->o.pipeline=pipeline;p->o.drafting=drafting;p->o.learn=learn;
     p->o.fused_csa=fused;p->o.indexed=indexed;p->o.graphs=graphs;

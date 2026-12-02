@@ -51,6 +51,8 @@ struct Request {
     double temp=0,top_p=1,min_p=0,repeat=1,freq=0,present=0;
     uint64_t seed=0;
     int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1,gpu_router=-1,misses=-1;
+    int mtp_prefill=-1;
+    bool trace_draft=false;
     std::vector<int> tokens;
     std::filesystem::path image_file;
 };
@@ -87,6 +89,8 @@ static Request request(const std::string& line) {
         else if(k=="graphs")r.graphs=integer(v);
         else if(k=="gpu_router")r.gpu_router=integer(v);
         else if(k=="misses")r.misses=int(miss_mode(v));
+        else if(k=="mtp_prefill")r.mtp_prefill=integer(v);
+        else if(k=="trace_draft")r.trace_draft=integer(v)!=0;
         else if(k=="penalty_last_n")r.penalty_n=integer(v);
         else if(k=="penalty_repeat")r.repeat=number();
         else if(k=="penalty_freq")r.freq=number();
@@ -179,7 +183,8 @@ struct Session {
                         r.indexed < 0 ? o.indexed : r.indexed != 0,
                         r.graphs < 0 ? o.graphs : r.graphs != 0,
                         r.gpu_router < 0 ? o.gpu_router : r.gpu_router != 0,
-                        r.misses < 0 ? o.misses : static_cast<MissMode>(r.misses));
+                        r.misses < 0 ? o.misses : static_cast<MissMode>(r.misses),
+                        r.mtp_prefill < 0 ? o.mtp_prefill : r.mtp_prefill != 0);
         const bool adaptive=drafting&&!measuring&&(r.adaptive < 0 ? o.adaptive : r.adaptive != 0);
         AdaptiveDraft policy(drafting?std::min(draft_limit,r.spec-1):0);
         std::array<int,4> lengths{};
@@ -210,7 +215,7 @@ struct Session {
                 actual[i]=-1; std::copy(it->second.begin(),it->second.end(),embedding.data()+size_t(i)*p.embd);
                 past_images[at+i]=it->second;
             }
-            m.forward(actual.data(),count,at,embedding.empty()?nullptr:embedding.data());
+            m.forward(actual.data(),count,at,embedding.empty()?nullptr:embedding.data(),n);
             m.draft_sync(actual.data(),count,at);
             m.commit_routes(at+count);
             history.insert(history.end(),r.tokens.begin()+at,r.tokens.begin()+at+count);
@@ -238,6 +243,8 @@ struct Session {
                      <<" fused_batches="<<now.fused_batches-before.fused_batches
                      <<" indexed_calls="<<now.indexed_calls-before.indexed_calls
                      <<" graph_replays="<<now.graph_replays-before.graph_replays
+                     <<" mtp_prefill_rows="<<now.mtp_prefill_rows-before.mtp_prefill_rows
+                     <<" mtp_prefill_pipeline="<<now.mtp_prefill_pipeline-before.mtp_prefill_pipeline
                      <<" gpu_routed="<<now.gpu_routed-before.gpu_routed
                      <<" miss_cpu_batches="<<now.miss_cpu_batches-before.miss_cpu_batches
                      <<" miss_gpu_batches="<<now.miss_gpu_batches-before.miss_gpu_batches
@@ -266,6 +273,11 @@ struct Session {
             const auto draft_start=Clock::now();
             auto proposals=drafting&&allowed>0&&!stop.load()?m.draft(tok,pos,allowed):std::vector<int>{};
             if(drafting)draft_ms+=ms(draft_start);
+            if(r.trace_draft&&!proposals.empty()){
+                std::cout<<"DRAFT "<<pos;
+                for(int t:proposals)std::cout<<' '<<t;
+                std::cout<<'\n';
+            }
             drafted+=int(proposals.size());
             if(!proposals.empty())++lengths[proposals.size()];
             const int accepted_before=accepted;
@@ -305,7 +317,9 @@ struct Session {
         stats(tg);
         std::cout<<"DONE "<<produced<<' '<<n<<' '<<prefill<<' '<<tg<<' '<<reason
                  <<' '<<accepted<<' '<<drafted<<' '<<reuse<<' '<<gpu<<' '<<(gpu+cpu)<<std::endl;
-        cached_draft=drafting;
+        // A cancelled prefill can stop before the new sliding suffix is complete.
+        // Force a rebuild if the next request wants MTP from this partial prefix.
+        cached_draft=drafting&&history.size()>=size_t(n);
         if(!measuring)try{m.save_profile();}
         catch(const std::exception& e){std::cerr<<"Step-5 profile: "<<e.what()<<'\n';}
         return produced>=8 ? 1000*produced/std::max(tg,.001):0;
@@ -380,7 +394,7 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
     std::cout<<"INFO engine_kind=step5 kv="<<(o.q8?"q8":"f16")<<" mtp="<<int(o.drafting)
              <<" drafting="<<(o.drafting?"mtp":"off")<<" adaptive_mtp="<<int(o.drafting&&o.adaptive)
              <<" fused_csa="<<int(o.fused_csa)<<" indexed_attention="<<int(o.indexed)<<" cuda_graphs="<<int(o.graphs)
-             <<" gpu_router="<<int(o.gpu_router)<<" expert_misses="
+             <<" gpu_router="<<int(o.gpu_router)<<" mtp_prefill="<<int(o.mtp_prefill)<<" expert_misses="
              <<(o.misses==MissMode::automatic?"auto":o.misses==MissMode::gpu?"gpu":"cpu");
     if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp<<" draft_max="<<session.draft_limit;
     std::cout<<'\n';
@@ -440,6 +454,7 @@ int main(int argc,char** argv) {
             else if(a=="--no-learn")opt.learn=false;
             else if(a=="--separate-experts")opt.grouped=false;
             else if(a=="--no-prefill-pipeline")opt.pipeline=false;
+            else if(a=="--no-mtp-prefill-opt")opt.mtp_prefill=false;
             else if(a=="--no-route-overlap")opt.route_overlap=false;
             else if(a=="--adaptive-mtp")opt.adaptive=true;
             else if(a=="--fused-csa")opt.fused_csa=true;

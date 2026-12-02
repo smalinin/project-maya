@@ -52,6 +52,14 @@ __global__ void norm(const float* x, const float* w, const float* b, float* out,
         out[j] = mode ? bf16(v) : v;
     }
 }
+// Concatenate two dense rows without submitting two DMA copies per token.
+__global__ void concat_rows(const float* a,const float* b,float* out,int rows,int dim) {
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x, width=2*size_t(dim);
+    if(i>=size_t(rows)*width)return;
+    const size_t j=i%width, row=i/width;
+    out[i]=j<size_t(dim)?a[row*dim+j]:b[row*dim+j-dim];
+}
+
 __global__ void rope(float* v, int width, int heads, int rot, int start, float theta,
                      const float* factors, int mode) {
     const int i = threadIdx.x, row = blockIdx.x, half = rot/2;

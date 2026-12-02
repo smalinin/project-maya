@@ -10,7 +10,7 @@ struct Options {
     int reserve_mib = 1024;
     bool q8 = false, drafting = false, dry_run = false, learn = true, grouped = true, pipeline = true, route_overlap = true;
     bool adaptive = false, fused_csa = false, indexed = false, graphs = false;
-    bool gpu_router = false;
+    bool gpu_router = false, mtp_prefill = true;
     MissMode misses = MissMode::automatic;
     std::vector<int> gpus;
     std::filesystem::path profile;
@@ -18,13 +18,14 @@ struct Options {
 struct Counters {
     uint64_t gpu = 0, cpu = 0, bytes = 0, swaps = 0;
     uint64_t fused_batches = 0, indexed_calls = 0, graph_replays = 0;
+    uint64_t mtp_prefill_rows = 0, mtp_prefill_pipeline = 0;
     uint64_t gpu_routed = 0, miss_cpu_batches = 0, miss_gpu_batches = 0, miss_gpu_rows = 0, miss_bytes = 0;
 };
 class Model {
 public:
     Model(const Pack&, const Options&);
     ~Model();
-    void forward(const int* tokens, int count, int start, const float* image_embeddings = nullptr);
+    void forward(const int* tokens, int count, int start, const float* image_embeddings = nullptr, int prompt_end = 0);
     // Logits for the last forward row, or for a specific row of its batch.
     std::vector<float> logits(int row = -1);
     // Seed a draft from committed trunk hidden states and the corresponding shifted tokens.
@@ -35,7 +36,7 @@ public:
     Counters counters() const;
     int cuda_device() const;
     int prefill_span() const;
-    void request_paths(bool grouped, bool pipeline, bool drafting, bool learn, bool fused, bool indexed, bool graphs, bool gpu_router, MissMode misses);
+    void request_paths(bool grouped, bool pipeline, bool drafting, bool learn, bool fused, bool indexed, bool graphs, bool gpu_router, MissMode misses, bool mtp_prefill);
     void memory_report() const;
 private:
     struct Impl;

@@ -144,7 +144,7 @@ def setup(api, a, prev):
         command+=["--expert-misses","auto"]
     if mode!="off" and "--draft" not in command:
         command+=["--draft","3"]
-    command += [flag for flag in ("--separate-experts", "--no-prefill-pipeline", "--no-route-overlap", "--no-learn",
+    command += [flag for flag in ("--separate-experts", "--no-prefill-pipeline", "--no-mtp-prefill-opt", "--no-route-overlap", "--no-learn",
                                           "--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router") if flag in args]
     api.keep_args(args,command,("--profile",))
     if "--chunk" not in command:

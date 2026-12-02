@@ -91,7 +91,7 @@ class Step5(unittest.TestCase):
                      "drafter": draft, "vision": projector}
             args = SimpleNamespace(yes=False, model_dir=d, port=None, no_vision=False,
                                    env=[], host=None, api_key=None, drafting=None, kv=None)
-            experimental = ["--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
+            experimental = ["--adaptive-mtp", "--no-mtp-prefill-opt", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
             old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
                    "installer": {"model_dir": d, "draft_source": "external"}}
