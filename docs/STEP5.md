@@ -34,6 +34,7 @@ hardware, so its result can differ from a long live workload.
 | --expert-batch-profile FILE | `expert-hot.mtp-batches.bin` with MTP and an expert profile | Learn and use a separate profile of distinct experts in MTP verification batches. |
 | --no-expert-batch-profile | | Use token visits alone for placement, even if a batch profile path is supplied. |
 | --expert-batch-gpu ID | all mixed GPUs | Restrict batch ranking and learning to one selected, CUDA-visible GPU ID. |
+| --expert-stage-cache-mib N | 128 | Maximum VRAM in MiB per partially resident GPU for reusing streamed experts during MTP decode. Set to `0` to disable. |
 | --no-learn | | Keep initial expert placement without updating the profile |
 | --no-prefill-pipeline | | Process one prompt microbatch at a time across the devices |
 | --no-mtp-prefill-opt | | Restore full MTP prefill and disable the prompt pipeline while MTP is active |
@@ -102,13 +103,22 @@ and `misses=cpu|gpu|auto` per GEN request. The default `--expert-misses auto` pr
 staging buffer. Starting with `--expert-misses cpu` omits it. The STAT counters report actual
 GPU-routed layers and CPU or GPU miss batches, in addition to kernel use, graph replays and draft-width changes.
 
-The experimental staging cache reserves up to `--stage-cache-test-mib 128` MiB per partially resident GPU
-at startup, without reducing resident expert slots. A GPU without suitable staging or sufficient spare memory
-keeps the original path. Provisioning is off by default. In a provisioned process, `stage_cache=1` on a local
-GEN request enables LRU reuse of experts already sent to the GPU during MTP generation. Each request starts
-with an empty cache. Prefill, CPU misses, and generation without MTP bypass it. Maya setup and the HTTP server
-do not enable the experiment. STAT exposes hits, fills and saved bytes. `freeze_experts=1` disables profile
-updates for an isolated comparison request.
+### Streamed expert cache
+
+Step-5 uses a budget of 128 MiB per partially resident GPU by default when MTP is enabled. To override
+it, pass `--expert-stage-cache-mib N` to setup or add `"--expert-stage-cache-mib", "N"` to the profile's
+`args`. Set `N` to `0` to disable it. Setup preserves an explicit setting when reconfiguring that model.
+The cache does not reduce resident expert slots. A GPU without suitable staging or enough spare memory
+keeps the original path.
+
+With MTP enabled, normal HTTP requests reuse recently streamed weights without any extra request option.
+Each request starts with an empty LRU cache. Prefill, CPU misses, and generation without MTP bypass it.
+`GET /metrics` reports the requested budget, actual allocated bytes and number of participating GPUs under
+`engine`. Hits, fills and saved bytes appear under `tiers.now` during or after a request.
+
+For local protocol comparisons, `stage_cache=0|1` overrides the launch default. The older
+`--stage-cache-test-mib` flag only provisions the cache without enabling it by default. `freeze_experts=1`
+disables profile updates for an isolated comparison request.
 
 ## Checks
 

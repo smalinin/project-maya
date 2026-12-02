@@ -39,6 +39,9 @@ def link(api, models, chosen):
 def setup(api, a, prev):
     if getattr(a,"backend",None) in ("hip","metal"):
         api.fail("the Step-5 runtime requires NVIDIA CUDA")
+    stage_cache = getattr(a,"expert_stage_cache_mib",None)
+    if stage_cache is not None and not 0 <= stage_cache <= 1024:
+        api.fail("the Step-5 expert staging cache must be 0..1024 MiB")
     models = api.setup_models_dir(a,prev)
     inst = prev.get("installer") or {}
     if a.model_dir:
@@ -139,7 +142,9 @@ def setup(api, a, prev):
         api.set_arg(command,"--drafting","auto")
     if active_drafter:
         command+=["--drafter",str(active_drafter)]
-    api.keep_args(args,command,("--chunk","--cpu-threads","--reserve-mib","--draft","--expert-misses"))
+    api.keep_args(args,command,("--chunk","--cpu-threads","--reserve-mib","--draft","--expert-misses","--expert-stage-cache-mib"))
+    if stage_cache is not None:
+        api.set_arg(command,"--expert-stage-cache-mib",str(stage_cache))
     if "--expert-misses" not in command:
         command+=["--expert-misses","auto"]
     if mode!="off" and "--draft" not in command:

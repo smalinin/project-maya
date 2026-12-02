@@ -1281,6 +1281,8 @@ struct Model::Impl {
         return result;
     }
     void memory_report() const {
+        uint64_t stage_cache_bytes=0;
+        int stage_cache_gpus=0;
         for(size_t d=0;d<cards.size();++d){
             auto& g=*cards[d];g.set();
             size_t free,total;CUDA(cudaMemGetInfo(&free,&total));
@@ -1298,9 +1300,12 @@ struct Model::Impl {
             std::cout<<"VRAM dev="<<g.id<<" pci="<<pci<<" total="<<total<<" free="<<free
                 <<" layers="<<first<<'-'<<last<<" weights="<<weights<<" kv="<<kv<<" pool="<<pool<<" slots="<<slots
                 <<" experts_cpu="<<missing<<" drafter="<<drafter<<'\n';
-            if(g.stage_cache_index.slots())
+            if(g.stage_cache_index.slots()){
                 std::cout<<"STAGE_CACHE "<<g.id<<' '<<g.stage_cache.size<<' '<<g.stage_cache_index.slots()<<'\n';
+                stage_cache_bytes+=g.stage_cache.size;++stage_cache_gpus;
+            }
         }
+        std::cout<<"INFO expert_stage_cache_bytes="<<stage_cache_bytes<<" expert_stage_cache_gpus="<<stage_cache_gpus<<'\n';
     }
 
     void begin_stage_cache(bool enabled) {

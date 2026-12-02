@@ -14265,6 +14265,9 @@ def main() -> int:
                          "otherwise), on = draft with it, off = without it - both skip the measuring.  Hy4-Flash's "
                          "sizes: on = the MTP block where it fits in the VRAM, else the size's DFly2 drafter; mtp / "
                          "dfly2 = that one alone (another model: the same as on)")
+    ap.add_argument("--expert-stage-cache-mib", type=int, metavar="N",
+                    help="Step-5 only: VRAM budget per partially resident GPU for reusing streamed experts "
+                         "during MTP generation (default 128 MiB, 0 disables it; setup keeps a previous setting)")
     ap.add_argument("--fast-drafting", choices=["on", "off"],
                     help="Hy4-Flash's sizes on a small card (a setup setting, kept in the config): where the DFly2 "
                          "drafter has no room beside the cache's F16 rows at the context chosen, on keeps that context "

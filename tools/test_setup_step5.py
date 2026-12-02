@@ -93,7 +93,8 @@ class Step5(unittest.TestCase):
                                    env=[], host=None, api_key=None, drafting=None, kv=None)
             experimental = ["--adaptive-mtp", "--no-expert-batch-profile", "--no-mtp-prefill-opt", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
             old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu",
-                                         "--expert-batch-profile", "expert-batches.bin", "--expert-batch-gpu", "1", *experimental],
+                                         "--expert-batch-profile", "expert-batches.bin", "--expert-batch-gpu", "1",
+                                         "--expert-stage-cache-mib", "128", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
                    "installer": {"model_dir": d, "draft_source": "external"}}
             with ExitStack() as stack:
@@ -129,6 +130,14 @@ class Step5(unittest.TestCase):
                         self.assertEqual(models.flag(flags,"--draft"),None if mode=="off" else "3")
                         self.assertNotIn("--adaptive-mtp",flags)
                         self.assertNotIn("--no-expert-batch-profile",flags)
+                        self.assertNotIn("--expert-stage-cache-mib",flags)
+                args.drafting=None
+                for size in (0,256):
+                    with self.subTest(stage_cache_mib=size):
+                        args.expert_stage_cache_mib=size
+                        updated=json.loads(setup_local.setup(maya,args,old).read_text())
+                        self.assertEqual(updated["args"].count("--expert-stage-cache-mib"),1)
+                        self.assertEqual(models.flag(updated["args"],"--expert-stage-cache-mib"),str(size))
             self.assertEqual(cfg["exe"],str(binary))
             self.assertEqual(cfg["port"],8092)
             self.assertEqual(cfg["gpu"],[2,3])
@@ -140,6 +149,7 @@ class Step5(unittest.TestCase):
             self.assertEqual(models.flag(cfg["args"],"--draft"),"2")
             self.assertEqual(models.flag(cfg["args"],"--expert-batch-profile"),"expert-batches.bin")
             self.assertEqual(models.flag(cfg["args"],"--expert-batch-gpu"),"1")
+            self.assertEqual(models.flag(cfg["args"],"--expert-stage-cache-mib"),"128")
             self.assertTrue(cfg["vision"]["step5_layout"])
             self.assertTrue(cfg["vision"]["gpu"])
             self.assertTrue(cfg["vision"]["resident"])

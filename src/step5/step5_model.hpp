@@ -12,7 +12,8 @@ struct Options {
     bool adaptive = false, fused_csa = false, indexed = false, graphs = false;
     bool gpu_router = false, mtp_prefill = true;
     MissMode misses = MissMode::automatic;
-    int stage_cache_mib = 0;
+    int stage_cache_mib = 128;
+    bool stage_cache_default = true;
     std::vector<int> gpus;
     std::filesystem::path profile, batch_profile;
     int batch_profile_gpu = -1;
