@@ -53,6 +53,7 @@ struct Request {
     int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1,gpu_router=-1,misses=-1;
     int mtp_prefill=-1;
     bool trace_draft=false;
+    bool stage_cache=false,freeze_experts=false;
     std::vector<int> tokens;
     std::filesystem::path image_file;
 };
@@ -91,6 +92,8 @@ static Request request(const std::string& line) {
         else if(k=="misses")r.misses=int(miss_mode(v));
         else if(k=="mtp_prefill")r.mtp_prefill=integer(v);
         else if(k=="trace_draft")r.trace_draft=integer(v)!=0;
+        else if(k=="stage_cache")r.stage_cache=integer(v)!=0;
+        else if(k=="freeze_experts")r.freeze_experts=integer(v)!=0;
         else if(k=="penalty_last_n")r.penalty_n=integer(v);
         else if(k=="penalty_repeat")r.repeat=number();
         else if(k=="penalty_freq")r.freq=number();
@@ -178,13 +181,14 @@ struct Session {
         const bool drafting=o.drafting&&draft_limit>0&&r.spec>1;
         if(drafting&&!cached_draft)reset();
         m.request_paths(r.grouped < 0 ? o.grouped : r.grouped != 0,
-                        r.pipeline < 0 ? o.pipeline : r.pipeline != 0,drafting,o.learn&&!measuring,
+                        r.pipeline < 0 ? o.pipeline : r.pipeline != 0,drafting,o.learn&&!measuring&&!r.freeze_experts,
                         r.fused < 0 ? o.fused_csa : r.fused != 0,
                         r.indexed < 0 ? o.indexed : r.indexed != 0,
                         r.graphs < 0 ? o.graphs : r.graphs != 0,
                         r.gpu_router < 0 ? o.gpu_router : r.gpu_router != 0,
                         r.misses < 0 ? o.misses : static_cast<MissMode>(r.misses),
                         r.mtp_prefill < 0 ? o.mtp_prefill : r.mtp_prefill != 0);
+        m.begin_stage_cache(r.stage_cache);
         const bool adaptive=drafting&&!measuring&&(r.adaptive < 0 ? o.adaptive : r.adaptive != 0);
         AdaptiveDraft policy(drafting?std::min(draft_limit,r.spec-1):0);
         std::array<int,4> lengths{};
@@ -250,6 +254,13 @@ struct Session {
                      <<" miss_gpu_batches="<<now.miss_gpu_batches-before.miss_gpu_batches
                      <<" miss_gpu_rows="<<now.miss_gpu_rows-before.miss_gpu_rows
                      <<" miss_gib="<<double(now.miss_bytes-before.miss_bytes)/(1ull<<30)
+                     <<" stage_cache_hits="<<now.stage_cache_hits-old.stage_cache_hits
+                     <<" stage_cache_fills="<<now.stage_cache_fills-old.stage_cache_fills
+                     <<" stage_cache_saved="<<now.stage_cache_saved-old.stage_cache_saved
+                     <<" stage_cache_prefill="<<old.stage_cache_hits-before.stage_cache_hits+old.stage_cache_fills-before.stage_cache_fills
+                     <<" tg_h2d_bytes="<<now.miss_bytes-old.miss_bytes
+                     <<" tg_miss_cpu="<<now.miss_cpu_batches-old.miss_cpu_batches
+                     <<" tg_miss_gpu="<<now.miss_gpu_batches-old.miss_gpu_batches
                      <<" draft_len1="<<lengths[1]<<" draft_len2="<<lengths[2]<<" draft_len3="<<lengths[3]<<std::endl;
         };
         int stat_after=16;
@@ -467,6 +478,10 @@ int main(int argc,char** argv) {
             else if(a=="--cuda-graphs")opt.graphs=true;
             else if(a=="--gpu-router")opt.gpu_router=true;
             else if(a=="--expert-misses")opt.misses=step5::miss_mode(next());
+            else if(a=="--stage-cache-test-mib"){
+                opt.stage_cache_mib=step5::integer(next());
+                if(opt.stage_cache_mib<0||opt.stage_cache_mib>1024)throw std::runtime_error("--stage-cache-test-mib must be 0..1024");
+            }
             else if(a=="--mtp")drafting=Drafting::fixed;
             else if(a=="--draft")draft=step5::integer(next());
             else if(a=="--calibrate-ids")calibrate=next();

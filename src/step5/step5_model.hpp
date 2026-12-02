@@ -12,6 +12,7 @@ struct Options {
     bool adaptive = false, fused_csa = false, indexed = false, graphs = false;
     bool gpu_router = false, mtp_prefill = true;
     MissMode misses = MissMode::automatic;
+    int stage_cache_mib = 0;
     std::vector<int> gpus;
     std::filesystem::path profile, batch_profile;
     int batch_profile_gpu = -1;
@@ -21,6 +22,7 @@ struct Counters {
     uint64_t fused_batches = 0, indexed_calls = 0, graph_replays = 0;
     uint64_t mtp_prefill_rows = 0, mtp_prefill_pipeline = 0;
     uint64_t gpu_routed = 0, miss_cpu_batches = 0, miss_gpu_batches = 0, miss_gpu_rows = 0, miss_bytes = 0;
+    uint64_t stage_cache_hits = 0, stage_cache_fills = 0, stage_cache_saved = 0;
 };
 class Model {
 public:
@@ -39,6 +41,7 @@ public:
     int prefill_span() const;
     void request_paths(bool grouped, bool pipeline, bool drafting, bool learn, bool fused, bool indexed, bool graphs, bool gpu_router, MissMode misses, bool mtp_prefill);
     void memory_report() const;
+    void begin_stage_cache(bool enabled);
 private:
     struct Impl;
     std::unique_ptr<Impl> p;

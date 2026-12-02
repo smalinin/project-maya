@@ -102,10 +102,19 @@ and `misses=cpu|gpu|auto` per GEN request. The default `--expert-misses auto` pr
 staging buffer. Starting with `--expert-misses cpu` omits it. The STAT counters report actual
 GPU-routed layers and CPU or GPU miss batches, in addition to kernel use, graph replays and draft-width changes.
 
+The experimental staging cache reserves up to `--stage-cache-test-mib 128` MiB per partially resident GPU
+at startup, without reducing resident expert slots. A GPU without suitable staging or sufficient spare memory
+keeps the original path. Provisioning is off by default. In a provisioned process, `stage_cache=1` on a local
+GEN request enables LRU reuse of experts already sent to the GPU during MTP generation. Each request starts
+with an empty cache. Prefill, CPU misses, and generation without MTP bypass it. Maya setup and the HTTP server
+do not enable the experiment. STAT exposes hits, fills and saved bytes. `freeze_experts=1` disables profile
+updates for an isolated comparison request.
+
 ## Checks
 
 - tools/step5/check_synthetic.py compares the synthetic CUDA forward against NumPy and checks F16/Q8_0, two GPUs, MTP and prompt replacement. It uses the GGUF Python writer and NumPy.
 - step5_csa_test checks stable region selection, four provider groups, compression, and resident expert selection and grouping on CUDA.
 - step5_misses_test checks the CPU/GPU miss policy and the reuse threshold.
+- step5_stage_cache_test checks cache keys, hits, resets and LRU eviction.
 - step5_plan_test checks contiguous six-device placement on the host.
 - tools.test_setup_step5 checks local links, native engine selection and profile settings.
