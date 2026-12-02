@@ -31,6 +31,8 @@ hardware, so its result can differ from a long live workload.
 | --cpu-threads N | half the logical CPUs | CPU expert workers |
 | --reserve-mib N | 1024 | Per GPU reserve beyond the planned buffers |
 | --profile FILE | pack/expert-hot.bin | Expert counts for initial residency and future runs |
+| --expert-batch-profile FILE | off | Learn and use a separate profile of distinct experts in MTP verification batches. |
+| --expert-batch-gpu ID | all mixed GPUs | Restrict batch ranking and learning to one selected, CUDA-visible GPU ID. |
 | --no-learn | | Keep initial expert placement without updating the profile |
 | --no-prefill-pipeline | | Process one prompt microbatch at a time across the devices |
 | --no-mtp-prefill-opt | | Restore full MTP prefill and disable the prompt pipeline while MTP is active |
@@ -49,6 +51,15 @@ The CUDA engine maps quantized weights in place, reserves cache/working memory, 
 The image encoder uses the Step3VL patch and overview markers and sends its F32 embeddings to the Step-5 engine. Setup defaults to the CPU encoder so the text model can keep more experts in GPU memory. The CUDA vision build supports both local projectors, BF16 and Q8_0. To keep the projector on the first selected GPU, set `"gpu": true` and `"resident": true` in the profile's vision section. It warms up before the text model plans its use of the remaining VRAM. The text engine handles causal position numbering for the embedding rows.
 
 The GGUF advertises a 1M context. Treat that as a model metadata limit. Use the memory preflight before raising context. The first path is CUDA on Ampere/Ada with one conversation and layer splitting. Context shifting, tensor parallel and HIP are not part of this port's first pass.
+
+## MTP expert placement
+
+`--expert-batch-profile FILE` is opt-in. It leaves GPU layer splits and per-layer resident quotas
+unchanged. At the next startup it ranks experts in partially resident layers using an equal mix
+of normalized lifetime token visits and normalized verification batch counts. A batch counts each
+expert once even when several rows use it, including rows the target later rejects. Prefill is not
+counted. Missing or incompatible batch profiles leave the original visit ranking in place.
+`--no-learn` loads both profiles without changing them. Use a separate file from `--profile`.
 
 ## Experimental paths
 

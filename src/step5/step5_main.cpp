@@ -451,6 +451,8 @@ int main(int argc,char** argv) {
             else if(a=="--gpus")opt.gpus=step5::ids(next());
             else if(a=="--layer-split"){if(next()!="auto")throw std::runtime_error("Step-5 uses automatic layer split");}
             else if(a=="--profile")opt.profile=next();
+            else if(a=="--expert-batch-profile")opt.batch_profile=next();
+            else if(a=="--expert-batch-gpu")opt.batch_profile_gpu=step5::integer(next());
             else if(a=="--no-learn")opt.learn=false;
             else if(a=="--separate-experts")opt.grouped=false;
             else if(a=="--no-prefill-pipeline")opt.pipeline=false;

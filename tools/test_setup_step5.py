@@ -92,7 +92,8 @@ class Step5(unittest.TestCase):
             args = SimpleNamespace(yes=False, model_dir=d, port=None, no_vision=False,
                                    env=[], host=None, api_key=None, drafting=None, kv=None)
             experimental = ["--adaptive-mtp", "--no-mtp-prefill-opt", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
-            old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu", *experimental],
+            old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu",
+                                         "--expert-batch-profile", "expert-batches.bin", "--expert-batch-gpu", "1", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
                    "installer": {"model_dir": d, "draft_source": "external"}}
             with ExitStack() as stack:
@@ -136,6 +137,8 @@ class Step5(unittest.TestCase):
             self.assertTrue(set(experimental).issubset(cfg["args"]))
             self.assertEqual(models.flag(cfg["args"],"--expert-misses"),"cpu")
             self.assertEqual(models.flag(cfg["args"],"--draft"),"2")
+            self.assertEqual(models.flag(cfg["args"],"--expert-batch-profile"),"expert-batches.bin")
+            self.assertEqual(models.flag(cfg["args"],"--expert-batch-gpu"),"1")
             self.assertTrue(cfg["vision"]["step5_layout"])
             self.assertTrue(cfg["vision"]["gpu"])
             self.assertTrue(cfg["vision"]["resident"])

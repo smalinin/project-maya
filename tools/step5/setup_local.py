@@ -146,7 +146,7 @@ def setup(api, a, prev):
         command+=["--draft","3"]
     command += [flag for flag in ("--separate-experts", "--no-prefill-pipeline", "--no-mtp-prefill-opt", "--no-route-overlap", "--no-learn",
                                           "--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router") if flag in args]
-    api.keep_args(args,command,("--profile",))
+    api.keep_args(args,command,("--profile","--expert-batch-profile","--expert-batch-gpu"))
     if "--chunk" not in command:
         command+=["--chunk","128"]
     ids=[g["index"] for g in pc["gpus"]]

@@ -13,7 +13,8 @@ struct Options {
     bool gpu_router = false, mtp_prefill = true;
     MissMode misses = MissMode::automatic;
     std::vector<int> gpus;
-    std::filesystem::path profile;
+    std::filesystem::path profile, batch_profile;
+    int batch_profile_gpu = -1;
 };
 struct Counters {
     uint64_t gpu = 0, cpu = 0, bytes = 0, swaps = 0;

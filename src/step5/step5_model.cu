@@ -1,4 +1,5 @@
 #include "step5_model.hpp"
+#include "step5_expert_rank.hpp"
 #include "step5_fast.cuh"
 #include "step5_route.cuh"
 #include "ds4_iq.cuh"
@@ -250,7 +251,8 @@ struct LayerState {
     Buffer dense, k, v, kz, summary, pool, device_slots;
     std::map<std::string,Mat> mats;
     std::vector<int> by_expert, resident;
-    std::vector<uint64_t> visits;
+    std::vector<uint64_t> visits, batch_visits;
+    bool batch_rank=false;
     std::vector<float> recent;
     size_t expert_bytes=0;
     const Tensor* we[3]{};
@@ -291,8 +293,8 @@ struct LayerState {
                 we[i]=l->get(i==0?"ffn_gate_exps.weight":i==1?"ffn_up_exps.weight":"ffn_down_exps.weight");
                 expert_bytes+=we[i]->bytes/pack.experts;
             }
-            std::vector<int> order(pack.experts);std::iota(order.begin(),order.end(),0);
-            std::stable_sort(order.begin(),order.end(),[&](int a,int b){return visits[a]>visits[b];});
+            const auto order=resident_experts(visits,batch_rank?std::span<const uint64_t>(batch_visits):
+                                               std::span<const uint64_t>{},keep);
             by_expert.assign(pack.experts,-1);resident.assign(keep,-1);
             pool.use(size_t(keep)*expert_bytes);
             for(int i=0;i<keep;++i)load_expert(g,order[i],i);
@@ -387,7 +389,7 @@ struct Model::Impl {
     std::vector<Work> pending;
     uint64_t writes=0,swaps=0,mtp_prefill_rows=0,mtp_prefill_pipeline=0;
     int mtp_warm_from=0;
-    bool prompt_batch=false;
+    bool prompt_batch=false,batch_profile_dirty=false;
     int last_commit=0,draft_pos=0,decodes=0;
     float* hidden=nullptr;
 
@@ -397,6 +399,14 @@ struct Model::Impl {
         if(o.drafting&&!p.has_mtp)throw std::runtime_error("drafting requires all three MTP blocks");
         int all=0; CUDA(cudaGetDeviceCount(&all));
         if(o.gpus.empty())for(int i=0;i<all;++i)o.gpus.push_back(i);
+        if(o.batch_profile_gpu < -1 || (o.batch_profile_gpu>=0 &&
+           (o.batch_profile.empty()||std::find(o.gpus.begin(),o.gpus.end(),o.batch_profile_gpu)==o.gpus.end())))
+            throw std::runtime_error("--expert-batch-gpu needs a batch profile and a selected CUDA device");
+        if(!o.profile.empty()&&!o.batch_profile.empty()&&
+           (std::filesystem::weakly_canonical(o.profile)==std::filesystem::weakly_canonical(o.batch_profile)||
+            (std::filesystem::exists(o.profile)&&std::filesystem::exists(o.batch_profile)&&
+             std::filesystem::equivalent(o.profile,o.batch_profile))))
+            throw std::runtime_error("the Step-5 batch profile must be separate from the visit profile");
         std::set<int> unique;
         std::vector<DeviceRoom> rooms;
         std::vector<LayerCost> costs;
@@ -472,9 +482,15 @@ struct Model::Impl {
         layers.resize(n);
         for(int i=0;i<n;++i){
             auto& l=layers[i];l.id=i;l.l=&p.layers[i];l.device=i<p.trunk?plan[i].device:headdev;
-            if(l.l->moe){l.visits.assign(p.experts,0);l.recent.assign(p.experts,0);}
+            if(l.l->moe){
+                l.visits.assign(p.experts,0);l.recent.assign(p.experts,0);
+                if(!o.batch_profile.empty())l.batch_visits.assign(p.experts,0);
+                l.batch_rank=o.drafting&&!o.batch_profile.empty()&&i<p.trunk&&plan[i].residents<p.experts&&
+                    (o.batch_profile_gpu<0||o.gpus[l.device]==o.batch_profile_gpu);
+            }
         }
-        load_profile();
+        load_profile(o.profile, kVisitProfile, &LayerState::visits, "expert profile");
+        load_profile(o.batch_profile, kBatchProfile, &LayerState::batch_visits, "expert batch profile");
         for(int i=0;i<n;++i){
             auto& l=layers[i];auto& g=*cards[l.device];g.set();
             l.load(g,p,i<p.trunk?plan[i].residents:0,o.context,o.chunk,o.q8);
@@ -499,35 +515,44 @@ struct Model::Impl {
         }
     }
 
-    void load_profile() {
-        if(o.profile.empty())return;
-        std::ifstream in(o.profile,std::ios::binary);
+    static constexpr uint64_t kVisitProfile=0x315046584535ull;
+    static constexpr uint64_t kBatchProfile=0x3148435441423553ull;  // S5BATCH1
+    using Counts=std::vector<uint64_t> LayerState::*;
+    void load_profile(const std::filesystem::path& file,uint64_t magic,Counts member,const char* name) {
+        if(file.empty())return;
+        std::ifstream in(file,std::ios::binary);
         uint64_t header[4]{};
-        if(!in.read(reinterpret_cast<char*>(header),sizeof(header)) || header[0]!=0x315046584535ull ||
-           header[1]!=profile_id || header[2]!=uint64_t(p.trunk) || header[3]!=uint64_t(p.experts))return;
-        std::vector<uint64_t> counts;
-        for(auto& l:layers)if(l.l->moe){
-            counts.resize(p.experts);
-            if(!in.read(reinterpret_cast<char*>(counts.data()),counts.size()*sizeof(uint64_t))){
-                for(auto& x:layers)std::fill(x.visits.begin(),x.visits.end(),0);
-                return;
-            }
-            l.visits=counts;
+        if(!in.read(reinterpret_cast<char*>(header),sizeof(header))||header[0]!=magic||
+           header[1]!=profile_id||header[2]!=uint64_t(p.trunk)||header[3]!=uint64_t(p.experts))return;
+        std::vector<std::vector<uint64_t>> counts(p.trunk);
+        for(int i=0;i<p.trunk;++i)if(layers[i].l->moe){
+            auto& row=counts[i];row.resize(p.experts);
+            if(!in.read(reinterpret_cast<char*>(row.data()),row.size()*sizeof(uint64_t)))return;
         }
-        std::fprintf(stderr,"INFO Step-5 loaded expert profile %s\n",o.profile.string().c_str());
+        for(int i=0;i<p.trunk;++i)if(layers[i].l->moe)layers[i].*member=std::move(counts[i]);
+        std::fprintf(stderr,"INFO Step-5 loaded %s %s\n",name,file.string().c_str());
     }
-    void save() const {
-        if(o.profile.empty()||!o.learn||layers.empty())return;
-        auto file=o.profile;
+    void write_profile(const std::filesystem::path& file,uint64_t magic,Counts member) const {
         std::filesystem::create_directories(file.parent_path().empty()?".":file.parent_path());
         auto tmp=file;tmp+=".tmp";
         std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
-        uint64_t header[4]{0x315046584535ull,profile_id,uint64_t(p.trunk),uint64_t(p.experts)};
+        uint64_t header[4]{magic,profile_id,uint64_t(p.trunk),uint64_t(p.experts)};
         out.write(reinterpret_cast<const char*>(header),sizeof(header));
-        for(auto& l:layers)if(l.l->moe)out.write(reinterpret_cast<const char*>(l.visits.data()),l.visits.size()*sizeof(uint64_t));
+        for(int i=0;i<p.trunk;++i)if(layers[i].l->moe){
+            const auto& row=layers[i].*member;
+            out.write(reinterpret_cast<const char*>(row.data()),row.size()*sizeof(uint64_t));
+        }
         out.close();
         if(!out)throw std::runtime_error("cannot save Step-5 expert profile");
         std::filesystem::rename(tmp,file);
+    }
+    void save() {
+        if(!o.learn||layers.empty())return;
+        if(!o.profile.empty())write_profile(o.profile,kVisitProfile,&LayerState::visits);
+        if(batch_profile_dirty){
+            write_profile(o.batch_profile,kBatchProfile,&LayerState::batch_visits);
+            batch_profile_dirty=false;
+        }
     }
 
     void norm(Device& g,const float* x,const float* w,float* y,int rows,int d) {
@@ -882,6 +907,8 @@ struct Model::Impl {
         const auto* bias=l.l->get("exp_probs_b.bias");
         std::vector<int> ids(E);
         int missing=0,missing_experts=0;
+        const bool track_batches=l.batch_rank&&o.learn&&o.drafting&&!prompt_batch;
+        if(track_batches)batch_profile_dirty=true;
         for(int i=0;i<rows;++i){
             float* s=score_rows+size_t(i)*E;
             for(int j=0;j<E;++j)s[j]=1.f/(1.f+std::exp(-s[j]));
@@ -900,6 +927,7 @@ struct Model::Impl {
                     ++missing;
                     if(grouped[id].empty())++missing_experts;
                 }else ++g.stats.gpu;
+                if(track_batches&&grouped[id].empty()&&l.batch_visits[id]<UINT64_MAX)++l.batch_visits[id];
                 grouped[id].push_back(r);
             }
         }
