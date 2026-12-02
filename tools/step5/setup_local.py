@@ -134,7 +134,8 @@ def setup(api, a, prev):
     if active_drafter:
         command+=["--drafter",str(active_drafter)]
     api.keep_args(args,command,("--chunk","--cpu-threads","--reserve-mib","--draft"))
-    command += [flag for flag in ("--separate-experts", "--no-prefill-pipeline", "--no-route-overlap", "--no-learn") if flag in args]
+    command += [flag for flag in ("--separate-experts", "--no-prefill-pipeline", "--no-route-overlap", "--no-learn",
+                                          "--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs") if flag in args]
     api.keep_args(args,command,("--profile",))
     if "--chunk" not in command:
         command+=["--chunk","128"]

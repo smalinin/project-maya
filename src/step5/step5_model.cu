@@ -1,5 +1,5 @@
 #include "step5_model.hpp"
-#include "step5_kernels.cuh"
+#include "step5_fast.cuh"
 #include "ds4_iq.cuh"
 #include "ds4_gguf_cpu.hpp"
 #include "mm3_os.hpp"
@@ -80,6 +80,8 @@ struct Device {
     Counters stats;
     cudaEvent_t route_ready=nullptr;
     float* route_host=nullptr;
+    std::map<std::pair<int,uintptr_t>,cudaGraphExec_t> qkv_graphs;
+    bool graph_failed=false;
     explicit Device(int id,size_t staging):id(id) {
         set();
         CUDA(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
@@ -98,6 +100,7 @@ struct Device {
     }
     ~Device(){
         set_noexcept();
+        clear_graphs();
         if(route_host){cudaStreamSynchronize(s);cudaFreeHost(route_host);}
         if(route_ready)cudaEventDestroy(route_ready);
         if(handle)cublasDestroy(handle);
@@ -106,7 +109,46 @@ struct Device {
     void set() const { CUDA(cudaSetDevice(id)); }
     void set_noexcept() const noexcept { cudaSetDevice(id); }
     void sync() { CUDA(cudaStreamSynchronize(s)); }
-    template<class T=float> T* get(const char* key,size_t n) { return buffers[key].use<T>(n); }
+    void clear_graphs() noexcept {
+        if(qkv_graphs.empty())return;
+        cudaStreamSynchronize(s);
+        for(auto [_,exec]:qkv_graphs)cudaGraphExecDestroy(exec);
+        qkv_graphs.clear();
+    }
+    template<class T=float> T* get(const char* key,size_t n) {
+        auto& b=buffers[key];
+        if(n*sizeof(T)>b.size)clear_graphs();
+        return b.use<T>(n);
+    }
+    template<class Fn> void qkv_graph(std::pair<int,uintptr_t> key,const Fn& launch) {
+        if(graph_failed){launch();return;}
+        if(auto it=qkv_graphs.find(key);it!=qkv_graphs.end()){
+            CUDA(cudaGraphLaunch(it->second,s));
+            ++stats.graph_replays;
+            return;
+        }
+        // Capture kernel launches only. Scratch pointers are stable until
+        // a future allocation grows, at which point we invalidate the graphs.
+        if(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal)!=cudaSuccess){
+            (void)cudaGetLastError();graph_failed=true;launch();return;
+        }
+        cudaGraph_t graph=nullptr;
+        try{launch();}
+        catch(...){
+            cudaStreamEndCapture(s,&graph);
+            if(graph)cudaGraphDestroy(graph);
+            throw;
+        }
+        const auto status=cudaStreamEndCapture(s,&graph);
+        cudaGraphExec_t exec=nullptr;
+        const bool ok=status==cudaSuccess && graph &&
+            cudaGraphInstantiate(&exec,graph,0)==cudaSuccess;
+        if(graph)cudaGraphDestroy(graph);
+        if(!ok){(void)cudaGetLastError();graph_failed=true;launch();return;}
+        try{qkv_graphs.emplace(key,exec);}
+        catch(...){cudaGraphExecDestroy(exec);throw;}
+        CUDA(cudaGraphLaunch(exec,s));
+    }
     void upload(void* d,const void* h,size_t n) { CUDA(cudaMemcpyAsync(d,h,n,cudaMemcpyHostToDevice,s)); }
     void download(void* h,const void* d,size_t n) { CUDA(cudaMemcpyAsync(h,d,n,cudaMemcpyDeviceToHost,s));sync(); }
     void device_copy(void* d,const void* src,size_t n) { CUDA(cudaMemcpyAsync(d,src,n,cudaMemcpyDeviceToDevice,s)); }
@@ -463,12 +505,30 @@ struct Model::Impl {
         auto* k=g.get("k",size_t(rows)*K*192);
         auto* v=g.get("v",size_t(rows)*K*192);
         auto* a=g.get("attn",size_t(rows)*H*192);
-        norm(g,x,l.fp("attn_norm.weight"),normed,rows,e);
-        g.mm(l.mat("attn_q.weight"),normed,q,rows);
-        g.mm(l.mat("attn_k.weight"),normed,k,rows);
-        g.mm(l.mat("attn_v.weight"),normed,v,rows);
-        if(auto* w=l.fp("attn_q_norm.weight"))norm(g,q,w,q,rows*H,192);
-        if(auto* w=l.fp("attn_k_norm.weight"))norm(g,k,w,k,rows*K,192);
+        const Mat wq=l.mat("attn_q.weight"),wk=l.mat("attn_k.weight"),wv=l.mat("attn_v.weight");
+        const auto* qnorm=l.fp("attn_q_norm.weight");
+        const auto* knorm=l.fp("attn_k_norm.weight");
+        if(o.graphs&&rows<=4&&wq.t->type==8&&wk.t->type==8&&wv.t->type==8){
+            auto* xq=g.get<int8_t>("qkv.xq",size_t(4)*e);
+            auto* xd=g.get("qkv.xd",size_t(4)*e/32);
+            const iq::MvJob jobs[]{
+                {wq.d,wq.t->row_bytes,8,e,H*192,rows,xq,xd,q,size_t(H)*192},
+                {wk.d,wk.t->row_bytes,8,e,K*192,rows,xq,xd,k,size_t(K)*192},
+                {wv.d,wv.t->row_bytes,8,e,K*192,rows,xq,xd,v,size_t(K)*192}
+            };
+            g.qkv_graph({4*l.id+rows-1,reinterpret_cast<uintptr_t>(x)},[&]{
+                norm(g,x,l.fp("attn_norm.weight"),normed,rows,e);
+                gpu::quant_act<<<dim3(e/32,rows),32,0,g.s>>>(normed,xq,xd,e);
+                if(!iq::mv(jobs,3,g.s))throw std::runtime_error("Step-5 QKV graph projection failed");
+                if(qnorm)norm(g,q,qnorm,q,rows*H,192);
+                if(knorm)norm(g,k,knorm,k,rows*K,192);
+            });
+        }else{
+            norm(g,x,l.fp("attn_norm.weight"),normed,rows,e);
+            g.mm(wq,normed,q,rows);g.mm(wk,normed,k,rows);g.mm(wv,normed,v,rows);
+            if(qnorm)norm(g,q,qnorm,q,rows*H,192);
+            if(knorm)norm(g,k,knorm,k,rows*K,192);
+        }
         const float* freq=nullptr;
         if(!l.l->sliding && p.find("rope_freqs.weight"))freq=g.buffers.at("rope").ptr<float>();
         gpu::rope<<<rows*H,128,0,g.s>>>(q,192,H,l.l->rope,pos,l.l->theta,freq,0);
@@ -500,13 +560,19 @@ struct Model::Impl {
                 for(int s=0;s<rows;s+=8){
                     int b=std::min(8,rows-s),nr=(pos+s+b-1)/8;
                     if(nr<=gpu::budget){attention(g,l,q+size_t(s)*H*192,a+size_t(s)*H*192,nullptr,b,pos+s);continue;}
-                    auto* dots=g.get("ix.dots",size_t(nr)*b*16);
                     auto* scores=g.get("ix.scores",size_t(nr)*b*4);
                     auto* ids=g.get<int>("ix.ids",size_t(b)*4*gpu::selected);
-                    BLAS(cublasGemmEx(g.handle,CUBLAS_OP_T,CUBLAS_OP_N,nr,b*16,256,&one,l.summary.ptr(),
-                        CUDA_R_16F,256,ih+size_t(s)*4096,CUDA_R_16F,256,&zero,dots,CUDA_R_32F,nr,
-                        CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
-                    gpu::reduce_scores<<<grid(size_t(nr)*b*4),256,0,g.s>>>(dots,weights+size_t(s)*16,scores,nr,b,pos+s);
+                    if(o.fused_csa&&rows>=32){
+                        gpu::fused_scores<<<dim3((nr+15)/16,(b+3)/4),128,0,g.s>>>(
+                            ih+size_t(s)*4096,weights+size_t(s)*16,l.summary.ptr<__half>(),scores,nr,b,pos+s);
+                        ++g.stats.fused_batches;
+                    }else{
+                        auto* dots=g.get("ix.dots",size_t(nr)*b*16);
+                        BLAS(cublasGemmEx(g.handle,CUBLAS_OP_T,CUBLAS_OP_N,nr,b*16,256,&one,l.summary.ptr(),
+                            CUDA_R_16F,256,ih+size_t(s)*4096,CUDA_R_16F,256,&zero,dots,CUDA_R_32F,nr,
+                            CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+                        gpu::reduce_scores<<<grid(size_t(nr)*b*4),256,0,g.s>>>(dots,weights+size_t(s)*16,scores,nr,b,pos+s);
+                    }
                     gpu::select_regions<<<b*4,256,0,g.s>>>(scores,ids,nr,pos+s,b);
                     attention(g,l,q+size_t(s)*H*192,a+size_t(s)*H*192,ids,b,pos+s);
                 }
@@ -523,12 +589,22 @@ struct Model::Impl {
     }
     void attention(Device& g,LayerState& l,const float* q,float* out,const int* ids,int rows,int pos) {
         int count=l.l->sliding?std::min(p.window,pos+rows):ids?gpu::selected:pos+rows;
-        int tiles=(count+gpu::tile-1)/gpu::tile;
-        const int heads=l.l->heads;
-        size_t groups=size_t(rows)*heads*tiles;
+        const int heads=l.l->heads,kv=l.l->kv_heads;
+        // The large unselected dense batches keep their old workspace bound.
+        const bool fast=o.indexed&&heads==kv*gpu::indexed_heads&&(ids||l.l->sliding||rows<=8);
+        const int tile=fast?gpu::indexed_tile:gpu::tile,tiles=(count+tile-1)/tile;
+        const size_t groups=size_t(rows)*heads*tiles;
         auto* exp=g.get("attn.partial",groups*192);auto* scale=g.get("attn.stats",groups*2);
-        gpu::attention<<<(groups+3)/4,128,0,g.s>>>(q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,rows,heads,
-                       l.l->kv_heads,l.slots,l.l->sliding?p.window:0,tiles,o.q8);
+        const int window=l.l->sliding?p.window:0;
+        if(fast){
+            const dim3 blocks(kv,tiles,rows);
+            if(o.q8)gpu::indexed_attention<true><<<blocks,128,0,g.s>>>(
+                q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,heads,kv,l.slots,window,tiles);
+            else gpu::indexed_attention<false><<<blocks,128,0,g.s>>>(
+                q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,heads,kv,l.slots,window,tiles);
+            ++g.stats.indexed_calls;
+        }else gpu::attention<<<(groups+3)/4,128,0,g.s>>>(q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,rows,heads,
+                       kv,l.slots,window,tiles,o.q8);
         gpu::attention_merge<<<rows*heads,192,0,g.s>>>(exp,scale,out,tiles);
     }
 
@@ -951,7 +1027,12 @@ struct Model::Impl {
 
     Counters counters() const {
         Counters result;
-        for(auto& g:cards){result.cpu+=g->stats.cpu;result.gpu+=g->stats.gpu;}
+        for(auto& g:cards){
+            result.cpu+=g->stats.cpu;result.gpu+=g->stats.gpu;
+            result.fused_batches+=g->stats.fused_batches;
+            result.indexed_calls+=g->stats.indexed_calls;
+            result.graph_replays+=g->stats.graph_replays;
+        }
         result.bytes=writes;result.swaps=swaps;
         return result;
     }
@@ -1020,8 +1101,9 @@ void Model::commit_routes(int pos){p->commit(pos);}
 void Model::save_profile()const{p->save();}
 Counters Model::counters()const{return p->counters();}
 int Model::prefill_span()const{return p->prefill_span();}
-void Model::request_paths(bool grouped,bool pipeline,bool drafting,bool learn) {
+void Model::request_paths(bool grouped,bool pipeline,bool drafting,bool learn,bool fused,bool indexed,bool graphs) {
     p->o.grouped=grouped;p->o.pipeline=pipeline;p->o.drafting=drafting;p->o.learn=learn;
+    p->o.fused_csa=fused;p->o.indexed=indexed;p->o.graphs=graphs;
 }
 int Model::cuda_device()const{return p->cards[p->headdev]->id;}
 void Model::memory_report()const{p->memory_report();}

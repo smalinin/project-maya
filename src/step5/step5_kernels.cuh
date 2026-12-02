@@ -286,7 +286,7 @@ __global__ void attention(const float* q,const uint8_t* k,const uint8_t* v,const
 __global__ void attention_merge(const float* part,const float* stats,float* out,int tiles) {
     const int c=threadIdx.x,h=blockIdx.x;
     part+=size_t(h)*tiles*192;stats+=size_t(h)*tiles*2;
-    __shared__ float weights[17],sum;
+    __shared__ float weights[33],sum;
     if(!c){
         float m=-CUDART_INF_F;
         for(int i=0;i<tiles;++i)m=fmaxf(m,stats[i*2]);

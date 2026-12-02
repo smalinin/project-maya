@@ -82,7 +82,8 @@ class Step5(unittest.TestCase):
                      "drafter": draft, "vision": projector}
             args = SimpleNamespace(yes=False, model_dir=d, port=None, no_vision=False,
                                    env=[], host=None, api_key=None, drafting=None, kv=None)
-            old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap"],
+            experimental = ["--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs"]
+            old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
                    "installer": {"model_dir": d, "draft_source": "external"}}
             with ExitStack() as stack:
@@ -106,6 +107,7 @@ class Step5(unittest.TestCase):
             self.assertEqual(models.flag(cfg["args"],"--chunk"),"64")
             self.assertEqual(models.flag(cfg["args"],"--drafter"),str(draft))
             self.assertIn("--no-route-overlap",cfg["args"])
+            self.assertTrue(set(experimental).issubset(cfg["args"]))
             self.assertTrue(cfg["vision"]["step5_layout"])
             self.assertTrue(cfg["vision"]["gpu"])
             self.assertTrue(cfg["vision"]["resident"])

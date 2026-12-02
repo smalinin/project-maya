@@ -8,11 +8,13 @@ struct Options {
     int context = 32768, chunk = 128, threads = 0;
     int reserve_mib = 1024;
     bool q8 = false, drafting = false, dry_run = false, learn = true, grouped = true, pipeline = true, route_overlap = true;
+    bool adaptive = false, fused_csa = false, indexed = false, graphs = false;
     std::vector<int> gpus;
     std::filesystem::path profile;
 };
 struct Counters {
     uint64_t gpu = 0, cpu = 0, bytes = 0, swaps = 0;
+    uint64_t fused_batches = 0, indexed_calls = 0, graph_replays = 0;
 };
 class Model {
 public:
@@ -29,7 +31,7 @@ public:
     Counters counters() const;
     int cuda_device() const;
     int prefill_span() const;
-    void request_paths(bool grouped, bool pipeline, bool drafting, bool learn);
+    void request_paths(bool grouped, bool pipeline, bool drafting, bool learn, bool fused, bool indexed, bool graphs);
     void memory_report() const;
 private:
     struct Impl;

@@ -1,3 +1,4 @@
+#include "step5_adaptive.hpp"
 #include "step5_pack.hpp"
 #include <iostream>
 #include <sstream>
@@ -42,7 +43,7 @@ struct Request {
     int n=0,top_k=0,penalty_n=0,think_budget=-1,think_end=-1;
     double temp=0,top_p=1,min_p=0,repeat=1,freq=0,present=0;
     uint64_t seed=0;
-    int spec=4,grouped=-1,pipeline=-1;
+    int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1;
     std::vector<int> tokens;
     std::filesystem::path image_file;
 };
@@ -73,6 +74,10 @@ static Request request(const std::string& line) {
         else if(k=="spec")r.spec=std::clamp(integer(v),1,4);
         else if(k=="grouped")r.grouped=integer(v);
         else if(k=="pipeline")r.pipeline=integer(v);
+        else if(k=="adaptive")r.adaptive=integer(v);
+        else if(k=="fused")r.fused=integer(v);
+        else if(k=="indexed")r.indexed=integer(v);
+        else if(k=="graphs")r.graphs=integer(v);
         else if(k=="penalty_last_n")r.penalty_n=integer(v);
         else if(k=="penalty_repeat")r.repeat=number();
         else if(k=="penalty_freq")r.freq=number();
@@ -160,7 +165,13 @@ struct Session {
         const bool drafting=o.drafting&&draft_limit>0&&r.spec>1;
         if(drafting&&!cached_draft)reset();
         m.request_paths(r.grouped < 0 ? o.grouped : r.grouped != 0,
-                        r.pipeline < 0 ? o.pipeline : r.pipeline != 0,drafting,o.learn&&!measuring);
+                        r.pipeline < 0 ? o.pipeline : r.pipeline != 0,drafting,o.learn&&!measuring,
+                        r.fused < 0 ? o.fused_csa : r.fused != 0,
+                        r.indexed < 0 ? o.indexed : r.indexed != 0,
+                        r.graphs < 0 ? o.graphs : r.graphs != 0);
+        const bool adaptive=drafting&&!measuring&&(r.adaptive < 0 ? o.adaptive : r.adaptive != 0);
+        AdaptiveDraft policy(drafting?std::min(draft_limit,r.spec-1):0);
+        std::array<int,4> lengths{};
         const int n=int(r.tokens.size());
         if(n>o.context||r.n>o.context-n)throw std::runtime_error("prompt plus generation exceeds Step-5 context");
         for(int tok:r.tokens)if(tok<-1||tok>=p.vocab)throw std::runtime_error("token ID outside vocabulary");
@@ -177,6 +188,7 @@ struct Session {
         }
         if(!same){ reset();reuse=0; }
         std::mt19937_64 rng(r.seed);
+        const auto before=m.counters();
         const auto start=Clock::now();
         for(int at=int(reuse);at<n&&!stop.load();){
             const int count=std::min(m.prefill_span(),n-at);
@@ -210,7 +222,12 @@ struct Session {
                      <<" cpu="<<double(cpu)/std::max(produced,1)
                      <<" promo="<<double(now.swaps-old.swaps)/std::max(produced,1)
                      <<" draft_acc="<<accepted<<" draft_off="<<drafted
-                     <<" draft_ms="<<draft_ms<<" verify_ms="<<verify_ms<<std::endl;
+                     <<" draft_ms="<<draft_ms<<" verify_ms="<<verify_ms
+                     <<" draft_width="<<policy.width<<" draft_changes="<<policy.changes
+                     <<" fused_batches="<<now.fused_batches-before.fused_batches
+                     <<" indexed_calls="<<now.indexed_calls-before.indexed_calls
+                     <<" graph_replays="<<now.graph_replays-before.graph_replays
+                     <<" draft_len1="<<lengths[1]<<" draft_len2="<<lengths[2]<<" draft_len3="<<lengths[3]<<std::endl;
         };
         int stat_after=16;
         const char* reason="limit";
@@ -227,13 +244,15 @@ struct Session {
             ++produced;
             closed|=tok==r.think_end;
             if(!closed)++thinking;
-            const int cap=std::min({draft_limit,r.spec-1,r.n-produced,o.chunk-1,o.context-pos-1});
+            const int cap=std::min({policy.width,r.n-produced,o.chunk-1,o.context-pos-1});
             const int allowed=(!closed&&r.think_budget>=0)
                 ? std::min(cap,r.think_budget-thinking):cap;
             const auto draft_start=Clock::now();
             auto proposals=drafting&&allowed>0&&!stop.load()?m.draft(tok,pos,allowed):std::vector<int>{};
             if(drafting)draft_ms+=ms(draft_start);
             drafted+=int(proposals.size());
+            if(!proposals.empty())++lengths[proposals.size()];
+            const int accepted_before=accepted;
             std::vector<int> verify(1,tok); verify.insert(verify.end(),proposals.begin(),proposals.end());
             const auto verify_start=Clock::now();
             m.forward(verify.data(),int(verify.size()),pos);
@@ -258,6 +277,7 @@ struct Session {
             if(seed<0&&!ended)current=m.logits(keep-1);
             m.draft_sync(verify.data(),keep,pos);
             m.commit_routes(pos+keep);
+            if(adaptive&&!ended&&!stop.load())policy.observe(int(proposals.size()),accepted-accepted_before);
             verify_ms+=ms(verify_start);
             if(produced>=stat_after){stats(ms(begin));stat_after=produced+16;}
             if(ended)break;
@@ -342,7 +362,8 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
         cv.notify_one();
     });
     std::cout<<"INFO engine_kind=step5 kv="<<(o.q8?"q8":"f16")<<" mtp="<<int(o.drafting)
-             <<" drafting="<<(o.drafting?"mtp":"off");
+             <<" drafting="<<(o.drafting?"mtp":"off")<<" adaptive_mtp="<<int(o.drafting&&o.adaptive)
+             <<" fused_csa="<<int(o.fused_csa)<<" indexed_attention="<<int(o.indexed)<<" cuda_graphs="<<int(o.graphs);
     if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp;
     std::cout<<'\n';
     model.memory_report();
@@ -401,6 +422,10 @@ int main(int argc,char** argv) {
             else if(a=="--separate-experts")opt.grouped=false;
             else if(a=="--no-prefill-pipeline")opt.pipeline=false;
             else if(a=="--no-route-overlap")opt.route_overlap=false;
+            else if(a=="--adaptive-mtp")opt.adaptive=true;
+            else if(a=="--fused-csa")opt.fused_csa=true;
+            else if(a=="--indexed-attention")opt.indexed=true;
+            else if(a=="--cuda-graphs")opt.graphs=true;
             else if(a=="--mtp")opt.drafting=true;
             else if(a=="--draft")draft=step5::integer(next());
             else if(a=="--calibrate-ids")calibrate=next();

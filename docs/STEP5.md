@@ -34,12 +34,33 @@ hardware, so its result can differ from a long live workload.
 | --no-prefill-pipeline | | Process one prompt microbatch at a time across the devices |
 | --separate-experts | | Use separate expert matvecs in place of grouped kernels |
 | --no-route-overlap | | Use blocking route downloads instead of CUDA events and a bounded pinned host buffer |
+| --adaptive-mtp | off | Adapt the draft width within 1–`--draft` during each request. Requires MTP. |
+| --fused-csa | off | Use the tensor-core score/reduction kernel for long CSA prefill batches (32 or more queries). |
+| --indexed-attention | off | Use the indexed tensor-core kernel for 192-wide GQA16, including asynchronous Q8 KV loads. |
+| --cuda-graphs | off | Capture Q8 Q/K/V projection and normalization for one to four decode rows. |
+
 
 The CUDA engine maps quantized weights in place, reserves cache/working memory, and splits contiguous layers over the selected cards. Remaining experts are computed from the mapped CPU weights. The profile identifies the target files and their timestamps. The runtime starts from the saved counts and can promote hotter experts during generation. Prompt pipelining runs two chunks across separate devices when MTP is off. Grouped prefill uses different intermediate precision from separate expert calls. Use the same expert path and chunk size when comparing greedy answers. MTP uses its own per-head cache, so the trunk commits only tokens accepted by verification.
 
 The image encoder uses the Step3VL patch and overview markers and sends its F32 embeddings to the Step-5 engine. Setup defaults to the CPU encoder so the text model can keep more experts in GPU memory. The CUDA vision build supports both local projectors, BF16 and Q8_0. To keep the projector on the first selected GPU, set `"gpu": true` and `"resident": true` in the profile's vision section. It warms up before the text model plans its use of the remaining VRAM. The text engine handles causal position numbering for the embedding rows.
 
 The GGUF advertises a 1M context. Treat that as a model metadata limit. Use the memory preflight before raising context. The first path is CUDA on Ampere/Ada with one conversation and layer splitting. Context shifting, tensor parallel and HIP are not part of this port's first pass.
+
+## Experimental paths
+
+The paths above are opt-in. The indexed kernel uses half-precision tiles with FP32 accumulators, so it
+can change individual logits and greedy words. It stages the selected Q8 rows without making a full
+dequantized copy of the cache. Unsupported head layouts use the existing direct path. The QKV graphs do
+not capture the full model or its CPU routing. A scratch-buffer resize invalidates captured graphs.
+
+Adaptive MTP starts each request at the configured maximum, shortens on poor acceptance and probes an
+extra token after four fully accepted drafts. The target still verifies each token. EOS, cancellation
+and a draft shortened by the remaining budget do not change the acceptance policy. Startup calibration
+continues to compare fixed widths, and the selected width becomes the adaptive cap.
+
+The engine's local protocol accepts `adaptive=0|1`, `fused=0|1`, `indexed=0|1` and `graphs=0|1` per GEN
+request. The STAT counters show actual kernel use, graph replays and draft-width changes. This permits
+paired tests without loading the model twice.
 
 ## Checks
 
