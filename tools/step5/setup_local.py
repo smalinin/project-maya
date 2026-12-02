@@ -150,6 +150,13 @@ def setup(api, a, prev):
     vision=None
     if vision_file and api.vision_encoder_ready(a,pc,meta,llama):
         vision={"exe":str(api.VEXE),"model":str(model),"mmproj":str(vision_file),"gpu":False,"step5_layout":True}
+        old_vision=old.get("vision") or old.get("vision_off") or {}
+        if str(vision_file)==old_vision.get("mmproj"):
+            for name in ("gpu","max_tokens","threads","no_flash_attn"):
+                if name in old_vision:
+                    vision[name]=old_vision[name]
+        if vision["gpu"]:
+            vision["resident"]=True
     api.step(8,"the configuration and the start script")
     cfg_path=api.ROOT/f"maya-{d.name.lower()}.json"
     out={"exe":str(exe),"args":command,"cwd":str(api.ROOT),"tokenizer":str(pack/"tokenizer"),

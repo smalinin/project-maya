@@ -57,7 +57,7 @@ ${_stubs}")
   message(STATUS "maya-vision: ${_n_in} projector files (${MAYA_VISION_TOWERS}), ${_n_out} of llama.cpp's left out")
 endif()
 
-# ---- 2. ggml's CUDA / HIP backend: no quantized-weight matmul kernels (one template instance per GGUF quant type).
+# ---- 2. ggml's CUDA / HIP backend: only Step-5's Q8_0 CUDA matmul instance is kept in the lean build.
 # mmq.cu - which decides when they run, and calls them - stays; an instance left out is one that stops.
 foreach(_t ggml-cuda ggml-hip)
   if(NOT TARGET ${_t})
@@ -75,6 +75,12 @@ foreach(_t ggml-cuda ggml-hip)
       string(REGEX MATCH "GGML_TYPE_[A-Z0-9_]+" _ty "${_decl}")
       if(NOT _ty)
         list(APPEND _keep ${_f})                       # (not the file this expects: compiled as it is)
+        continue()
+      endif()
+      # Step-5 has a published Step3VL projector in Q8_0. Keep just that
+      # quant instance on CUDA without bringing the other lean stubs back.
+      if(_t STREQUAL "ggml-cuda" AND _ty STREQUAL "GGML_TYPE_Q8_0")
+        list(APPEND _keep ${_f})
         continue()
       endif()
       string(APPEND _inst "template void mul_mat_q_case<${_ty}>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);\n")
@@ -109,6 +115,6 @@ ${_inst}")
       set_source_files_properties(${_stub} TARGET_DIRECTORY ${_t} PROPERTIES LANGUAGE ${_lang})
     endif()
     set_property(TARGET ${_t} PROPERTY SOURCES ${_keep} ${_stub})
-    message(STATUS "maya-vision: ${_t} without the quantized-weight matmul instances")
+    message(STATUS "maya-vision: ${_t} trimmed quantized-weight matmul instances")
   endif()
 endforeach()
