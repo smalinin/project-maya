@@ -107,8 +107,9 @@ Pack::Pack(const fs::path& first, const fs::path& drafter) {
             string(root, "step35.rope.scaling.type") == "llama3", "unsupported Step-5 RoPE scaling type");
     auto add = [&](int i, const maya::TensorInfo& t) {
         const auto& shard = *shards[i];
-        require(t.type == 0 || t.type == 1 || t.type == 8 || t.type == 12 || t.type == 14 ||
-                t.type == 21 || t.type == 30, t.name + ": unsupported " + t.type_name() + " in " + paths[i].string());
+        // Q3_K and Q5_K use the existing IQ GEMV/GEMM and expert kernels.
+        require(t.type == 0 || t.type == 1 || t.type == 8 || t.type == 11 || t.type == 12 ||
+                t.type == 13 || t.type == 14 || t.type == 21 || t.type == 30, t.name + ": unsupported " + t.type_name() + " in " + paths[i].string());
         int block, size;
         require(t.shape.size() >= 1 && t.shape.size() <= 3 && maya::block_geometry(t.type, block, size) &&
                 t.shape[0] % block == 0, t.name + ": invalid dimensions or row block size");

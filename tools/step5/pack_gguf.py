@@ -58,7 +58,7 @@ def inspect(first: Path, drafter: Path | None = None, vision: Path | None = None
             size = t.expected_bytes()
             if not k or not size or not t.shape or t.shape[0] % k or \
                     any(d < 1 for d in t.shape) or t.type_name not in (
-                        "F32", "F16", "BF16", "Q8_0", "Q4_K", "IQ3_S", "Q6_K"):
+                        "F32", "F16", "BF16", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ3_S"):
                 raise ValueError(f"{f.name}: {t.name} has an unsupported type or shape ({t.type_name})")
             offset = g.data_start+t.offset
             if offset+size > st.st_size or t.name in tensors:
