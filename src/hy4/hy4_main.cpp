@@ -1186,7 +1186,6 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     };
     std::vector<float> lg((size_t) m.vocab());
     Unpin lg_unpin{lg.data(), hy4::Model::pin(lg.data(), lg.size() * sizeof(float))};
-    unsigned long long counter = 0;
     std::string line, err;
     auto done_cancel = [&](size_t n_ids) {
         std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", n_ids);
@@ -1326,8 +1325,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             m.set_images({});
             continue;
         }
-        ++counter;
-        std::mt19937_64 rng(r.seed != 0 ? r.seed : 0x9E3779B97F4A7C15ull * counter);
+        auto rng = mm3::sample::request_rng(r);
         long long produced = 0;
         const char* finish = "length";
         bool in_think = r.think_budget > 0 && r.think_end >= 0;

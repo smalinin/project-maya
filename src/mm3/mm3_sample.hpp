@@ -34,6 +34,15 @@ struct Req {
     int ablate = -1;        // ablate=0|1: this request projects the --ablate direction out or not (-1: as started)
 };
 
+// A fresh seed when not requested. Zero remains the wire's default sentinel.
+// A positive seed uses the same MT19937-64 stream as before.
+inline std::mt19937_64 request_rng(const Req& r) {
+    if (r.seed != 0) return std::mt19937_64(r.seed);
+    if (!(r.temperature > 0.0f)) return std::mt19937_64();  // greedy needs no system entropy
+    std::random_device entropy;
+    return std::mt19937_64(std::uniform_int_distribution<std::mt19937_64::result_type>{}(entropy));
+}
+
 inline bool penalised(const Req& r) {
     return r.pen_n != 0 && (r.pen_repeat != 1.0f || r.pen_freq != 0.0f || r.pen_present != 0.0f);
 }

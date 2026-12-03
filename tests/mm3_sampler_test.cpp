@@ -11,7 +11,33 @@
 
 using namespace mm3::sample;
 
+static bool request_seeding() {
+    Req r;
+    r.temperature = 1.0f;
+    r.seed = 42;
+    if (request_rng(r) != std::mt19937_64(42) || request_rng(r) != request_rng(r)) return false;
+
+    r.seed = 0;
+    const auto first = request_rng(r);
+    bool different = false;
+    for (int i = 0; i < 4; ++i) different |= first != request_rng(r);
+    if (!different) return false;
+
+    r.temperature = 0.0f;
+    const float logits[] = {0, 4, 1, 4};
+    auto greedy = dist(logits, 4, r, {});
+    auto a = request_rng(r);
+    r.seed = 77;
+    auto b = request_rng(r);
+    return draw(greedy, a) == 1 && draw(greedy, b) == 1;
+}
+
 int main() {
+    if (!request_seeding()) {
+        std::fprintf(stderr, "FAILED request seeding\n");
+        return 1;
+    }
+    std::printf("request seeding: explicit preserved, omitted random, greedy unchanged\n");
     std::mt19937_64 rng(7);
     std::normal_distribution<float> nd(0.0f, 3.0f);
     const int V = 5000;
