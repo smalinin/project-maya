@@ -382,9 +382,16 @@ function fieldsOf(m, d) {
           onChange=${(v) => setDraft({draft: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus, reserve,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="Q8 keeps more weights in VRAM. It is independent of the model's weight quant.">
+        hint="Default for both types of attention. Q8 leaves more VRAM for model weights.">
         <${Seg} label="KV cache" value=${d.kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]}
-          onChange=${(v) => setDraft({kv: v})}/><//>`]},
+          onChange=${(v) => setDraft({kv: v})}/><//>`,
+      ...[["swa", "Sliding-window KV", "Also used by the sliding-window MTP heads."],
+           ["csa", "Global KV", "Used on global layers in both CSA and Dense mode."]].map(([kind, label, hint]) => {
+        const key = `kv_${kind}`;
+        return html`<${Row} label=${label} flag=${`--kv-${kind}`} changed=${ch(key)} hint=${hint}>
+          <${Seg} label=${label} value=${d[key]} options=${[{id: "default", label: "Default"}, {id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]}
+            onChange=${(v) => setDraft({[key]: v})}/><//>`;
+      })]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
         hint="Tokens per microbatch. A larger chunk uses more VRAM." warn=${whole(d.prefill_chunk) ? null : "A whole number."}>

@@ -3,14 +3,18 @@
 #include "step5_misses.hpp"
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace step5 {
 struct Options {
     int context = 32768, chunk = 128, threads = 0;
     int reserve_mib = 1024;
     bool q8 = false, drafting = false, dry_run = false, learn = true, grouped = true, pipeline = true, route_overlap = true;
-    bool adaptive = false, fused_csa = false, indexed = false, graphs = false;
+    std::optional<bool> q8_swa, q8_csa;
+    bool uses_q8(bool sliding) const { return (sliding ? q8_swa : q8_csa).value_or(q8); }
+    bool adaptive = false, fused_csa = false, indexed = false, graphs = false, dense_attention = false;
     bool gpu_router = false, mtp_prefill = true;
+    bool bf16_boundaries = false, serial_verify = false;
     MissMode misses = MissMode::automatic;
     int stage_cache_mib = 128;
     bool stage_cache_default = true;
@@ -21,7 +25,9 @@ struct Options {
 struct Counters {
     uint64_t gpu = 0, cpu = 0, bytes = 0, swaps = 0;
     uint64_t fused_batches = 0, indexed_calls = 0, graph_replays = 0;
+    uint64_t csa_select_calls = 0, dense_attention_calls = 0;
     uint64_t mtp_prefill_rows = 0, mtp_prefill_pipeline = 0;
+    uint64_t mtp_decode_kv_head_rows = 0;
     uint64_t gpu_routed = 0, miss_cpu_batches = 0, miss_gpu_batches = 0, miss_gpu_rows = 0, miss_bytes = 0;
     uint64_t stage_cache_hits = 0, stage_cache_fills = 0, stage_cache_saved = 0;
 };

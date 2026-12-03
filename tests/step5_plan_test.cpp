@@ -1,8 +1,14 @@
+#include "step5_cache.hpp"
 #include "step5_pack.hpp"
 #include <iostream>
 #include <stdexcept>
 
 int main() {
+    static_assert(step5::csa_index_rows(32768,128)==136);
+    static_assert(step5::csa_index_rows(4096,3)==16);
+    static_assert(step5::csa_index_rows(3,128)==8);
+    static_assert(step5::csa_cache_bytes(131072,128)==8527872);
+
     using namespace step5;
     std::vector<LayerCost> costs(92,{24,8,352});
     for(int i=0;i<3;++i) costs[i]={80,0,0};

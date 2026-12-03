@@ -1632,7 +1632,7 @@ class StrataEngine:
         hist.append(st)
 
     @staticmethod
-    def sampling_keys(sampling: dict) -> str:
+    def sampling_keys(sampling: dict, *, full_vocab: bool = False) -> str:
         keys = ""
         t = sampling.get("temperature")
         tb, te = sampling.get("_think_budget"), sampling.get("_think_end")   # the run config's (StrataService.run)
@@ -1698,8 +1698,8 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            # Step-5 can sample from the full vocabulary. Keep the existing limit for other engines.
+            keys += f" top_k={tk if (full_vocab and tk == 0) or 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -1780,6 +1780,9 @@ class StrataEngine:
         so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
         return " ablate=1" if sampling.get("ablate") is True else ""
 
+    def _request_sampling_keys(self, sampling):
+        return self.sampling_keys(sampling or {}, full_vocab=getattr(self, "info", {}).get("engine_kind") == "step5")
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
@@ -1792,8 +1795,8 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys = self._request_sampling_keys(sampling)
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
             if prompt_memo_on():
@@ -2000,7 +2003,7 @@ class StrataEngine:
         self._tls.progress = None                       # (own_progress: this request's, from its own PP lines)
         self.progress = None
         self.prefill_tok_s_mean = None
-        keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
+        keys = self._request_sampling_keys(sampling) + f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:
@@ -4625,6 +4628,8 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
+        if getattr(self.template, "step5", False):
+            req = self.with_shared(req, "openai")
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
@@ -7145,10 +7150,9 @@ def make_handler(svc: Service):
                         svc.default_effort) or svc.default_effort
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
-                    if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False):   # (none / high)
+                    if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5")):
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
-                # Hy4-flash alone: its two levels (the page offers these and no others)
                 levels = svc.template.thinking_levels()
                 self._json(200, {"status": "updating" if svc.updater.busy() else
                                            "reloading" if svc.reloading() else "ok",
@@ -7170,6 +7174,7 @@ def make_handler(svc: Service):
                                  # (not "images are off": no setting turns them on)
                                  **({"text_only": True} if svc.text_only() else {}),
                                  **({"thinking_levels": levels} if levels else {}),
+                                 **({"thinking_family": "step5"} if getattr(svc.template, "step5", False) else {}),
                                  # GLM-5.3 alone, while its budget is the default: the most a Max its user picks may
                                  # think (the page then marks a level left at the default: strata_level_default)
                                  **({"thinking_budget_max": svc.think_budget_max}
@@ -8103,8 +8108,9 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[maya] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[maya] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            low = 0 if models.family(cfg) == "step5" else 1
+            if not number or not low <= value <= 64 or value != int(value):
+                raise SystemExit(f"[maya] config sampling.top_k={value!r}: the sampled path takes an integer {low}..64")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
@@ -8602,7 +8608,7 @@ def main() -> int:
                                                      else "none")
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
-        if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False):   # (Hy4-flash, Ling: none / high)
+        if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5")):
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",

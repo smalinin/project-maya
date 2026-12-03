@@ -1,4 +1,5 @@
 #include "step5_pack.hpp"
+#include "step5_cache.hpp"
 #include "maya/artifact/gguf_reader.hpp"
 
 #include <cmath>
@@ -282,11 +283,11 @@ uint64_t Pack::identity() const {
     return h;
 }
 
-uint64_t cache_bytes(const Pack& p, const Layer& l, int context, int chunk, bool q8) {
+uint64_t cache_bytes(const Pack& p, const Layer& l, int context, int chunk, bool q8, bool csa) {
     const uint64_t slots = l.sliding ? std::min(context, p.window + chunk + 3) : context;
     const uint64_t row = q8 ? uint64_t(p.key_dim / 32) * 34 : uint64_t(p.key_dim) * 2;
     return slots * l.kv_heads * 2 * row +
-           (l.sliding ? 0 : slots * 1024 + (slots / 8) * 512);
+           (csa && !l.sliding ? csa_cache_bytes(context, chunk) : 0);
 }
 
 std::vector<Placement> place(const std::vector<LayerCost>& layers, const std::vector<DeviceRoom>& devices) {

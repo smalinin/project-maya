@@ -152,8 +152,10 @@ export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_p
 // thinking off" - really off)
 const THINK_LEVELS = {glm: ["none", "low", "high", "max"], deepseek: ["none", "low", "high", "max"],
                       minimax: ["none", "auto", "low", "medium", "high", "xhigh", "max"], qwen: ["none", "low", "medium", "xhigh"],
+                      step5: ["none", "auto", "low", "medium", "high"],
                       hy4: ["none", "high"], ik2: ["none", "low", "medium", "high", "max"], ling: ["none", "high"]};
-const THINK_DEFAULT = {glm: "max", deepseek: "high", minimax: "auto", qwen: "xhigh", hy4: "high", ik2: "high", ling: "high"};   // (the run config's level wins: loadHealth)
+const THINK_DEFAULT = {glm: "max", deepseek: "high", minimax: "auto", qwen: "xhigh", step5: "auto",
+                       hy4: "high", ik2: "high", ling: "high"};   // (the run config's level wins: loadHealth)
 const LEVEL = {none: ["Off", "Answers right away"], auto: ["Auto", "It decides whether to think"], low: ["Low", "A short think"],
                medium: ["Medium", "A moderate think"], high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"],
                max: ["Max", "The most thorough, and the longest"]};
@@ -177,10 +179,14 @@ export const THINK_TITLES = {
          high: "Ling's High: thinks it through (its default, \"detailed thinking on\")"},
   qwen: {none: "No thinking: it answers right away", low: "Reasoning effort low: a short think", medium: "Reasoning effort medium: thinks it through",
          xhigh: "Reasoning effort xhigh (its default): checks its assumptions and alternatives - the most thorough"},
+  step5: {none: "Maya closes the thinking block", auto: "No explicit reasoning effort in the prompt",
+          low: "Step-5's Low: a short think", medium: "Step-5's Medium: a moderate think",
+          high: "Step-5's High: the highest supported level"},
 };
 // the running model's family, its thinking levels (THINKING, LEVELS: live bindings) and their titles
 export const familyOf = (model = S.health.model) =>
-  (/deepseek/i.test(model || "") ? "deepseek" : /minimax/i.test(model || "") ? "minimax"
+  ((model === S.health.model && S.health.thinking_family === "step5") || /^step[-_ ]?5(?:[-_ ]|$)/i.test(model || "") ? "step5"
+    : /deepseek/i.test(model || "") ? "deepseek" : /minimax/i.test(model || "") ? "minimax"
     : /cyber-frost|qwen/i.test(model || "") ? "qwen" : /hy4/i.test(model || "") ? "hy4"
     : /inkling/i.test(model || "") ? "ik2" : /^ling-/i.test(model || "") ? "ling" : "glm");
 export let THINKING = THINK_LEVELS.glm;
@@ -188,7 +194,8 @@ export let LEVELS = [];
 export function setFamily(model) {
   const f = familyOf(model);
   THINKING = THINK_LEVELS[f];
-  LEVELS = THINKING.map((id) => ({id, name: LEVEL[id][0], desc: (f === "minimax" && LEVEL_MINIMAX[id]) || LEVEL[id][1]}));
+  LEVELS = THINKING.map((id) => ({id, name: LEVEL[id][0], desc: (f === "minimax" && LEVEL_MINIMAX[id])
+    || (f === "step5" && THINK_TITLES.step5[id]) || LEVEL[id][1]}));
   DEFAULTS.thinking = THINK_DEFAULT[f];
   return f;
 }

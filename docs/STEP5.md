@@ -14,6 +14,13 @@ to the pack. The runtime compares zero to three draft tokens at the same placeme
 when it improves generation by at least 5% in the paired trials. This measures a short prompt on the selected
 hardware, so its result can differ from a long live workload.
 
+## Reasoning effort
+
+Step-5's supported levels are `low`, `medium`, and `high`. Maya writes the chosen level
+unchanged into the chat prompt. Set `"reasoning_effort": "high"` in the run profile or request
+it in the API to ask for the highest level. Maya's `auto` leaves the level out of the prompt.
+For compatibility, old `max` or `xhigh` choices use `high`; they are not extra Step-5 modes.
+
 ## Engine options
 
 | Option | Default | Effect |
@@ -24,9 +31,15 @@ hardware, so its result can differ from a long live workload.
 | --plan | | Report GPU layer boundaries, cache/weight budget and CPU experts before allocating weights |
 | --max-context N | 32768 | Number of token positions |
 | --chunk N | 128 | Prefill microbatch size |
-| --kv f16 or q8 | f16 | Main K and V format, separate from weight quantization |
+| --kv f16 or q8 | f16 | Default K and V format for both layer types, separate from weight quantization |
+| --kv-swa f16 or q8 | inherits --kv | K and V format for sliding layers and MTP |
+| --kv-csa f16 or q8 | inherits --kv | K and V format for global layers in either attention mode |
+| --attention-mode csa or dense | csa | Select regional CSA or full causal attention on global layers. Sliding-window layers and MTP keep their existing attention. |
 | --drafting off, mtp or auto | mtp if available | Target only, fixed MTP, or paired calibration |
 | --draft N | 3 | Maximum of 1–3 proposed tokens per round |
+| --mtp-verify batch or serial | batch | Serial verifies with ordinary single-row target kernels. It is a slower reference mode. |
+| --bf16-boundaries | off | Round activations at the attention/FFN norm outputs, before and after the output norm, and at MTP input norms. Residency, quantized projections and KV formats are unchanged. |
+| --dump-logits FILE | | Diagnostic raw FP32 vocabulary rows. With `--ids` write one row. With `--serve` append a row after each successful request, without modifying generation. |
 | --drafter FILE.gguf | | Select an external single-file Step-5 MTP head set |
 | --cpu-threads N | half the logical CPUs | CPU expert workers |
 | --reserve-mib N | 1024 | Per GPU reserve beyond the planned buffers |
@@ -53,6 +66,56 @@ The CUDA engine maps quantized weights in place, reserves cache/working memory, 
 The image encoder uses the Step3VL patch and overview markers and sends its F32 embeddings to the Step-5 engine. Setup defaults to the CPU encoder so the text model can keep more experts in GPU memory. CUDA devices are hidden only from the CPU encoder so probing them cannot reserve VRAM. The CUDA vision build supports both local projectors, BF16 and Q8_0. To keep the projector on the first selected GPU, set `"gpu": true` and `"resident": true` in the profile's vision section. It warms up before the text model plans its use of the remaining VRAM. The text engine handles causal position numbering for the embedding rows.
 
 The GGUF advertises a 1M context. Treat that as a model metadata limit. Use the memory preflight before raising context. The first path is CUDA on Ampere/Ada with one conversation and layer splitting. Context shifting, tensor parallel and HIP are not part of this port's first pass.
+
+With sampling enabled, Step-5 uses a fresh random seed for each native generation request
+unless a seed is supplied. Set a positive `seed` in the API request or `sampling.seed`
+in the server profile for reproducible sampling. Greedy generation does not draw random numbers.
+
+## CSA indexer
+
+The CSA path follows the StepFun arithmetic checked by the Step-5 llama.cpp reference.
+K uses LayerNorm, Q uses zero-centered RMSNorm, and the indexer rounds projection/affine and
+rotary boundaries to BF16. Its 32-dimensional RoPE uses accurate trigonometry even in a
+fast-math CUDA build. Eight-token summaries are compressed with the per-coordinate denominator
+floor and rounded to E4M3FN; the Q proxies use the same FP8 rounding. Each of the four providers
+scores a region as `sum(ReLU(dot) * signed_weight * 0.5)` over its four heads.
+Both the cuBLAS and fused paths use that formula and causal mask. The top 512 completed regions
+are selected independently per provider and the visible part of the current region is appended.
+The attention reads the original K/V rows, not their summaries. CSA startups report
+`csa_formula=stepfun`. Completed summaries stay indexed by absolute region. The raw BF16
+indexer K/Z live in a region-aligned circular buffer sized for one microbatch and its unfinished
+region. It is also large enough for a rejected MTP draft. A tentative summary is recomputed
+when its region closes on a different accepted sequence.
+
+## Dense attention
+
+Pass `--step5-attention dense` to setup or add `"--attention-mode", "dense"` to the JSON
+profile's `args`. Setup preserves a previous choice. Dense uses every causal key on global
+layers and does not load or update the CSA indexer. SWA and MTP still use their 512-token
+window. This corresponds to llama.cpp's `LLAMA_STEP5_EXPERIMENTAL_DENSE=1`, not legacy
+attention. The attention mode is fixed at startup because it changes the cache layout.
+
+The two modes already use the full causal prefix below the CSA selection threshold (around
+4K tokens). Dense can slow down long prompts substantially. For a quality comparison,
+match KV format, prompt/template, sampling, and drafting, and leave the opt-in
+`--indexed-attention` kernel off initially. Startup reports `attention_mode`.
+The native `STAT` reports `dense_attention_calls` and `csa_select_calls`.
+
+For mixed KV, pass `--kv q8 --kv-swa f16` to the runtime, or combine `--kv q8` and
+`--step5-kv-swa f16` in setup. `--step5-kv-csa` overrides the global format. Existing
+profiles with only `--kv` continue to use one format. The web settings offer both overrides.
+`INFO` reports `kv_swa` and `kv_csa` even when those formats are the same.
+
+For a same-placement MTP comparison, keep the MTP blocks loaded and run fresh requests with
+native wire options `spec=1`, `mtp_verify=serial` and `mtp_verify=batch`. Use the same input IDs,
+seed, expert path and cache policy, and turn off expert learning. In serial mode the target
+commits and verifies one token at a time, retaining the drafter's proposals but not its batched
+numerics. Batch stays the default. The `--bf16-boundaries` experiment does not make a quantized
+GGUF mathematically equivalent to a BF16 checkpoint.
+
+The `top_k=0` sampler tries a small sorted prefix against the full-vocabulary probability mass.
+When it cannot establish the legacy cutoff reliably it uses the original full sort. This retains
+the temperature, nucleus semantics, tie ordering and seed behavior.
 
 ## MTP expert placement
 
@@ -123,7 +186,8 @@ disables profile updates for an isolated comparison request.
 ## Checks
 
 - tools/step5/check_synthetic.py compares the synthetic CUDA forward against NumPy and checks F16/Q8_0, two GPUs, MTP and prompt replacement. It uses the GGUF Python writer and NumPy.
-- step5_csa_test checks stable region selection, four provider groups, compression, and resident expert selection and grouping on CUDA.
+- step5_csa_test checks region selection, provider scores, cache wrap/rollback, compression and resident expert routing on CUDA.
+- step5_sampling_test checks the optimized sampler against full sorting and compares RNG state.
 - step5_misses_test checks the CPU/GPU miss policy and the reuse threshold.
 - step5_stage_cache_test checks cache keys, hits, resets and LRU eviction.
 - step5_plan_test checks contiguous six-device placement on the host.

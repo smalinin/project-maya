@@ -104,17 +104,20 @@ class ChatTemplate:
             self.forced_thinking = False
 
     def effort_shown(self, value) -> str | None:
-        """Hy4-flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
-        runs it at, in the server's words: "none", or "high" for every other level (render's rule) - what /health and
-        the start's line report.  None for another model's template, or a value that is no level."""
+        """The model's effective thinking level for /health and startup, where it has its own mapping."""
+        if self.step5:
+            level = effort_name(value)
+            # Old profiles, old chats and Anthropic budget conversion can still ask for Max.
+            return "high" if level in ("max", "xhigh") else level
         level = effort_level(value) if (self.hy4 or self.ling) else None
         if level is None:
             return None
         return "none" if level == "none" else "high"
 
     def thinking_levels(self) -> list | None:
-        """Hy4-flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
-        "thinking_levels".  None for every other model."""
+        """Thinking choices for models with a dedicated selector, including Maya's Off and Auto."""
+        if self.step5:
+            return ["none", AUTO, "low", "medium", "high"]
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
@@ -220,6 +223,15 @@ class ChatTemplate:
         elif self.glm_dsa and self.dialect.kind == "glm":
             off = kwargs.pop("enable_thinking", True) is False
             kwargs.update(self.dialect.template_kwargs(kwargs.pop("reasoning_effort", None), off))
+        elif self.step5:
+            # Step-5 shares ChatML tool formatting with Qwen, not its effort names.
+            # effort_kwargs keeps the original "medium" in effort_name.
+            requested = kwargs.pop("reasoning_effort", None)
+            level = self.effort_shown(name or requested)
+            if level == "none":
+                kwargs["enable_thinking"] = False
+            elif level in ("low", "medium", "high") and kwargs.get("enable_thinking") is not False:
+                kwargs["reasoning_effort"] = level
         elif kwargs.get("reasoning_effort") in QWEN_EFFORT and not self.deepseek:
             kwargs["reasoning_effort"] = QWEN_EFFORT[kwargs["reasoning_effort"]]
         if add_generation_prompt and not self.glm_effort:

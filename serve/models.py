@@ -548,7 +548,7 @@ def _choices(cfg: dict) -> dict:
         inst = cfg.get("installer") or {}
         modes = (["mtp"] if inst.get("embedded_mtp") else []) + (["external"] if inst.get("local_drafter") or flag(args,"--drafter") else [])
         return {"draft": modes + ["none"], "images": bool(cfg.get("vision") or cfg.get("vision_off")),
-                "kv": ["f16", "q8"]}
+                "kv": ["f16", "q8"], "kv_swa": ["default", "f16", "q8"], "kv_csa": ["default", "f16", "q8"]}
     if family(cfg) == "ling":
         args = cfg.get("args") or []
         return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
@@ -613,6 +613,7 @@ def settings_of(cfg: dict) -> dict:
         mode = flag(args,"--drafting","mtp" if available else "off")
         draft = "none" if mode == "off" or _int(flag(args,"--draft"),3) == 0 else "external" if external else "mtp"
         out.update(images=bool(cfg.get("vision")), draft=draft, parallel=1, kv=flag(args,"--kv","f16"),
+                   kv_swa=flag(args,"--kv-swa","default"), kv_csa=flag(args,"--kv-csa","default"),
                    prefill_chunk=_int(flag(args,"--chunk"),128), cpu_threads=_int(flag(args,"--cpu-threads")),
                    reserve_mib=_int(flag(args,"--reserve-mib"),1024))
         return out
@@ -732,7 +733,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     fam = family(cfg)
     ds4 = fam == "deepseek"
     known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS, "ling": LING_KEYS,
-             "step5": ("context","gpus","env","draft","images","kv","prefill_chunk","cpu_threads","reserve_mib")}.get(fam, GLM_KEYS)
+             "step5": ("context","gpus","env","draft","images","kv","kv_swa","kv_csa","prefill_chunk","cpu_threads","reserve_mib")}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "hy4":
         not_yet = sorted(k for k in set(settings) & set(HY4_NOT_YET)
@@ -857,6 +858,13 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args,"--draft",3)
         args = set_flag(args,"--drafter",drafter) if s["draft"] == "external" else drop_flag(args,"--drafter")
         args = set_flag(args,"--kv",s["kv"])
+        for kind in ("swa", "csa"):
+            key = "kv_" + kind
+            value = s[key]
+            if value not in can[key]:
+                raise ValueError(f"Step-5: select Default, F16 or Q8 KV for {kind.upper()}")
+            flag_name = "--kv-" + kind
+            args = drop_flag(args,flag_name) if value == "default" else set_flag(args,flag_name,value)
         chunk = _num(s,"prefill_chunk",3,1024,"Prompt chunk")
         threads = _num(s,"cpu_threads",1,64,"CPU threads")
         args = set_flag(args,"--chunk",chunk or 128)

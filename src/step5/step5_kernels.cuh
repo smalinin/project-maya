@@ -1,14 +1,20 @@
 #pragma once
 
+#include "step5_cache.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <math_constants.h>
 #include <cstdint>
 
+extern "C" __device__ float __nv_sinf(float);
+extern "C" __device__ float __nv_cosf(float);
+extern "C" __device__ float __nv_powf(float, float);
+
 namespace step5::gpu {
-constexpr int ix_dim = 256, ix_heads = 16, providers = 4;
-constexpr int region = 8, budget = 512, selected = budget*region+region;
+constexpr int ix_dim = csa_proxy_width, ix_heads = 16, providers = 4;
+constexpr float csa_score_scale = .5f; // 1/sqrt(4 indexer heads per provider)
+constexpr int region = csa_region, budget = 512, selected = budget*region+region;
 constexpr int tile = 256;
 
 __device__ inline float warp_sum(float x) {
@@ -18,39 +24,65 @@ __device__ inline float warp_sum(float x) {
 __device__ inline float bf16(float v) { return __bfloat162float(__float2bfloat16(v)); }
 __device__ inline float sigmoid(float v) { return 1.f / (1.f + expf(-v)); }
 
-// E4M3FN quantization, including subnormals and round to even. Finite Step-5 inputs are saturated at 448.
+// Step-5 rounds to E4M3FN with no saturation beyond the last rounding interval.
 __device__ inline float e4m3(float x) {
-    const float a = fminf(fabsf(x), 448.f);
-    float unit = a < .015625f ? .001953125f : ldexpf(1.f, ilogbf(a)-3);
-    return copysignf(nearbyintf(a / unit) * unit, x);
+    const float a=fabsf(x);
+    if(a==0||!isfinite(a))return x;
+    if(a>464.f)return CUDART_NAN_F;
+    int exponent;
+    frexpf(a,&exponent);
+    const float step=ldexpf(1.f,max(exponent-4,-9));
+    return copysignf(fminf(448.f,rintf(a/step)*step),x);
 }
-__global__ void norm(const float* x, const float* w, const float* b, float* out, int d, float eps, int mode) {
-    // one row per block, modes 0: RMS, 1: index Q RMS, 2: index K LayerNorm
+__global__ void norm(const float* x, const float* w, float* out, int d, float eps, bool bf16_in=false, bool bf16_out=false) {
     const int row = blockIdx.x, t = threadIdx.x;
     x += size_t(row)*d; out += size_t(row)*d;
-    __shared__ float ss[8], sm[8], inv, mean;
-    float sum = 0, sq = 0;
+    __shared__ float ss[8], inv;
+    float sq = 0;
     for (int j = t; j < d; j += 256) {
-        const float v = mode ? bf16(x[j]) : x[j];
-        sum += v; sq += v*v;
+        const float v = bf16_in ? bf16(x[j]) : x[j];
+        sq += v*v;
     }
-    sq = warp_sum(sq); sum = warp_sum(sum);
-    if (!(t%32)) { ss[t/32] = sq; sm[t/32] = sum; }
+    sq = warp_sum(sq);
+    if (!(t%32)) ss[t/32] = sq;
     __syncthreads();
     if (!t) {
-        float a = 0, q = 0;
-        for (int j = 0; j < 8; ++j) { a += sm[j]; q += ss[j]; }
-        mean = mode == 2 ? a/d : 0;
-        inv = rsqrtf(fmaxf(0, q/d - mean*mean) + eps);
+        float q = 0;
+        for (int j = 0; j < 8; ++j) q += ss[j];
+        inv = rsqrtf(fmaxf(0, q/d) + eps);
     }
     __syncthreads();
     for (int j = t; j < d; j += 256) {
-        float v = ((mode ? bf16(x[j]) : x[j])-mean) * inv;
-        float g = w ? w[j] : 1;
-        if (mode) g = bf16(g) + (mode == 1);
-        v = v*g + (b ? (mode ? bf16(b[j]) : b[j]) : 0);
-        out[j] = mode ? bf16(v) : v;
+        const float v=(bf16_in?bf16(x[j]):x[j])*inv*(w?w[j]:1.f);
+        out[j]=bf16_out?bf16(v):v;
     }
+}
+
+// Reference reduction order and BF16 round trips, with accurate libdevice trig even in a fast-math build.
+__global__ void index_norm_rope(float* x,const float* w,const float* bias,int start,int heads,
+                                float eps,float theta,bool layer_norm) {
+    const int d=threadIdx.x, row=blockIdx.x;
+    x+=size_t(row)*ix_dim;
+    __shared__ float sum[ix_dim],squares[ix_dim],rotary[32];
+    const float raw=bf16(x[d]);
+    sum[d]=raw;squares[d]=raw*raw;
+    __syncthreads();
+    for(int stride=ix_dim/2;stride;stride/=2){
+        if(d<stride){sum[d]+=sum[d+stride];squares[d]+=squares[d+stride];}
+        __syncthreads();
+    }
+    const float mean=layer_norm?sum[0]/ix_dim:0.f;
+    const float inv=rsqrtf(squares[0]/ix_dim-mean*mean+eps);
+    float value=bf16((raw-mean)*inv*(bf16(w[d])+(layer_norm?0.f:1.f))+(bias?bf16(bias[d]):0.f));
+    if(d<32)rotary[d]=value;
+    __syncthreads();
+    if(d<32){
+        const int j=d%16;
+        const float angle=(start+row/heads)*__fdiv_rn(1.f,__nv_powf(theta,float(j)/16));
+        const float c=bf16(__nv_cosf(angle)),s=bf16(__nv_sinf(angle));
+        value=bf16(d<16?rotary[j]*c-rotary[j+16]*s:rotary[j]*s+rotary[j+16]*c);
+    }
+    x[d]=value;
 }
 // Concatenate two dense rows without submitting two DMA copies per token.
 __global__ void concat_rows(const float* a,const float* b,float* out,int rows,int dim) {
@@ -61,17 +93,16 @@ __global__ void concat_rows(const float* a,const float* b,float* out,int rows,in
 }
 
 __global__ void rope(float* v, int width, int heads, int rot, int start, float theta,
-                     const float* factors, int mode) {
+                     const float* factors) {
     const int i = threadIdx.x, row = blockIdx.x, half = rot/2;
     if (i >= half) return;
     v += size_t(row)*width;
     const float angle = (start+row/heads) * powf(theta, -float(i)/half) / (factors ? factors[i] : 1.f);
-    float c = cosf(angle), s = sinf(angle);
-    if (mode) { c = bf16(c); s = bf16(s); }
+    const float c = cosf(angle), s = sinf(angle);
     const float a=v[i], b=v[i+half];
     const float u=a*c-b*s, y=b*c+a*s;
-    v[i]=mode ? bf16(u) : u;
-    v[i+half]=mode ? bf16(y) : y;
+    v[i]=u;
+    v[i+half]=y;
 }
 __global__ void to_f16(const float* x, __half* y, size_t n) {
     size_t i = size_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -145,14 +176,14 @@ __global__ void store_kv(const float* x, uint8_t* cache, int start, int capacity
     if (!(tid%32)) *(reinterpret_cast<__half*>(p))=__float2half(s);
     ((int8_t*)p)[2+tid%32]=(int8_t)(s ? roundf(a/s):0);
 }
-__global__ void store_index(const float* k,const float* z,__nv_bfloat16* kz,int start) {
+__global__ void store_index(const float* k,const float* z,__nv_bfloat16* kz,int start,int capacity) {
     const int c=threadIdx.x, i=blockIdx.x;
-    const size_t dst=size_t(start+i)*2*ix_dim+c, src=size_t(i)*ix_dim+c;
+    const size_t dst=size_t((start+i)%capacity)*2*ix_dim+c, src=size_t(i)*ix_dim+c;
     kz[dst]=__float2bfloat16(k[src]);kz[dst+ix_dim]=__float2bfloat16(z[src]);
 }
-__global__ void summarize(const __nv_bfloat16* kz,__half* summaries,int first) {
+__global__ void summarize(const __nv_bfloat16* kz,__half* summaries,int first,int capacity) {
     const int r=first+blockIdx.x,c=threadIdx.x;
-    kz += size_t(r)*region*ix_dim*2;
+    kz += size_t(r%(capacity/region))*region*ix_dim*2;
     float m=-CUDART_INF_F;
     // The reference subtracts one maximum for the whole region. With the denominator
     // floor that choice also matters for extremely small weights.
@@ -168,22 +199,32 @@ __global__ void summarize(const __nv_bfloat16* kz,__half* summaries,int first) {
         const float w=expf(__bfloat162float(kz[(2*j+1)*ix_dim+c])-max_all);
         num+=w*__bfloat162float(kz[2*j*ix_dim+c]);den+=w;
     }
-    summaries[size_t(r)*ix_dim+c]=__float2half(e4m3(bf16(num/fmaxf(den,1e-20f))));
+    summaries[size_t(r)*ix_dim+c]=__float2half(e4m3(bf16(den>0?num/fmaxf(den,1e-20f):0.f)));
 }
 __global__ void query_proxy(const float* q,__half* out,size_t n) {
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if(i<n)out[i]=__float2half(e4m3(q[i]));
 }
-__global__ void reduce_scores(const float* dots,const float* w,float* scores,int nr,int n,int first) {
+__device__ inline bool csa_visible(const __half* summaries,int r,int pos) {
+    return r<pos/region&&isfinite(__half2float(summaries[size_t(r)*ix_dim]));
+}
+__device__ inline float csa_head_score(float dot,float weight) {
+    return fmaxf(0.f,dot)*bf16(weight)*csa_score_scale;
+}
+__global__ void reduce_scores(const float* dots,const float* w,const __half* summaries,
+                              float* scores,int nr,int n,int first) {
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if(i>=size_t(n)*providers*nr)return;
     const int r=i%nr, group=i/nr, q=group/providers;
-    float s=0;
-    for(int h=0;h<4;++h) {
-        const int ih=(group%providers)*4+h;
-        s+=fmaxf(dots[(size_t(q)*ix_heads+ih)*nr+r],0.f)*bf16(w[q*ix_heads+ih]);
+    float s=-CUDART_INF_F;
+    if(csa_visible(summaries,r,first+q)){
+        s=0.f;
+        for(int h=0;h<4;++h) {
+            const int ih=(group%providers)*4+h;
+            s+=csa_head_score(dots[(size_t(q)*ix_heads+ih)*nr+r],w[q*ix_heads+ih]);
+        }
     }
-    scores[i]=r < (first+q)/region ? s*.015625f : -CUDART_INF_F;
+    scores[i]=s;
 }
 __device__ inline unsigned radix(float f) {
     const unsigned i=__float_as_uint(f == 0 ? 0.f : f);
@@ -291,10 +332,11 @@ __global__ void attention(const float* q,const uint8_t* k,const uint8_t* v,const
     for(int c=0;c<6;++c)partial[size_t(which)*192+lane+32*c]=a[c];
     if(!lane){stats[2*which]=maxval;stats[2*which+1]=sum;}
 }
+constexpr int attention_merge_short_tiles=33;
 __global__ void attention_merge(const float* part,const float* stats,float* out,int tiles) {
     const int c=threadIdx.x,h=blockIdx.x;
     part+=size_t(h)*tiles*192;stats+=size_t(h)*tiles*2;
-    __shared__ float weights[33],sum;
+    __shared__ float weights[attention_merge_short_tiles],sum;
     if(!c){
         float m=-CUDART_INF_F;
         for(int i=0;i<tiles;++i)m=fmaxf(m,stats[i*2]);
@@ -305,5 +347,42 @@ __global__ void attention_merge(const float* part,const float* stats,float* out,
     float y=0;
     for(int i=0;i<tiles;++i)y+=weights[i]*part[size_t(i)*192+c];
     out[size_t(h)*192+c]=sum?y/sum:0;
+}
+
+// One block per query/head, with bounded shared memory regardless of the prefix length.
+__global__ void attention_merge_long(const float* part,const float* stats,float* out,int tiles) {
+    constexpr int width=192, warps=width/32;
+    const int c=threadIdx.x,h=blockIdx.x;
+    part+=size_t(h)*tiles*width;stats+=size_t(h)*tiles*2;
+    __shared__ float warp_values[warps],weights[width],maximum,sum;
+    float m=-CUDART_INF_F;
+    for(int i=c;i<tiles;i+=width)m=fmaxf(m,stats[2*i]);
+    for(int j=16;j;j>>=1)m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,j));
+    if(c%32==0)warp_values[c/32]=m;
+    __syncthreads();
+    if(!c){
+        maximum=warp_values[0];
+        for(int i=1;i<warps;++i)maximum=fmaxf(maximum,warp_values[i]);
+    }
+    __syncthreads();
+    float y=0,d=0;
+    for(int at=0;at<tiles;at+=width){
+        const int i=at+c;
+        const float w=i<tiles&&isfinite(stats[2*i])?expf(stats[2*i]-maximum):0;
+        if(i<tiles)d+=w*stats[2*i+1];
+        weights[c]=w;
+        __syncthreads();
+        for(int j=0;j<min(tiles-at,width);++j)y+=weights[j]*part[size_t(at+j)*width+c];
+        __syncthreads();
+    }
+    d=warp_sum(d);
+    if(c%32==0)warp_values[c/32]=d;
+    __syncthreads();
+    if(!c){
+        sum=0;
+        for(int i=0;i<warps;++i)sum+=warp_values[i];
+    }
+    __syncthreads();
+    out[size_t(h)*width+c]=sum?y/sum:0;
 }
 } // namespace step5::gpu

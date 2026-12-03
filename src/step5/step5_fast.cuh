@@ -39,13 +39,12 @@ __global__ void fused_scores(const __half* queries,const float* weights,const __
         const int r=r0+i/providers,provider=i%providers;
         if(r>=nr)continue;
         float score=-CUDART_INF_F;
-        if(r<(first+qi)/region){
+        if(csa_visible(summaries,r,first+qi)){
             score=0.f;
 #pragma unroll
             for(int h=0;h<4;++h)
-                score+=fmaxf(products[warp][(i/providers)*D+provider*4+h],0.f)
-                    *bf16(weights[qi*ix_heads+provider*4+h]);
-            score*=.015625f;
+                score+=csa_head_score(products[warp][(i/providers)*D+provider*4+h],
+                                      weights[qi*ix_heads+provider*4+h]);
         }
         scores[(size_t(qi)*providers+provider)*nr+r]=score;
     }

@@ -374,6 +374,79 @@ class GlmThinkingLevels(unittest.TestCase):
         self.assertEqual([budget_effort(n)["reasoning_effort"] for n in (1024, 4096, 16384)], ["low", "high", "max"])
 
 
+class Step5ThinkingLevels(unittest.TestCase):
+    """Step-5 is ChatML, but its native level names are not Qwen's."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        import contextlib
+
+        stack = contextlib.ExitStack()
+        cls.addClassCleanup(stack.close)
+        p = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "chat_template.jinja"
+        p.write_text(
+            "{# <|im_start|>tool_response <im_patch> <function= tool | tojson #}"
+            "{% if reasoning_effort is defined %}Reasoning: {{ reasoning_effort }}\n{% endif %}"
+            "{{ messages[-1].content }}{% if add_generation_prompt %}<think>{% endif %}",
+            encoding="utf-8",
+        )
+        cls.tok = ByteTokenizer()
+        cls.engine = RecordingPrompt(cls.tok, "</think>OK", max_context=4096)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(p), model_name="custom-model-name")
+        cls.svc.default_effort = "high"
+        cls.httpd = serve(cls.svc, port=0)
+        stack.callback(cls.httpd.server_close)
+        stack.callback(cls.httpd.shutdown)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    def post(self, path, body):
+        status, response = MaxTokens.post(self, path, body)
+        self.assertEqual(status, 200, response)
+        return response
+
+    def test_native_levels_reach_the_engine_through_all_apis(self):
+        messages = [{"role": "user", "content": "Test"}]
+        for effort in ("low", "medium", "high"):
+            for path, body in (
+                ("/v1/chat/completions", {"messages": messages, "reasoning_effort": effort, "max_tokens": 64}),
+                ("/v1/responses", {"input": "Test", "reasoning": {"effort": effort}, "max_output_tokens": 64}),
+                ("/v1/messages", {"messages": messages, "output_config": {"effort": effort}, "max_tokens": 64}),
+            ):
+                with self.subTest(path=path, effort=effort):
+                    self.post(path, body)
+                    self.assertIn(f"Reasoning: {effort}\n", self.tok.decode(self.engine.last_ids))
+
+    def test_tokenize_shows_default_override_and_legacy_max(self):
+        messages = [{"role": "user", "content": "Test"}]
+        for extra, expected in (
+            ({}, "Reasoning: high\n"),
+            ({"reasoning_effort": "max"}, "Reasoning: high\n"),
+            ({"reasoning_effort": "xhigh"}, "Reasoning: high\n"),
+            ({"reasoning_effort": "auto"}, "Test<think>"),
+            ({"reasoning_effort": "none"}, "Test<think></think>"),
+            ({"chat_template_kwargs": {"reasoning_effort": "medium"}}, "Reasoning: medium\n"),
+        ):
+            with self.subTest(extra=extra):
+                tokens = self.post("/tokenize", {"messages": messages, **extra})["tokens"]
+                prompt = self.post("/detokenize", {"tokens": tokens})["content"]
+                self.assertEqual(prompt, expected if expected.startswith("Test") else expected + "Test<think>")
+        with unittest.mock.patch.object(self.svc, "shared", {"reasoning_effort": "medium"}):
+            ids = self.post("/tokenize", {"messages": messages})["tokens"]
+            self.assertIn("Reasoning: medium\n", self.tok.decode(ids))
+            self.post("/v1/chat/completions", {"messages": messages, "reasoning_effort": "high", "max_tokens": 64})
+            self.assertIn("Reasoning: high\n", self.tok.decode(self.engine.last_ids))
+
+    def test_health_reports_effective_default_and_no_max_option(self):
+        for configured, expected in (("medium", "medium"), ("high", "high"), ("max", "high"), ("auto", "auto")):
+            with self.subTest(configured=configured), unittest.mock.patch.object(self.svc, "default_effort", configured):
+                with urllib.request.urlopen(self.base + "/health", timeout=10) as result:
+                    health = json.load(result)
+                self.assertEqual(health["defaults"]["reasoning_effort"], expected)
+                self.assertEqual(health["thinking_family"], "step5")
+                self.assertEqual(health["thinking_levels"], ["none", "auto", "low", "medium", "high"])
+
+
 class SpelledStopMarker(unittest.TestCase):
     """GLM-5.3 sometimes writes its turn's end, <|user|>, out of ordinary pieces: the answer must end there, and a
     '<|' that is not a marker must still reach the client."""
@@ -646,6 +719,23 @@ class SamplingKeys(unittest.TestCase):
         self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=100))
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
+
+    def test_step5_top_k_off_uses_full_vocabulary(self):
+        from serve.server import sampling_defaults_from_config
+        sampling = {"temperature": 1.0, "top_p": 0.95, "top_k": 0}
+        cfg = {"exe": "/tmp/maya-step5", "installer": {"family": "step5"}, "sampling": sampling}
+        self.assertEqual(sampling_defaults_from_config(cfg), sampling)
+        with self.assertRaises(SystemExit):
+            sampling_defaults_from_config({"sampling": sampling})
+
+        engine = StrataEngine.__new__(StrataEngine)
+        keys = engine._request_sampling_keys(sampling)
+        self.assertIn("top_k=64", keys.split())
+        engine.info = {"engine_kind": "step5"}
+        keys = engine._request_sampling_keys(sampling)
+        self.assertEqual(keys.split(), ["temperature=1.0", "top_p=0.95", "top_k=0"])
+        self.assertIn("top_k=40", engine._request_sampling_keys({**sampling, "top_k": 40}).split())
+        self.assertEqual(engine._request_sampling_keys({**sampling, "temperature": 0}).split(), ["temperature=0"])
 
     def test_tune_keys(self):
         k = self.keys(temperature=0, strata_tune={"pcie_frac": 0.2, "spec_min_p": 0.7})

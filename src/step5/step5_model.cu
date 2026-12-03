@@ -39,6 +39,13 @@ static void blas(cublasStatus_t v, const char* op) {
 constexpr uint64_t MiB = 1024*1024;
 static unsigned grid(size_t n) { return unsigned((n+255)/256); }
 static bool expert(const Tensor* t) { return t->shape.size()==3; }
+static bool uses_layer_weight(const std::string& name,bool csa) { return csa||!name.starts_with("indexer."); }
+constexpr uint64_t dense_partial_limit = 128*MiB;
+static bool can_index_attention(const Layer& l) { return l.heads==l.kv_heads*gpu::indexed_heads; }
+static uint64_t partial_row_bytes(const Layer& l,int tokens,bool indexed) {
+    const int tile=indexed&&can_index_attention(l)?gpu::indexed_tile:gpu::tile;
+    return uint64_t(l.heads)*(1+(tokens-1)/tile)*194*sizeof(float);
+}
 
 // Each allocation remembers its device. Allocation is lazy for scratch but bounded by its preflight budget.
 struct Buffer {
@@ -267,7 +274,8 @@ struct Device {
 
 struct LayerState {
     const Layer* l=nullptr;
-    int id=0, device=0, slots=0;
+    int id=0, device=0, slots=0, index_rows=0;
+    bool q8=false;
     Buffer dense, k, v, kz, summary, pool, device_slots;
     std::map<std::string,Mat> mats;
     std::vector<int> by_expert, resident;
@@ -291,11 +299,12 @@ struct LayerState {
         if(old>=0)by_expert[old]=-1;
         by_expert[id]=slot_id;resident[slot_id]=id;
     }
-    void load(Device& g,const Pack& pack,int keep,int ctx,int chunk,bool q8) {
+    void load(Device& g,const Pack& pack,int keep,int ctx,int chunk,bool use_q8,bool csa) {
+        q8=use_q8;
         size_t all=0;
-        for(auto& [name,t]:l->weights)if(!expert(t))all+=(t->bytes+255)&~size_t(255);
+        for(auto& [name,t]:l->weights)if(!expert(t)&&uses_layer_weight(name,csa))all+=(t->bytes+255)&~size_t(255);
         auto* d=dense.use(all);
-        for(auto& [name,t]:l->weights)if(!expert(t)){
+        for(auto& [name,t]:l->weights)if(!expert(t)&&uses_layer_weight(name,csa)){
             g.upload(d,t->data,t->bytes);
             if(name=="indexer.proj.weight" && t->type==0){
                 const size_t n=t->bytes/sizeof(float);
@@ -307,7 +316,11 @@ struct LayerState {
         const int row=q8?204:384;
         slots=l->sliding?std::min(ctx,pack.window+chunk+3):ctx;
         k.use(size_t(slots)*l->kv_heads*row);v.use(size_t(slots)*l->kv_heads*row);
-        if(!l->sliding){kz.use(size_t(slots)*1024);summary.use(size_t(slots/8)*512);}
+        if(csa&&!l->sliding){
+            index_rows=csa_index_rows(ctx,chunk);
+            kz.use<__nv_bfloat16>(size_t(index_rows)*2*gpu::ix_dim);
+            summary.use<__half>(size_t(ctx/gpu::region)*gpu::ix_dim);
+        }
         if(l->moe){
             for(int i=0;i<3;++i) {
                 we[i]=l->get(i==0?"ffn_gate_exps.weight":i==1?"ffn_up_exps.weight":"ffn_down_exps.weight");
@@ -408,6 +421,7 @@ struct Model::Impl {
     std::vector<float> hhost,prev_h,media;
     std::vector<Work> pending;
     uint64_t writes=0,swaps=0,mtp_prefill_rows=0,mtp_prefill_pipeline=0;
+    uint64_t mtp_decode_kv_head_rows=0;
     int mtp_warm_from=0;
     bool prompt_batch=false,batch_profile_dirty=false;
     bool stage_cache_active=false;
@@ -432,15 +446,21 @@ struct Model::Impl {
         std::vector<DeviceRoom> rooms;
         std::vector<LayerCost> costs;
         int n=p.trunk+(o.drafting?p.mtp:0);
-        uint64_t draft_cost=0, max_expert=0;
+        uint64_t draft_cost=0, max_expert=0, dense_partials=0;
+        const bool csa=!o.dense_attention;
         int max_width=std::max(2*p.embd,4096);
         for(int i=0;i<n;++i){
             auto& l=p.layers[i];
             max_width=std::max({max_width,l.ff,l.heads*192});
-            LayerCost c{cache_bytes(p,l,o.context,o.chunk,o.q8),0,l.moe?p.experts:0};
+            LayerCost c{cache_bytes(p,l,o.context,o.chunk,o.uses_q8(l.sliding),csa),0,l.moe?p.experts:0};
             for(auto& [name,t]:l.weights){
                 if(expert(t))c.expert+=t->bytes/p.experts;
-                else c.fixed+=(t->bytes+255)&~size_t(255);
+                else if(uses_layer_weight(name,csa))c.fixed+=(t->bytes+255)&~size_t(255);
+            }
+            if(!csa&&!l.sliding){
+                // Requests may enable the smaller indexed tiles. Reserve for that case too.
+                const auto row=partial_row_bytes(l,o.context,true);
+                dense_partials=std::max(dense_partials,std::max(row,std::min(row*o.chunk,dense_partial_limit)));
             }
             max_expert=std::max(max_expert,c.expert);
             // One CUDA allocation per layer cache and weight group, plus allocator granularity.
@@ -456,8 +476,9 @@ struct Model::Impl {
         // Attention's tiled partials are the largest activation allocation. Score GEMMs are
         // sliced to <= 8 queries, so their scratch depends on context but not the prompt chunk.
         const uint64_t miss_slot=o.misses!=MissMode::cpu&&max_expert<=32*MiB?max_expert:0;
-        const uint64_t work=192*MiB+miss_slot+uint64_t(o.chunk)*(max_width*18ull+128ull*17*194*4+uint64_t(p.used)*(p.embd*4+6144))+
-                            uint64_t(o.context/8)*8*20*4;
+        const uint64_t partials=std::max(uint64_t(o.chunk)*128*17*194*4,dense_partials);
+        const uint64_t work=192*MiB+miss_slot+partials+uint64_t(o.chunk)*(max_width*18ull+uint64_t(p.used)*(p.embd*4+6144))+
+                            (csa?uint64_t(o.context/8)*8*20*4:0);
         for(int id:o.gpus){
             if(id<0||id>=all||!unique.insert(id).second)throw std::runtime_error("invalid or duplicate GPU ID");
             CUDA(cudaSetDevice(id));
@@ -514,7 +535,7 @@ struct Model::Impl {
         load_profile(o.batch_profile, kBatchProfile, &LayerState::batch_visits, "expert batch profile");
         for(int i=0;i<n;++i){
             auto& l=layers[i];auto& g=*cards[l.device];g.set();
-            l.load(g,p,i<p.trunk?plan[i].residents:0,o.context,o.chunk,o.q8);
+            l.load(g,p,i<p.trunk?plan[i].residents:0,o.context,o.chunk,o.uses_q8(l.l->sliding),csa);
             if(i%8==0||i==n-1)std::fprintf(stderr,"INFO Step-5 loading layer %d/%d\n",i+1,n);
         }
         auto& hd=*cards[headdev];hd.set();
@@ -583,8 +604,8 @@ struct Model::Impl {
         }
     }
 
-    void norm(Device& g,const float* x,const float* w,float* y,int rows,int d) {
-        gpu::norm<<<rows,256,0,g.s>>>(x,w,nullptr,y,d,p.eps,0);
+    void norm(Device& g,const float* x,const float* w,float* y,int rows,int d,bool bf16_in=false,bool bf16_out=false) {
+        gpu::norm<<<rows,256,0,g.s>>>(x,w,y,d,p.eps,bf16_in,bf16_out);
     }
     void mlp(Device& g,Mat a,Mat b,Mat c,const float* x,float* y,int rows,float clamp) {
         const size_t n=size_t(rows)*a.t->shape[1];
@@ -595,16 +616,16 @@ struct Model::Impl {
     }
     void store_kv(Device& g,LayerState& l,float* k,const float* v,int rows,int pos,const float* freq=nullptr) {
         const int K=l.l->kv_heads;
-        gpu::rope<<<rows*K,128,0,g.s>>>(k,192,K,l.l->rope,pos,l.l->theta,freq,0);
-        gpu::store_kv<<<rows*K,192,0,g.s>>>(k,l.k.ptr(),pos,l.slots,K,o.q8);
-        gpu::store_kv<<<rows*K,192,0,g.s>>>(v,l.v.ptr(),pos,l.slots,K,o.q8);
+        gpu::rope<<<rows*K,128,0,g.s>>>(k,192,K,l.l->rope,pos,l.l->theta,freq);
+        gpu::store_kv<<<rows*K,192,0,g.s>>>(k,l.k.ptr(),pos,l.slots,K,l.q8);
+        gpu::store_kv<<<rows*K,192,0,g.s>>>(v,l.v.ptr(),pos,l.slots,K,l.q8);
     }
     void draft_kv(Device& g,LayerState& l,const float* x,int rows,int pos) {
         const int K=l.l->kv_heads,e=p.embd;
         auto* normed=g.get("norm",size_t(rows)*e);
         auto* k=g.get("k",size_t(rows)*K*192);
         auto* v=g.get("v",size_t(rows)*K*192);
-        norm(g,x,l.fp("attn_norm.weight"),normed,rows,e);
+        norm(g,x,l.fp("attn_norm.weight"),normed,rows,e,false,o.bf16_boundaries);
         g.mm(l.mat("attn_k.weight"),normed,k,rows);
         g.mm(l.mat("attn_v.weight"),normed,v,rows);
         if(const auto* knorm=l.fp("attn_k_norm.weight"))norm(g,k,knorm,k,rows*K,192);
@@ -629,42 +650,52 @@ struct Model::Impl {
                 {wv.d,wv.t->row_bytes,8,e,K*192,rows,xq,xd,v,size_t(K)*192}
             };
             g.qkv_graph({4*l.id+rows-1,reinterpret_cast<uintptr_t>(x)},[&]{
-                norm(g,x,l.fp("attn_norm.weight"),normed,rows,e);
+                norm(g,x,l.fp("attn_norm.weight"),normed,rows,e,false,o.bf16_boundaries);
                 gpu::quant_act<<<dim3(e/32,rows),32,0,g.s>>>(normed,xq,xd,e);
                 if(!iq::mv(jobs,3,g.s))throw std::runtime_error("Step-5 QKV graph projection failed");
                 if(qnorm)norm(g,q,qnorm,q,rows*H,192);
                 if(knorm)norm(g,k,knorm,k,rows*K,192);
             });
         }else{
-            norm(g,x,l.fp("attn_norm.weight"),normed,rows,e);
+            norm(g,x,l.fp("attn_norm.weight"),normed,rows,e,false,o.bf16_boundaries);
             g.mm(wq,normed,q,rows);g.mm(wk,normed,k,rows);g.mm(wv,normed,v,rows);
             if(qnorm)norm(g,q,qnorm,q,rows*H,192);
             if(knorm)norm(g,k,knorm,k,rows*K,192);
         }
         const float* freq=nullptr;
         if(!l.l->sliding && p.find("rope_freqs.weight"))freq=g.buffers.at("rope").ptr<float>();
-        gpu::rope<<<rows*H,128,0,g.s>>>(q,192,H,l.l->rope,pos,l.l->theta,freq,0);
+        gpu::rope<<<rows*H,128,0,g.s>>>(q,192,H,l.l->rope,pos,l.l->theta,freq);
         store_kv(g,l,k,v,rows,pos,freq);
-        if(!l.l->sliding){
+        if(!l.l->sliding&&o.dense_attention){
+            // Full causal attention has context-dependent scratch. Bound it by slicing queries,
+            // but never truncate the keys. A single query may exceed the cap at very long context.
+            const auto row=partial_row_bytes(*l.l,pos+rows,o.indexed);
+            const int batch=int(std::clamp<uint64_t>(dense_partial_limit/row,1,rows));
+            for(int s=0;s<rows;s+=batch){
+                const int b=std::min(batch,rows-s);
+                attention(g,l,q+size_t(s)*H*192,a+size_t(s)*H*192,nullptr,b,pos+s);
+                ++g.stats.dense_attention_calls;
+            }
+        }else if(!l.l->sliding){
             auto* ix=g.get("ix.input",size_t(rows)*e);
             auto* ik=g.get("ix.key",size_t(rows)*256);
             auto* iz=g.get("ix.z",size_t(rows)*256);
             gpu::round_bf16<<<grid(size_t(rows)*e),256,0,g.s>>>(normed,ix,size_t(rows)*e);
             g.mm_index(l.mat("indexer.k_proj.weight"),ix,ik,rows);
             g.mm_index(l.mat("indexer.z_proj.weight"),ix,iz,rows);
-            gpu::norm<<<rows,256,0,g.s>>>(ik,l.fp("indexer.k_norm.weight"),l.fp("indexer.k_norm.bias"),ik,256,p.eps,2);
-            gpu::rope<<<rows,32,0,g.s>>>(ik,256,1,32,pos,l.l->theta,nullptr,1);
-            gpu::store_index<<<rows,256,0,g.s>>>(ik,iz,l.kz.ptr<__nv_bfloat16>(),pos);
-            const int r0=pos/8,r1=(pos+rows)/8;
-            if(r1>r0)gpu::summarize<<<r1-r0,256,0,g.s>>>(l.kz.ptr<__nv_bfloat16>(),l.summary.ptr<__half>(),r0);
+            gpu::index_norm_rope<<<rows,256,0,g.s>>>(
+                ik,l.fp("indexer.k_norm.weight"),l.fp("indexer.k_norm.bias"),pos,1,p.eps,l.l->theta,true);
+            gpu::store_index<<<rows,256,0,g.s>>>(ik,iz,l.kz.ptr<__nv_bfloat16>(),pos,l.index_rows);
+            const int r0=pos/gpu::region,r1=(pos+rows)/gpu::region;
+            if(r1>r0)gpu::summarize<<<r1-r0,256,0,g.s>>>(l.kz.ptr<__nv_bfloat16>(),l.summary.ptr<__half>(),r0,l.index_rows);
             if((pos+rows-1)/8>gpu::budget){
                 auto* iq=g.get("ix.query",size_t(rows)*4096);
                 auto* weights=g.get("ix.weight",size_t(rows)*16);
                 auto* ih=g.get<__half>("ix.proxy",size_t(rows)*4096);
                 g.mm_index(l.mat("indexer.q_proj.weight"),ix,iq,rows);
                 g.mm(l.mat("indexer.proj.weight"),ix,weights,rows);
-                gpu::norm<<<rows*16,256,0,g.s>>>(iq,l.fp("indexer.q_norm.weight"),nullptr,iq,256,p.eps,1);
-                gpu::rope<<<rows*16,32,0,g.s>>>(iq,256,16,32,pos,l.l->theta,nullptr,1);
+                gpu::index_norm_rope<<<rows*16,256,0,g.s>>>(
+                    iq,l.fp("indexer.q_norm.weight"),nullptr,pos,16,p.eps,l.l->theta,false);
                 gpu::query_proxy<<<grid(size_t(rows)*4096),256,0,g.s>>>(iq,ih,size_t(rows)*4096);
                 constexpr float one=1,zero=0;
                 for(int s=0;s<rows;s+=8){
@@ -681,9 +712,11 @@ struct Model::Impl {
                         BLAS(cublasGemmEx(g.handle,CUBLAS_OP_T,CUBLAS_OP_N,nr,b*16,256,&one,l.summary.ptr(),
                             CUDA_R_16F,256,ih+size_t(s)*4096,CUDA_R_16F,256,&zero,dots,CUDA_R_32F,nr,
                             CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
-                        gpu::reduce_scores<<<grid(size_t(nr)*b*4),256,0,g.s>>>(dots,weights+size_t(s)*16,scores,nr,b,pos+s);
+                        gpu::reduce_scores<<<grid(size_t(nr)*b*4),256,0,g.s>>>(
+                            dots,weights+size_t(s)*16,l.summary.ptr<__half>(),scores,nr,b,pos+s);
                     }
                     gpu::select_regions<<<b*4,256,0,g.s>>>(scores,ids,nr,pos+s,b);
+                    ++g.stats.csa_select_calls;
                     attention(g,l,q+size_t(s)*H*192,a+size_t(s)*H*192,ids,b,pos+s);
                 }
             } else attention(g,l,q,a,nullptr,rows,pos);
@@ -700,22 +733,25 @@ struct Model::Impl {
     void attention(Device& g,LayerState& l,const float* q,float* out,const int* ids,int rows,int pos) {
         int count=l.l->sliding?std::min(p.window,pos+rows):ids?gpu::selected:pos+rows;
         const int heads=l.l->heads,kv=l.l->kv_heads;
-        // The large unselected dense batches keep their old workspace bound.
-        const bool fast=o.indexed&&heads==kv*gpu::indexed_heads&&(ids||l.l->sliding||rows<=8);
+        // Normal CSA keeps the old prefill workspace bound. Dense slices its queries above.
+        const bool fast=o.indexed&&can_index_attention(*l.l)&&(ids||l.l->sliding||rows<=8||o.dense_attention);
         const int tile=fast?gpu::indexed_tile:gpu::tile,tiles=(count+tile-1)/tile;
         const size_t groups=size_t(rows)*heads*tiles;
         auto* exp=g.get("attn.partial",groups*192);auto* scale=g.get("attn.stats",groups*2);
         const int window=l.l->sliding?p.window:0;
         if(fast){
             const dim3 blocks(kv,tiles,rows);
-            if(o.q8)gpu::indexed_attention<true><<<blocks,128,0,g.s>>>(
+            if(l.q8)gpu::indexed_attention<true><<<blocks,128,0,g.s>>>(
                 q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,heads,kv,l.slots,window,tiles);
             else gpu::indexed_attention<false><<<blocks,128,0,g.s>>>(
                 q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,heads,kv,l.slots,window,tiles);
             ++g.stats.indexed_calls;
         }else gpu::attention<<<(groups+3)/4,128,0,g.s>>>(q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,rows,heads,
-                       kv,l.slots,window,tiles,o.q8);
-        gpu::attention_merge<<<rows*heads,192,0,g.s>>>(exp,scale,out,tiles);
+                       kv,l.slots,window,tiles,l.q8);
+        if(tiles<=gpu::attention_merge_short_tiles)
+            gpu::attention_merge<<<rows*heads,192,0,g.s>>>(exp,scale,out,tiles);
+        else
+            gpu::attention_merge_long<<<rows*heads,192,0,g.s>>>(exp,scale,out,tiles);
     }
 
     struct TokenPlan {
@@ -1054,9 +1090,10 @@ struct Model::Impl {
         attn(g,l,x,rows,pos);
         const size_t ne=size_t(rows)*p.embd;
         auto* normed=g.get("norm",ne),*y=g.get("layer.result",ne);
-        norm(g,x,l.fp("ffn_norm.weight"),normed,rows,p.embd);
+        norm(g,x,l.fp("ffn_norm.weight"),normed,rows,p.embd,false,o.bf16_boundaries);
         if(l.l->moe)moe(g,l,normed,y,rows,pos);
-        else mlp(g,l.mat("ffn_gate.weight"),l.mat("ffn_up.weight"),l.mat("ffn_down.weight"),normed,y,rows,0);
+        // The GGUF shared/dense clamp also applies to the non-MoE FFN layers.
+        else mlp(g,l.mat("ffn_gate.weight"),l.mat("ffn_up.weight"),l.mat("ffn_down.weight"),normed,y,rows,l.l->shared_clamp);
         gpu::add<<<grid(ne),256,0,g.s>>>(x,y,ne);
         CUDA(cudaPeekAtLastError());
     }
@@ -1178,7 +1215,10 @@ struct Model::Impl {
     std::vector<float> logits(Device& g,const float* x,Mat w,const float* wn) {
         g.set();
         auto* nx=g.get("out.norm",p.embd);auto* ny=g.get("out.logits",p.vocab);
-        norm(g,x,wn,nx,1,p.embd);g.mm(w,nx,ny,1);
+        // StepFun/vLLM round the residual before final RMSNorm and feed
+        // BF16 to the head; quantized GGUF projections remain native.
+        norm(g,x,wn,nx,1,p.embd,o.bf16_boundaries,o.bf16_boundaries);
+        g.mm(w,nx,ny,1);
         std::vector<float> logits(p.vocab);g.download(logits.data(),ny,logits.size()*sizeof(float));
         return logits;
     }
@@ -1199,8 +1239,8 @@ struct Model::Impl {
         auto* z=g.get("draft.concat",size_t(rows)*2*e);
         auto* x=g.get("draft.state",size_t(rows)*e);
         g.upload(d,h,size_t(rows)*e*sizeof(float));g.upload(a,embeddings.data(),embeddings.size()*sizeof(float));
-        norm(g,d,l.fp("nextn.hnorm.weight"),d,rows,e);
-        norm(g,a,l.fp("nextn.enorm.weight"),a,rows,e);
+        norm(g,d,l.fp("nextn.hnorm.weight"),d,rows,e,o.bf16_boundaries,o.bf16_boundaries);
+        norm(g,a,l.fp("nextn.enorm.weight"),a,rows,e,o.bf16_boundaries,o.bf16_boundaries);
         if(kv_only)gpu::concat_rows<<<grid(size_t(rows)*2*e),256,0,g.s>>>(a,d,z,rows,e);
         else for(int i=0;i<rows;++i){
             g.device_copy(z+size_t(i)*2*e,a+size_t(i)*e,e*sizeof(float));
@@ -1217,7 +1257,7 @@ struct Model::Impl {
         if(start==0){prev_h.assign(p.embd,0);draft_pos=0;}
         if(start!=draft_pos||count>batch||start!=first)throw std::runtime_error("MTP cache does not match the committed prefix");
         const int e=p.embd;
-        const bool kv_only=prompt_batch&&o.mtp_prefill;
+        const bool prefill_kv=prompt_batch&&o.mtp_prefill;
         // Keep the original microbatch sizes at the window boundary and after pipelining.
         // A short slice could switch quant GEMM to GEMV and change the draft cache numerics.
         for(int offset=0;offset<count;offset+=o.chunk){
@@ -1227,9 +1267,16 @@ struct Model::Impl {
                 std::vector<float> h(size_t(n)*e);
                 std::copy(prev_h.begin(),prev_h.end(),h.begin());
                 if(n>1)std::copy_n(src,size_t(n-1)*e,h.data()+e);
-                // Match the existing QKV graph path for short graph-enabled chunks.
-                for(int head=0;head<p.mtp;++head)mtp_forward(head,tokens+offset,h.data(),n,pos,true,
-                                                          kv_only&&!(o.graphs&&n<=4));
+                // Preserve the existing prefill path. During decode, the output
+                // of a dense sliding head is unused when committing tokens.
+                const bool commit_kv=!prompt_batch&&o.uses_q8(true)&&!o.graphs&&n<=4;
+                for(int head=0;head<p.mtp;++head){
+                    const auto& layer=*layers[p.trunk+head].l;
+                    const bool decode_kv=commit_kv&&layer.sliding&&!layer.moe;
+                    mtp_forward(head,tokens+offset,h.data(),n,pos,true,
+                                (prefill_kv&&!(o.graphs&&n<=4))||decode_kv);
+                    if(decode_kv)mtp_decode_kv_head_rows+=n;
+                }
                 if(prompt_batch)mtp_prefill_rows+=n;
             }
             prev_h.assign(src+size_t(n-1)*e,src+size_t(n)*e);
@@ -1266,6 +1313,8 @@ struct Model::Impl {
             result.cpu+=g->stats.cpu;result.gpu+=g->stats.gpu;
             result.fused_batches+=g->stats.fused_batches;
             result.indexed_calls+=g->stats.indexed_calls;
+            result.csa_select_calls+=g->stats.csa_select_calls;
+            result.dense_attention_calls+=g->stats.dense_attention_calls;
             result.graph_replays+=g->stats.graph_replays;
             result.gpu_routed+=g->stats.gpu_routed;
             result.miss_cpu_batches+=g->stats.miss_cpu_batches;
@@ -1278,10 +1327,11 @@ struct Model::Impl {
         }
         result.bytes=writes;result.swaps=swaps;
         result.mtp_prefill_rows=mtp_prefill_rows;result.mtp_prefill_pipeline=mtp_prefill_pipeline;
+        result.mtp_decode_kv_head_rows=mtp_decode_kv_head_rows;
         return result;
     }
     void memory_report() const {
-        uint64_t stage_cache_bytes=0;
+        uint64_t stage_cache_bytes=0,index_pending_bytes=0,index_summary_bytes=0;
         int stage_cache_gpus=0;
         for(size_t d=0;d<cards.size();++d){
             auto& g=*cards[d];g.set();
@@ -1291,6 +1341,7 @@ struct Model::Impl {
             int first=-1,last=-1,slots=0,missing=0;
             for(const auto& l:layers)if(l.device==int(d)){
                 const auto k=l.k.size+l.v.size+l.kz.size+l.summary.size;
+                index_pending_bytes+=l.kz.size;index_summary_bytes+=l.summary.size;
                 if(l.id>=p.trunk){drafter+=l.dense.size+k;continue;}
                 if(first<0)first=l.id;
                 last=l.id;weights+=l.dense.size;pool+=l.pool.size;kv+=k;
@@ -1305,6 +1356,8 @@ struct Model::Impl {
                 stage_cache_bytes+=g.stage_cache.size;++stage_cache_gpus;
             }
         }
+        std::cout<<"INFO csa_index_pending_bytes="<<index_pending_bytes
+                 <<" csa_index_summary_bytes="<<index_summary_bytes<<'\n';
         std::cout<<"INFO expert_stage_cache_bytes="<<stage_cache_bytes<<" expert_stage_cache_gpus="<<stage_cache_gpus<<'\n';
     }
 

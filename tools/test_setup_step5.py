@@ -37,6 +37,20 @@ class Step5(unittest.TestCase):
         self.assertEqual(models.settings_of(off)["draft"],"none")
         self.assertEqual(models.apply(off,{"draft":"external"})["installer"]["draft_source"],"external")
 
+    def test_global_and_sliding_kv_overrides_are_independent(self):
+        cfg=template(["--pack","/models/step5","--kv","q8"])
+        self.assertEqual(models.settings_of(cfg)["kv_swa"],"default")
+        self.assertEqual(models.settings_of(cfg)["kv_csa"],"default")
+        mixed=models.apply(cfg,{"kv_swa":"f16"})
+        self.assertEqual(models.flag(mixed["args"],"--kv"),"q8")
+        self.assertEqual(models.flag(mixed["args"],"--kv-swa"),"f16")
+        explicit=models.apply(mixed,{"kv_csa":"q8"})
+        self.assertEqual(models.settings_of(explicit)["kv_csa"],"q8")
+        self.assertEqual(models.settings_of(explicit)["kv_swa"],"f16")
+        self.assertNotIn("--kv-swa",models.apply(explicit,{"kv_swa":"default"})["args"])
+        with self.assertRaises(ValueError):
+            models.apply(cfg,{"kv_csa":"bad-format"})
+
     def test_unset_drafting_matches_runtime_model_default(self):
         cfg=template(["--pack","/models/step5"])
         self.assertEqual(models.settings_of(cfg)["draft"],"mtp")
@@ -94,7 +108,7 @@ class Step5(unittest.TestCase):
             experimental = ["--adaptive-mtp", "--no-expert-batch-profile", "--no-mtp-prefill-opt", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
             old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu",
                                          "--expert-batch-profile", "expert-batches.bin", "--expert-batch-gpu", "1",
-                                         "--expert-stage-cache-mib", "128", *experimental],
+                                         "--expert-stage-cache-mib", "128", "--attention-mode", "dense", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
                    "installer": {"model_dir": d, "draft_source": "external"}}
             with ExitStack() as stack:
@@ -131,6 +145,7 @@ class Step5(unittest.TestCase):
                         self.assertNotIn("--adaptive-mtp",flags)
                         self.assertNotIn("--no-expert-batch-profile",flags)
                         self.assertNotIn("--expert-stage-cache-mib",flags)
+                        self.assertNotIn("--attention-mode",flags)
                 args.drafting=None
                 for size in (0,256):
                     with self.subTest(stage_cache_mib=size):
@@ -138,6 +153,11 @@ class Step5(unittest.TestCase):
                         updated=json.loads(setup_local.setup(maya,args,old).read_text())
                         self.assertEqual(updated["args"].count("--expert-stage-cache-mib"),1)
                         self.assertEqual(models.flag(updated["args"],"--expert-stage-cache-mib"),str(size))
+                args.step5_attention="csa"
+                updated=json.loads(setup_local.setup(maya,args,old).read_text())
+                self.assertEqual(updated["args"].count("--attention-mode"),1)
+                self.assertEqual(models.flag(updated["args"],"--attention-mode"),"csa")
+                self.assertEqual(models.flag(run.call_args.args[0],"--attention-mode"),"csa")
             self.assertEqual(cfg["exe"],str(binary))
             self.assertEqual(cfg["port"],8092)
             self.assertEqual(cfg["gpu"],[2,3])
@@ -150,6 +170,7 @@ class Step5(unittest.TestCase):
             self.assertEqual(models.flag(cfg["args"],"--expert-batch-profile"),"expert-batches.bin")
             self.assertEqual(models.flag(cfg["args"],"--expert-batch-gpu"),"1")
             self.assertEqual(models.flag(cfg["args"],"--expert-stage-cache-mib"),"128")
+            self.assertEqual(models.flag(cfg["args"],"--attention-mode"),"dense")
             self.assertTrue(cfg["vision"]["step5_layout"])
             self.assertTrue(cfg["vision"]["gpu"])
             self.assertTrue(cfg["vision"]["resident"])

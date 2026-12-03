@@ -1,5 +1,6 @@
 #include "step5_adaptive.hpp"
 #include "step5_pack.hpp"
+#include "step5_sampling.hpp"
 #include <iostream>
 #include <sstream>
 #include <fstream>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <array>
 #include <charconv>
@@ -49,9 +51,9 @@ static MissMode miss_mode(std::string_view s) {
 struct Request {
     int n=0,top_k=0,penalty_n=0,think_budget=-1,think_end=-1;
     double temp=0,top_p=1,min_p=0,repeat=1,freq=0,present=0;
-    uint64_t seed=0;
+    std::optional<uint64_t> seed;
     int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1,gpu_router=-1,misses=-1;
-    int mtp_prefill=-1,stage_cache=-1;
+    int mtp_prefill=-1,stage_cache=-1,serial_verify=-1;
     bool trace_draft=false;
     bool freeze_experts=false;
     std::vector<int> tokens;
@@ -91,6 +93,10 @@ static Request request(const std::string& line) {
         else if(k=="gpu_router")r.gpu_router=integer(v);
         else if(k=="misses")r.misses=int(miss_mode(v));
         else if(k=="mtp_prefill")r.mtp_prefill=integer(v);
+        else if(k=="mtp_verify"){
+            if(v!="serial"&&v!="batch")throw std::runtime_error("mtp_verify must be batch or serial");
+            r.serial_verify=v=="serial";
+        }
         else if(k=="trace_draft")r.trace_draft=integer(v)!=0;
         else if(k=="stage_cache")r.stage_cache=int(integer(v)!=0);
         else if(k=="freeze_experts")r.freeze_experts=integer(v)!=0;
@@ -115,27 +121,7 @@ static int sample(std::vector<float> logits,const Request& r,const std::vector<i
             logits[id]=float((v<0?v*r.repeat:v/r.repeat)-r.freq*n-r.present);
         }
     }
-    for(float& x:logits)if(!std::isfinite(x))x=-INFINITY;
-    auto top=std::max_element(logits.begin(),logits.end());
-    if(!std::isfinite(*top))throw std::runtime_error("nonfinite target logits");
-    if(r.temp==0)return int(top-logits.begin());
-    std::vector<int> order(logits.size());
-    std::iota(order.begin(),order.end(),0);
-    const int k=r.top_k?std::min(int(order.size()),r.top_k):int(order.size());
-    auto cmp=[&](int a,int b){return logits[a]==logits[b]?a<b:logits[a]>logits[b];};
-    std::partial_sort(order.begin(),order.begin()+k,order.end(),cmp);
-    std::vector<double> weights;weights.reserve(k);
-    double sum=0;
-    for(int i=0;i<k;++i){
-        double w=std::exp((logits[order[i]]-*top)/r.temp);
-        if(w<r.min_p)break;
-        sum+=w;weights.push_back(w);
-    }
-    double keep=0;size_t count=0;
-    for(;count<weights.size()&&keep<r.top_p*sum;++count)keep+=weights[count];
-    double draw=std::generate_canonical<double,53>(rng)*keep;
-    for(size_t i=0;i<count;++i)if((draw-=weights[i])<=0)return order[i];
-    return order[0];
+    return choose_token(logits,r.temp,r.top_k,r.top_p,r.min_p,rng);
 }
 
 // Maya vision's file format: SVE1, number of spans, then start/count/width and F32 image rows.
@@ -179,6 +165,7 @@ struct Session {
     void reset(){history.clear();past_images.clear();current.clear();cached_draft=false;}
     double run(Request r,const std::atomic<bool>& stop) {
         const bool drafting=o.drafting&&draft_limit>0&&r.spec>1;
+        const bool serial=drafting&&(r.serial_verify<0?o.serial_verify:r.serial_verify!=0);
         if(drafting&&!cached_draft)reset();
         m.request_paths(r.grouped < 0 ? o.grouped : r.grouped != 0,
                         r.pipeline < 0 ? o.pipeline : r.pipeline != 0,drafting,o.learn&&!measuring&&!r.freeze_experts,
@@ -207,7 +194,14 @@ struct Session {
                 if(pos<int(reuse)&&!past_images.count(pos)){same=false;break;}
         }
         if(!same){ reset();reuse=0; }
-        std::mt19937_64 rng(r.seed);
+        std::mt19937_64 rng;
+        if(r.seed)rng.seed(*r.seed);
+        else if(r.n>0&&r.temp>0){
+            // No seed means fresh randomness. An explicit seed, including zero
+            // on the native wire, must keep the original MT19937-64 sequence.
+            std::random_device entropy;
+            rng.seed(std::uniform_int_distribution<uint64_t>{}(entropy));
+        }
         const auto before=m.counters();
         const auto start=Clock::now();
         for(int at=int(reuse);at<n&&!stop.load();){
@@ -246,9 +240,12 @@ struct Session {
                      <<" draft_width="<<policy.width<<" draft_changes="<<policy.changes
                      <<" fused_batches="<<now.fused_batches-before.fused_batches
                      <<" indexed_calls="<<now.indexed_calls-before.indexed_calls
+                     <<" csa_select_calls="<<now.csa_select_calls-before.csa_select_calls
+                     <<" dense_attention_calls="<<now.dense_attention_calls-before.dense_attention_calls
                      <<" graph_replays="<<now.graph_replays-before.graph_replays
                      <<" mtp_prefill_rows="<<now.mtp_prefill_rows-before.mtp_prefill_rows
                      <<" mtp_prefill_pipeline="<<now.mtp_prefill_pipeline-before.mtp_prefill_pipeline
+                     <<" mtp_decode_kv_head_rows="<<now.mtp_decode_kv_head_rows-old.mtp_decode_kv_head_rows
                      <<" gpu_routed="<<now.gpu_routed-before.gpu_routed
                      <<" miss_cpu_batches="<<now.miss_cpu_batches-before.miss_cpu_batches
                      <<" miss_gpu_batches="<<now.miss_gpu_batches-before.miss_gpu_batches
@@ -294,13 +291,13 @@ struct Session {
             const int accepted_before=accepted;
             std::vector<int> verify(1,tok); verify.insert(verify.end(),proposals.begin(),proposals.end());
             const auto verify_start=Clock::now();
-            m.forward(verify.data(),int(verify.size()),pos);
+            m.forward(verify.data(),serial?1:int(verify.size()),pos);
             int keep=1;
             history.push_back(tok);
             bool ended=false;
             for(int guess:proposals){
                 if(stop.load())break;
-                current=m.logits(keep-1);
+                current=m.logits(serial?0:keep-1);
                 const int next=sample(current,r,history,rng);
                 if(next==p.eos){
                     std::cout<<"T "<<next<<std::endl;++produced;
@@ -309,12 +306,20 @@ struct Session {
                 }
                 if(guess!=next){seed=next;break;}
                 std::cout<<"T "<<guess<<std::endl;
+                if(serial){
+                    // A proposed token only advances the target after acceptance.
+                    // Use the ordinary single-row CUDA kernels in the same order
+                    // as no-MTP decode, rather than the batched verification path.
+                    m.draft_sync(verify.data()+keep-1,1,pos+keep-1);
+                    m.commit_routes(pos+keep);
+                    m.forward(verify.data()+keep,1,pos+keep);
+                }
                 ++produced;++accepted;++keep;history.push_back(guess);
                 closed|=guess==r.think_end;
                 if(!closed)++thinking;
             }
-            if(seed<0&&!ended)current=m.logits(keep-1);
-            m.draft_sync(verify.data(),keep,pos);
+            if(seed<0&&!ended)current=m.logits(serial?0:keep-1);
+            m.draft_sync(serial?verify.data()+keep-1:verify.data(),serial?1:keep,serial?pos+keep-1:pos);
             m.commit_routes(pos+keep);
             if(adaptive&&!ended&&!stop.load())policy.observe(int(proposals.size()),accepted-accepted_before);
             verify_ms+=ms(verify_start);
@@ -384,6 +389,11 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
         }
         return 0;
     }
+    std::ofstream trace;
+    if(!dump.empty()){
+        trace.open(dump,std::ios::binary);
+        if(!trace)throw std::runtime_error("cannot open Step-5 logits trace");
+    }
     std::mutex lock;
     std::condition_variable cv;
     using Cancel=std::shared_ptr<std::atomic<bool>>;
@@ -402,7 +412,12 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
         {std::lock_guard g(lock);eof=true;}
         cv.notify_one();
     });
-    std::cout<<"INFO engine_kind=step5 kv="<<(o.q8?"q8":"f16")<<" mtp="<<int(o.drafting)
+    const char* swa=o.uses_q8(true)?"q8":"f16",*csa=o.uses_q8(false)?"q8":"f16";
+    std::cout<<"INFO engine_kind=step5 kv="<<(o.uses_q8(true)==o.uses_q8(false)?swa:"mixed")
+             <<" kv_swa="<<swa<<" kv_csa="<<csa<<" mtp="<<int(o.drafting)
+             <<" mtp_verify="<<(o.serial_verify?"serial":"batch")
+             <<" bf16_boundaries="<<int(o.bf16_boundaries)
+             <<" attention_mode="<<(o.dense_attention?"dense":"csa")
              <<" drafting="<<(o.drafting?"mtp":"off")<<" adaptive_mtp="<<int(o.drafting&&o.adaptive)
              <<" fused_csa="<<int(o.fused_csa)<<" indexed_attention="<<int(o.indexed)<<" cuda_graphs="<<int(o.graphs)
              <<" gpu_router="<<int(o.gpu_router)<<" mtp_prefill="<<int(o.mtp_prefill)
@@ -410,6 +425,7 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
              <<(o.misses==MissMode::automatic?"auto":o.misses==MissMode::gpu?"gpu":"cpu")
              <<" expert_stage_cache_mib="<<o.stage_cache_mib
              <<" expert_stage_cache_default="<<int(o.drafting&&o.stage_cache_default);
+    if(!o.dense_attention)std::cout<<" csa_formula=stepfun";
     if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp<<" draft_max="<<session.draft_limit;
     std::cout<<'\n';
     model.memory_report();
@@ -426,7 +442,14 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
         if(line=="QUIT")break;
         if(line=="WRAP"){session.reset();std::cout<<"OK"<<std::endl;continue;}
         if(!line.starts_with("GEN ")&&!line.starts_with("GENI ")){std::cout<<"ERR unsupported Step-5 command"<<std::endl;continue;}
-        try{session.run(request(line),*cancel);}
+        try{
+            session.run(request(line),*cancel);
+            if(trace.is_open()&&!cancel->load()&&!session.current.empty()){
+                trace.write(reinterpret_cast<const char*>(session.current.data()),session.current.size()*sizeof(float));
+                trace.flush();
+                if(!trace)throw std::runtime_error("cannot write Step-5 logits trace");
+            }
+        }
         catch(const std::exception& e){session.reset();std::cout<<"ERR "<<e.what()<<"\nDONE 0 0 0 0 error 0 0 0 0 0"<<std::endl;}
     }
     reader.join();
@@ -459,6 +482,12 @@ int main(int argc,char** argv) {
 #ifdef MAYA_STEP5_CUDA
             else if(a=="--serve") {}
             else if(a=="--plan")opt.dry_run=true;
+            else if(a=="--bf16-boundaries")opt.bf16_boundaries=true;
+            else if(a=="--mtp-verify"){
+                auto v=next();
+                if(v!="serial"&&v!="batch")throw std::runtime_error("--mtp-verify batch|serial");
+                opt.serial_verify=v=="serial";
+            }
             else if(a=="--max-context")opt.context=step5::integer(next());
             else if(a=="--chunk")opt.chunk=step5::integer(next());
             else if(a=="--cpu-threads")opt.threads=step5::integer(next());
@@ -476,6 +505,11 @@ int main(int argc,char** argv) {
             else if(a=="--no-route-overlap")opt.route_overlap=false;
             else if(a=="--adaptive-mtp")opt.adaptive=true;
             else if(a=="--fused-csa")opt.fused_csa=true;
+            else if(a=="--attention-mode"){
+                auto mode=next();
+                if(mode!="csa"&&mode!="dense")throw std::runtime_error("--attention-mode must be csa or dense");
+                opt.dense_attention=mode=="dense";
+            }
             else if(a=="--indexed-attention")opt.indexed=true;
             else if(a=="--cuda-graphs")opt.graphs=true;
             else if(a=="--gpu-router")opt.gpu_router=true;
@@ -493,9 +527,12 @@ int main(int argc,char** argv) {
                 if(mode!="off"&&mode!="mtp"&&mode!="auto")throw std::runtime_error("--drafting must be off, mtp or auto");
                 drafting=mode=="off"?Drafting::off:mode=="auto"?Drafting::measure:Drafting::fixed;
             }
-            else if(a=="--kv"){
-                auto v=next();if(v!="q8"&&v!="f16")throw std::runtime_error("--kv q8|f16");
-                opt.q8=v=="q8";
+            else if(a=="--kv"||a=="--kv-swa"||a=="--kv-csa"){
+                auto v=next();
+                if(v!="q8"&&v!="f16")throw std::runtime_error(a+" q8|f16");
+                if(a=="--kv-swa")opt.q8_swa=v=="q8";
+                else if(a=="--kv-csa")opt.q8_csa=v=="q8";
+                else opt.q8=v=="q8";
             }
             else if(a=="--ids"){
                 auto v=next();

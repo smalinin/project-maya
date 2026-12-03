@@ -53,6 +53,6 @@ struct LayerCost { uint64_t fixed, expert; int count; };
 struct Placement { int device, residents; };
 std::vector<Placement> place(const std::vector<LayerCost>& layers,
                              const std::vector<DeviceRoom>& devices);
-uint64_t cache_bytes(const Pack&, const Layer&, int context, int chunk, bool q8);
+uint64_t cache_bytes(const Pack&, const Layer&, int context, int chunk, bool q8, bool csa);
 
 } // namespace step5

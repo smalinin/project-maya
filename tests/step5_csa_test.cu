@@ -43,6 +43,67 @@ static void topk() {
         }
     }
 }
+static void proxy_rounding() {
+    const std::vector<float> q{0.f,-0.f,.0009765625f,.0029296875f,-.0029296875f,448.f,464.f,-464.f,
+                               464.01f,-500.f,INFINITY,-INFINITY,NAN};
+    const std::vector<float> want{0.f,-0.f,0.f,.00390625f,-.00390625f,448.f,448.f,-448.f,
+                                  NAN,NAN,INFINITY,-INFINITY,NAN};
+    Device<float> in(q.size());in.put(q);
+    Device<__half> out(q.size());
+    query_proxy<<<1,32>>>(in.p,out.p,q.size());
+    std::vector<__half> actual(q.size());out.get(actual);
+    for(size_t i=0;i<q.size();++i){
+        const float got=__half2float(actual[i]);
+        if(std::isnan(want[i])?!std::isnan(got):(got!=want[i]||std::signbit(got)!=std::signbit(want[i])))
+            throw std::runtime_error("CSA E4M3FN rounding / overflow mismatch");
+    }
+}
+static float cpu_bf16(float x) { return __bfloat162float(__float2bfloat16(x)); }
+static void norm_rope() {
+    constexpr float eps=1.e-5f, theta=1.e7f;
+    std::vector<float> bias(ix_dim),weight(ix_dim);
+    for(int d=0;d<ix_dim;++d){
+        bias[d]=float(d%11-5)/64.f;
+        weight[d]=float(d%13-6)/32.f;
+    }
+    Device<float> b(ix_dim),w(ix_dim);b.put(bias);w.put(weight);
+    for(bool layer_norm:{false,true}){
+        const int heads=layer_norm?1:ix_heads, rows=2*heads;
+        std::vector<float> input(rows*ix_dim),out(input.size());
+        for(int i=0;i<rows*ix_dim;++i)input[i]=float((i*37+i/ix_dim*11)%197-90)/113.f;
+        Device<float> buf(input.size());
+        for(int start:{0,4096,143999,1048574}){
+            buf.put(input);
+            index_norm_rope<<<rows,ix_dim>>>(buf.p,w.p,layer_norm?b.p:nullptr,start,heads,eps,theta,layer_norm);
+            buf.get(out);
+            for(int r=0;r<rows;++r){
+                float x[ix_dim],s[ix_dim],ss[ix_dim],normalized[ix_dim];
+                for(int d=0;d<ix_dim;++d){
+                    x[d]=cpu_bf16(input[r*ix_dim+d]);s[d]=x[d];ss[d]=x[d]*x[d];
+                }
+                for(int h=ix_dim/2;h;h/=2)for(int d=0;d<h;++d){s[d]+=s[d+h];ss[d]+=ss[d+h];}
+                const float mean=layer_norm?s[0]/ix_dim:0.f;
+                const float inv=1.f/std::sqrt(ss[0]/ix_dim-mean*mean+eps);
+                for(int d=0;d<ix_dim;++d)
+                    normalized[d]=cpu_bf16((x[d]-mean)*inv*(cpu_bf16(weight[d])+(layer_norm?0.f:1.f))+
+                                          (layer_norm?cpu_bf16(bias[d]):0.f));
+                for(int d=0;d<ix_dim;++d){
+                    float expected=normalized[d];
+                    if(d<32){
+                        int j=d%16;
+                        const float angle=(start+r/heads)*(1.f/std::pow(theta,float(j)/16));
+                        const float c=cpu_bf16(std::cos(angle)),sn=cpu_bf16(std::sin(angle));
+                        expected=cpu_bf16(d<16?normalized[j]*c-normalized[j+16]*sn:
+                                                normalized[j]*sn+normalized[j+16]*c);
+                    }
+                    const float got=out[r*ix_dim+d];
+                    if(!std::isfinite(got)||std::abs(got-expected)>.008f*std::max(1.f,std::abs(expected)))
+                        throw std::runtime_error("CSA BF16 index normalization / long-position RoPE mismatch");
+                }
+            }
+        }
+    }
+}
 static void summaries() {
     std::vector<float> k(8*256),z(8*256);
     for(int r=0;r<8;++r)for(int d=0;d<256;++d){k[r*256+d]=float(r-2)/4;z[r*256+d]=r==5?4.f:0;}
@@ -50,49 +111,143 @@ static void summaries() {
     dk.put(k);dz.put(z);
     Device<__nv_bfloat16> kz(8*512);
     Device<__half> s(256);
-    store_index<<<8,256>>>(dk.p,dz.p,kz.p,0);
-    summarize<<<1,256>>>(kz.p,s.p,0);
+    store_index<<<8,256>>>(dk.p,dz.p,kz.p,0,8);
+    summarize<<<1,256>>>(kz.p,s.p,0,8);
     std::vector<__half> sums(256);
     s.get(sums);
     double total=0,value=0;
     for(int r=0;r<8;++r){const double w=std::exp(double(z[r*256])-4);total+=w;value+=w*k[r*256];}
     for(auto x:sums)if(std::abs(__half2float(x)-value/total)>.032)throw std::runtime_error("CSA summary mismatch");
+    std::fill(z.begin(),z.end(),0.f);
+    z[0]=200.f;
+    dz.put(z);
+    store_index<<<8,256>>>(dk.p,dz.p,kz.p,0,8);
+    summarize<<<1,256>>>(kz.p,s.p,0,8);
+    s.get(sums);
+    for(int d=0;d<256;++d)
+        if(__half2float(sums[d])!=(d==0?k[0]:0.f))throw std::runtime_error("CSA summary denominator floor mismatch");
 }
-static void fused() {
-    constexpr int n=7,nr=519,first=4149;
+static void pending_ring() {
+    constexpr int context=96,chunk=23,capacity=step5::csa_index_rows(context,chunk);
+    static_assert(capacity == 32 && capacity < context);
+    Device<float> dk(chunk*ix_dim),dz(chunk*ix_dim);
+    Device<__nv_bfloat16> full(context*2*ix_dim),ring(capacity*2*ix_dim);
+    Device<__half> a(context/region*ix_dim),b(context/region*ix_dim);
+    std::vector<__half> expected(context/region*ix_dim),got(expected.size());
+    // Repeat positions following a partial speculative rejection. First verify
+    // crosses a completed region, the second crosses the physical ring end.
+    const int starts[]={0,23,30,31,35,58,62,63,67};
+    const int counts[]={23,7,4,4,23,4,4,4,23};
+    for(int t=0;t<9;++t){
+        int pos=starts[t],rows=counts[t];
+        std::vector<float> k(rows*ix_dim),z(k.size());
+        for(size_t j=0;j<k.size();++j){
+            k[j]=float(int((j*13+t*19)%53)-26)/8;
+            z[j]=float(int((j*7+t*23)%37)-18)/16;
+        }
+        dk.put(k);dz.put(z);
+        store_index<<<rows,ix_dim>>>(dk.p,dz.p,full.p,pos,context);
+        store_index<<<rows,ix_dim>>>(dk.p,dz.p,ring.p,pos,capacity);
+        const int from=pos/region,to=(pos+rows)/region;
+        if(from==to)continue;
+        summarize<<<to-from,ix_dim>>>(full.p,a.p,from,context);
+        summarize<<<to-from,ix_dim>>>(ring.p,b.p,from,capacity);
+        a.get(expected);b.get(got);
+        for(int j=0;j<to*ix_dim;++j)if(__half2float(expected[j])!=__half2float(got[j]))
+            throw std::runtime_error("CSA pending ring differs after wrap/rejected draft");
+    }
+    std::cout<<"CSA pending ring: exact full-cache summaries after wraps and rejected drafts\n";
+}
+static void score_paths() {
+    constexpr int n=7,nr=522,first=4149;
     std::mt19937 rand(12);
     std::vector<__half> q(n*ix_heads*ix_dim),s(nr*ix_dim);
-    std::vector<float> w(n*ix_heads);
+    std::vector<float> w(n*ix_heads),dots(n*ix_heads*nr),expected(n*providers*nr,-INFINITY);
     auto quant=[&]{return float(int(rand()%17)-8)*.0625f;};
     for(auto& x:q)x=__float2half(quant());
     for(auto& x:s)x=__float2half(quant());
     for(auto& x:w)x=quant();
-    Device<__half> dq(q.size()),ds(s.size());
-    Device<float> dw(w.size()),out(n*nr*providers);
-    dq.put(q);ds.put(s);dw.put(w);
-    fused_scores<<<dim3((nr+15)/16,(n+3)/4),128>>>(dq.p,dw.p,ds.p,out.p,nr,n,first);
-    std::vector<float> scores(n*nr*providers);out.get(scores);
+    constexpr int invalid_region=2;
+    s[invalid_region*ix_dim]=__float2half(NAN);
     for(int i=0;i<n;++i)for(int g=0;g<providers;++g)for(int r=0;r<nr;++r){
-        const float got=scores[(i*providers+g)*nr+r];
-        if(r>=(first+i)/region){
-            if(got!=-INFINITY)throw std::runtime_error("fused scores did not mask future region");
-            continue;
-        }
-        float sum=0;
+        float score=0.f;
         for(int h=0;h<4;++h){
             const int j=i*ix_heads+g*4+h;
-            float dot=0;
+            float dot=0.f;
             for(int d=0;d<ix_dim;++d)dot+=__half2float(q[j*ix_dim+d])*__half2float(s[r*ix_dim+d]);
-            sum+=std::max(0.f,dot)*w[j];
+            dots[j*nr+r]=dot;
+            // Keep the oracle literal, independent of the CUDA scale constant.
+            score+=std::max(0.f,dot)*w[j]*.5f;
         }
-        if(std::abs(got-sum*.015625f)>1e-6f)
-            throw std::runtime_error("fused score mismatch");
+        if(r<(first+i)/region&&r!=invalid_region)expected[(i*providers+g)*nr+r]=score;
+    }
+    Device<__half> dq(q.size()),ds(s.size());
+    Device<float> dw(w.size()),dd(dots.size()),out(expected.size());
+    Device<int> ids(n*providers*selected);
+    dq.put(q);ds.put(s);dw.put(w);dd.put(dots);
+    for(bool fused:{false,true}){
+        if(fused)fused_scores<<<dim3((nr+15)/16,(n+3)/4),128>>>(dq.p,dw.p,ds.p,out.p,nr,n,first);
+        else reduce_scores<<<(expected.size()+255)/256,256>>>(dd.p,dw.p,ds.p,out.p,nr,n,first);
+        std::vector<float> actual(expected.size());out.get(actual);
+        for(size_t i=0;i<actual.size();++i){
+            const bool wrong=std::isfinite(expected[i])?!
+                (std::abs(actual[i]-expected[i])<=1.e-6f):actual[i]!=-INFINITY;
+            if(wrong)throw std::runtime_error("CSA provider score or mask mismatch");
+        }
+        select_regions<<<n*providers,256>>>(out.p,ids.p,nr,first,n);
+        std::vector<int> chosen(n*providers*selected);ids.get(chosen);
+        for(int i=0;i<n;++i)for(int g=0;g<providers;++g){
+            const int pos=first+i,group=i*providers+g;
+            std::vector<int> order(pos/region);
+            std::iota(order.begin(),order.end(),0);
+            std::stable_sort(order.begin(),order.end(),[&](int a,int b){return expected[group*nr+a]>expected[group*nr+b];});
+            order.resize(budget);
+            std::sort(order.begin(),order.end());order.push_back(pos/region);
+            int k=0;
+            for(int r:order)for(int j=0;j<region&&r*region+j<=pos;++j)
+                if(chosen[group*selected+k++]!=r*region+j)throw std::runtime_error("CSA score selection mismatch");
+            while(k<selected)if(chosen[group*selected+k++]!=-1)throw std::runtime_error("CSA selected future token");
+        }
     }
 }
-static void indexed(bool q8,bool sparse) {
+static void long_merge() {
+    constexpr int D=192,H=3;
+    for(int tiles:{33,34,385}){
+        std::vector<float> partial(H*tiles*D),stats(H*tiles*2),actual(H*D);
+        for(int h=0;h<H;++h)for(int t=0;t<tiles;++t){
+            const int i=h*tiles+t;
+            const bool valid=h!=2&&t%7!=4;
+            stats[2*i]=valid?float((t*3+h)%101-70)*.5f:-INFINITY;
+            stats[2*i+1]=valid?float(t%19+1):0.f;
+            for(int c=0;c<D;++c)partial[i*D+c]=valid?float((c+t*2)%23-11)*.1f:0.f;
+        }
+        Device<float> p(partial.size()),s(stats.size()),o(actual.size());
+        p.put(partial);s.put(stats);
+        attention_merge_long<<<H,D>>>(p.p,s.p,o.p,tiles);
+        o.get(actual);
+        for(int h=0;h<H;++h)for(int c=0;c<D;++c){
+            double y=0,d=0;
+            for(int t=0;t<tiles;++t){
+                const int i=h*tiles+t;
+                const double w=std::exp(double(stats[2*i]));
+                d+=w*stats[2*i+1];y+=w*partial[i*D+c];
+            }
+            if(!std::isfinite(actual[h*D+c])||std::abs(actual[h*D+c]-(d?y/d:0))>1.e-6)
+                throw std::runtime_error("long attention softmax merge mismatch");
+        }
+        if(tiles==attention_merge_short_tiles){
+            attention_merge<<<H,D>>>(p.p,s.p,o.p,tiles);
+            std::vector<float> previous(actual.size());o.get(previous);
+            for(size_t i=0;i<actual.size();++i)
+                if(std::abs(previous[i]-actual[i])>1.e-6)
+                    throw std::runtime_error("attention merge threshold mismatch");
+        }
+    }
+}
+static void indexed(bool q8,bool sparse,bool dense=false) {
     constexpr int H=64,K=4,D=192,batch=3;
-    const int slots=sparse?4352:519, start=sparse?4321:526, window=sparse?0:512;
-    const int extent=sparse?selected:window;
+    const int slots=dense?8704:sparse?4352:519, start=dense?8447:sparse?4321:526, window=dense||sparse?0:512;
+    const int extent=dense?start+batch:sparse?selected:window;
     std::mt19937 rand(17);
     std::normal_distribution<float> dist(0,.35f);
     std::vector<float> q(batch*H*D),k(slots*K*D),v(k.size());
@@ -118,20 +273,22 @@ static void indexed(bool q8,bool sparse) {
     Device<float> work(size_t(batch)*H*n_new*D),stat(size_t(batch)*H*n_new*2),o(q.size());
     const int blocks=batch*H*n_old;
     attention<<<(blocks+3)/4,128>>>(dq.p,ks.p,vs.p,ids,work.p,stat.p,start,batch,H,K,slots,window,n_old,q8);
-    attention_merge<<<batch*H,D>>>(work.p,stat.p,o.p,n_old);
+    if(n_old>attention_merge_short_tiles)attention_merge_long<<<batch*H,D>>>(work.p,stat.p,o.p,n_old);
+    else attention_merge<<<batch*H,D>>>(work.p,stat.p,o.p,n_old);
     std::vector<float> reference(q.size()),actual(q.size());
     o.get(reference);
     const dim3 grid(K,n_new,batch);
     if(q8)indexed_attention<true><<<grid,128>>>(dq.p,ks.p,vs.p,ids,work.p,stat.p,start,H,K,slots,window,n_new);
     else indexed_attention<false><<<grid,128>>>(dq.p,ks.p,vs.p,ids,work.p,stat.p,start,H,K,slots,window,n_new);
-    attention_merge<<<batch*H,D>>>(work.p,stat.p,o.p,n_new);
+    if(n_new>attention_merge_short_tiles)attention_merge_long<<<batch*H,D>>>(work.p,stat.p,o.p,n_new);
+    else attention_merge<<<batch*H,D>>>(work.p,stat.p,o.p,n_new);
     o.get(actual);
     float maxerr=0;
     for(size_t i=0;i<reference.size();++i){
         if(!std::isfinite(actual[i]))throw std::runtime_error("indexed attention non-finite result");
         maxerr=std::max(maxerr,std::abs(reference[i]-actual[i]));
     }
-    std::cout << (q8?"Q8":"F16") << (sparse?" indexed CSA":" SWA ring") << " max error " << maxerr << '\n';
+    std::cout << (q8?"Q8":"F16") << (dense?" dense":sparse?" indexed CSA":" SWA ring") << " max error " << maxerr << '\n';
     if(maxerr>1.e-4f)throw std::runtime_error("indexed attention mismatch");
 }
 static void resident_router(int rows,bool normalize,bool masked=false) {
@@ -190,6 +347,12 @@ static void resident_router(int rows,bool normalize,bool masked=false) {
     if(n_groups[0]!=group||bounds[group]!=n)throw std::runtime_error("GPU router totals mismatch");
 }
 int main() {
-    try{topk();summaries();fused();for(bool q8:{false,true})for(bool sparse:{false,true})indexed(q8,sparse);for(int r:{1,2,3,4})for(bool n:{false,true})resident_router(r,n);resident_router(4,true,true);std::cout<<"Step-5 CSA and resident router: CPU parity for top-k boundaries, ties, four providers and summaries\n";}
+    try{
+        topk();proxy_rounding();norm_rope();summaries();pending_ring();score_paths();long_merge();
+        for(bool q8:{false,true}){indexed(q8,false);indexed(q8,true);indexed(q8,false,true);}
+        for(int r:{1,2,3,4})for(bool n:{false,true})resident_router(r,n);
+        resident_router(4,true,true);
+        std::cout<<"Step-5 CSA, dense softmax merge and resident router tests passed\n";
+    }
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

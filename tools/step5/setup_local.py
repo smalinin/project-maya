@@ -143,6 +143,20 @@ def setup(api, a, prev):
     if active_drafter:
         command+=["--drafter",str(active_drafter)]
     api.keep_args(args,command,("--chunk","--cpu-threads","--reserve-mib","--draft","--expert-misses","--expert-stage-cache-mib"))
+    for kind in ("swa", "csa"):
+        flag = "--kv-" + kind
+        value = getattr(a, "step5_kv_" + kind, None) or api.flag_value(args, flag)
+        if value is not None:
+            if value not in ("f16", "q8"):
+                api.fail(f"Step-5 {flag} must be f16 or q8")
+            command += [flag, value]
+    if "--bf16-boundaries" in args:
+        command.append("--bf16-boundaries")
+    if verify := api.flag_value(args, "--mtp-verify"):
+        command += ["--mtp-verify", verify]
+    attention = getattr(a,"step5_attention",None) or api.flag_value(args,"--attention-mode")
+    if attention in ("csa","dense"):
+        command+=["--attention-mode",attention]
     if stage_cache is not None:
         api.set_arg(command,"--expert-stage-cache-mib",str(stage_cache))
     if "--expert-misses" not in command:
