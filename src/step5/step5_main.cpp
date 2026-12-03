@@ -162,15 +162,20 @@ struct Session {
     std::map<int,std::vector<float>> past_images;
     std::vector<float> current;
     bool cached_draft=false, measuring=false;
+    bool cached_fused=false, cached_indexed=false;
     void reset(){history.clear();past_images.clear();current.clear();cached_draft=false;}
     double run(Request r,const std::atomic<bool>& stop) {
         const bool drafting=o.drafting&&draft_limit>0&&r.spec>1;
         const bool serial=drafting&&(r.serial_verify<0?o.serial_verify:r.serial_verify!=0);
-        if(drafting&&!cached_draft)reset();
+        const bool fused=r.fused < 0 ? o.fused_csa : r.fused != 0;
+        const bool indexed=r.indexed < 0 ? o.indexed : r.indexed != 0;
+        // Both paths can change the cached K/V in later layers and the last logits.
+        if((drafting&&!cached_draft)||fused!=cached_fused||indexed!=cached_indexed)reset();
+        cached_fused=fused;
+        cached_indexed=indexed;
         m.request_paths(r.grouped < 0 ? o.grouped : r.grouped != 0,
                         r.pipeline < 0 ? o.pipeline : r.pipeline != 0,drafting,o.learn&&!measuring&&!r.freeze_experts,
-                        r.fused < 0 ? o.fused_csa : r.fused != 0,
-                        r.indexed < 0 ? o.indexed : r.indexed != 0,
+                        fused,indexed,
                         r.graphs < 0 ? o.graphs : r.graphs != 0,
                         r.gpu_router < 0 ? o.gpu_router : r.gpu_router != 0,
                         r.misses < 0 ? o.misses : static_cast<MissMode>(r.misses),

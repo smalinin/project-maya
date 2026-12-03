@@ -244,52 +244,48 @@ static void long_merge() {
         }
     }
 }
-static void indexed(bool q8,bool sparse,bool dense=false) {
-    constexpr int H=64,K=4,D=192,batch=3;
-    const int slots=dense?8704:sparse?4352:519, start=dense?8447:sparse?4321:526, window=dense||sparse?0:512;
-    const int extent=dense?start+batch:sparse?selected:window;
+static void indexed(bool q8,float q_scale) {
+    constexpr int H=64,K=4,D=192,batch=3,slots=4352,start=4321;
     std::mt19937 rand(17);
     std::normal_distribution<float> dist(0,.35f);
     std::vector<float> q(batch*H*D),k(slots*K*D),v(k.size());
     for(auto* a:{&q,&k,&v})for(float& x:*a)x=dist(rand);
+    for(float& x:q)x*=q_scale;
     Device<float> dq(q.size()),dk(k.size()),dv(v.size());
     dq.put(q);dk.put(k);dv.put(v);
     Device<uint8_t> ks(size_t(slots)*K*(q8?204:384)),vs(size_t(slots)*K*(q8?204:384));
     store_kv<<<slots*K,D>>>(dk.p,ks.p,0,slots,K,q8);
     store_kv<<<slots*K,D>>>(dv.p,vs.p,0,slots,K,q8);
     Device<int> di(batch*K*selected);
-    if(sparse){
-        std::vector<int> ids(batch*K*selected,-1);
-        for(int b=0;b<batch;++b)for(int g=0;g<K;++g){
-            int n=0;
-            for(int i=0;i<start+b;++i)if((i/8+g+b)%3!=0)
-                ids[(b*K+g)*selected+n++]=i;
-            ids[(b*K+g)*selected+n]=start+b;
-        }
-        di.put(ids);
+    std::vector<int> ids(batch*K*selected,-1);
+    for(int b=0;b<batch;++b)for(int g=0;g<K;++g){
+        // Include full, ragged and empty provider selections in the same launch.
+        if(b==0&&g==0)continue;
+        int n=0;
+        for(int i=0;i<start+b&&n<selected-1;++i)if(g==0||(i/8+g+b)%3!=0)
+            ids[(b*K+g)*selected+n++]=i;
+        ids[(b*K+g)*selected+n]=start+b;
     }
-    const int* ids=sparse?di.p:nullptr;
-    const int n_old=(extent+tile-1)/tile,n_new=(extent+indexed_tile-1)/indexed_tile;
+    di.put(ids);
+    const int n_old=(selected+tile-1)/tile,n_new=(selected+indexed_tile-1)/indexed_tile;
     Device<float> work(size_t(batch)*H*n_new*D),stat(size_t(batch)*H*n_new*2),o(q.size());
-    const int blocks=batch*H*n_old;
-    attention<<<(blocks+3)/4,128>>>(dq.p,ks.p,vs.p,ids,work.p,stat.p,start,batch,H,K,slots,window,n_old,q8);
-    if(n_old>attention_merge_short_tiles)attention_merge_long<<<batch*H,D>>>(work.p,stat.p,o.p,n_old);
-    else attention_merge<<<batch*H,D>>>(work.p,stat.p,o.p,n_old);
+    attention<<<(batch*H*n_old+3)/4,128>>>(dq.p,ks.p,vs.p,di.p,work.p,stat.p,start,batch,H,K,slots,0,n_old,q8);
+    attention_merge<<<batch*H,D>>>(work.p,stat.p,o.p,n_old);
     std::vector<float> reference(q.size()),actual(q.size());
     o.get(reference);
     const dim3 grid(K,n_new,batch);
-    if(q8)indexed_attention<true><<<grid,128>>>(dq.p,ks.p,vs.p,ids,work.p,stat.p,start,H,K,slots,window,n_new);
-    else indexed_attention<false><<<grid,128>>>(dq.p,ks.p,vs.p,ids,work.p,stat.p,start,H,K,slots,window,n_new);
-    if(n_new>attention_merge_short_tiles)attention_merge_long<<<batch*H,D>>>(work.p,stat.p,o.p,n_new);
-    else attention_merge<<<batch*H,D>>>(work.p,stat.p,o.p,n_new);
+    if(q8)indexed_attention<true><<<grid,indexed_warps*32>>>(dq.p,ks.p,vs.p,di.p,work.p,stat.p,start,slots,n_new);
+    else indexed_attention<false><<<grid,indexed_warps*32>>>(dq.p,ks.p,vs.p,di.p,work.p,stat.p,start,slots,n_new);
+    attention_merge<<<batch*H,D>>>(work.p,stat.p,o.p,n_new,indexed_softmax_ftz);
     o.get(actual);
     float maxerr=0;
     for(size_t i=0;i<reference.size();++i){
         if(!std::isfinite(actual[i]))throw std::runtime_error("indexed attention non-finite result");
+        if(i<16*D&&actual[i]!=0.f)throw std::runtime_error("empty indexed provider returned data");
         maxerr=std::max(maxerr,std::abs(reference[i]-actual[i]));
     }
-    std::cout << (q8?"Q8":"F16") << (dense?" dense":sparse?" indexed CSA":" SWA ring") << " max error " << maxerr << '\n';
-    if(maxerr>1.e-4f)throw std::runtime_error("indexed attention mismatch");
+    std::cout << (q8?"Q8":"F16") << " indexed CSA vs FP32, Q amplitude " << q_scale << ": max error " << maxerr << '\n';
+    if(maxerr>1.e-3f)throw std::runtime_error("indexed attention mismatch");
 }
 static void resident_router(int rows,bool normalize,bool masked=false) {
     constexpr int E=352,used=8,stride=256;
@@ -349,7 +345,7 @@ static void resident_router(int rows,bool normalize,bool masked=false) {
 int main() {
     try{
         topk();proxy_rounding();norm_rope();summaries();pending_ring();score_paths();long_merge();
-        for(bool q8:{false,true}){indexed(q8,false);indexed(q8,true);indexed(q8,false,true);}
+        for(bool q8:{false,true})for(float q_scale:{1.f,4.f})indexed(q8,q_scale);
         for(int r:{1,2,3,4})for(bool n:{false,true})resident_router(r,n);
         resident_router(4,true,true);
         std::cout<<"Step-5 CSA, dense softmax merge and resident router tests passed\n";

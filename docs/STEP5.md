@@ -55,7 +55,7 @@ For compatibility, old `max` or `xhigh` choices use `high`; they are not extra S
 | --no-route-overlap | | Use blocking route downloads instead of CUDA events and a bounded pinned host buffer |
 | --adaptive-mtp | off | Adapt the draft width within 1–`--draft` during each request. Requires MTP. |
 | --fused-csa | off | Use the tensor-core score/reduction kernel for long CSA prefill batches (32 or more queries). |
-| --indexed-attention | off | Use the indexed tensor-core kernel for 192-wide GQA16, including asynchronous Q8 KV loads. |
+| --indexed-attention | off | Use indexed MMA for selected regions on 192-wide GQA16 CSA layers, including asynchronous Q8 KV loads. |
 | --cuda-graphs | off | Capture Q8 Q/K/V projection and normalization for one to four decode rows. |
 | --gpu-router | off | Select and group experts on the GPU for fully resident layers with grouped kernels and one to four rows. |
 | --expert-misses cpu, gpu or auto | auto | Choose how to compute off-VRAM experts during decode, MTP verification and prefill. |
@@ -131,9 +131,12 @@ counted. Missing or incompatible batch profiles leave the original visit ranking
 
 ## Experimental paths
 
-The indexed kernel is opt-in. It uses half-precision tiles with FP32 accumulators, so it
-can change individual logits and greedy words. It stages the selected Q8 rows without making a full
-dequantized copy of the cache. Unsupported head layouts use the existing direct path. The QKV graphs do
+The indexed kernel is opt-in and runs only once a query needs CSA selection. Dense, sliding-window
+and short-context attention keep the direct path. The kernel follows the Step-5 indexed MMA arithmetic
+in llama.cpp: scale Q in FP16 before FP32 QK, and accumulate PV in FP16 with a shifted softmax maximum.
+It stages selected Q8 rows without a full dequantized cache. CTA splitting and the rest of the model
+can still change logits relative to llama.cpp or the direct FP32 path. Unsupported head layouts use
+the direct path. The QKV graphs do
 not capture the full model or its CPU routing. A scratch-buffer resize invalidates captured graphs.
 
 Adaptive MTP starts each request at the configured maximum, shortens on poor acceptance and probes an

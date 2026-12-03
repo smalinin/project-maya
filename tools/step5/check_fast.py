@@ -66,16 +66,40 @@ def check(exe: Path):
         f"GEN 6 graphs=0 indexed=0 fused=0 {prompt(4219)}",
         f"GEN 6 graphs=1 indexed=1 fused=1 {prompt(4219)}",
     ]
-    text = "\nWRAP\n".join(requests) + "\nQUIT\n"
+    # Identical prompts and no WRAP within this group. Only effective changes
+    # to the two attention paths should invalidate the prefix.
+    prefix_requests = [
+        f"GEN 0 {prompt(8)}",
+        f"GEN 0 indexed=1 {prompt(8)}",
+        f"GEN 0 indexed=1 fused=0 {prompt(8)}",
+        f"GEN 0 indexed=1 fused=1 {prompt(8)}",
+        f"GEN 0 indexed=1 fused=1 {prompt(8)}",
+        f"GEN 0 indexed=1 {prompt(8)}",
+        f"GEN 0 {prompt(8)}",
+    ]
+    text = "\nWRAP\n".join([*requests, "\n".join(prefix_requests)]) + "\nQUIT\n"
     with TemporaryDirectory() as directory:
         model = Path(directory) / "fast.gguf"
         fixture(model)
         for kv in ("f16", "q8"):
             args = [str(exe), "--model", str(model), "--gpus", "0", "--max-context", "8192", "--chunk", "48", "--kv", kv]
+            # Indexed attention must not change Dense or short CSA prefill.
+            short_logits = []
+            for mode in ("csa", "dense"):
+                dump = Path(directory) / f"{mode}-short.logits"
+                short = subprocess.run([*args, "--attention-mode", mode, "--indexed-attention",
+                                        "--ids", prompt(19), "--gen", "0", "--dump-logits", str(dump)],
+                                       capture_output=True, text=True, timeout=30, check=True)
+                assert "ERR " not in short.stdout and " indexed_calls=0 " in short.stdout, short.stdout
+                short_logits.append(dump.read_bytes())
+            assert len(short_logits[0]) == 64 * 4 and short_logits[0] == short_logits[1]
             p = subprocess.run(args, input=text, capture_output=True, text=True, timeout=100, check=True)
             assert "ERR " not in p.stdout, p.stdout + p.stderr
             batches = p.stdout.split("DONE ")[:-1]
-            assert len(batches) == 6, p.stdout
+            assert len(batches) == len(requests) + len(prefix_requests), p.stdout
+            done = [line.split() for line in p.stdout.splitlines() if line.startswith("DONE ")]
+            reuse = [int(line[8]) for line in done[len(requests):]]
+            assert reuse == [0, 0, 8, 0, 8, 0, 0], reuse
 
             def tokens(batch):
                 return [int(line.split()[1]) for line in batch.splitlines() if line.startswith("T ")]
@@ -88,7 +112,7 @@ def check(exe: Path):
             assert tokens(batches[4]) == tokens(batches[5]), p.stdout
             assert stats(batches[1])["graph_replays"] > 0 and stats(batches[3])["graph_replays"] > 0, p.stdout
             assert stats(batches[5])["fused_batches"] > 0 and stats(batches[5])["indexed_calls"] > 0, p.stdout
-            print(f"{kv}: graph replay, scratch resize, fused CSA and indexed attention passed")
+            print(f"{kv}: graph replay, scratch resize, fused CSA, indexed attention and prefix invalidation passed")
 
 
 if __name__ == "__main__":

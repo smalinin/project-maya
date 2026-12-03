@@ -51,155 +51,193 @@ __global__ void fused_scores(const __half* queries,const float* weights,const __
 #endif
 }
 
+constexpr int indexed_heads = 16, indexed_dim = 192;
 constexpr int indexed_tile = 128;
-constexpr int indexed_tiles_max = (selected+indexed_tile-1)/indexed_tile;
-constexpr int indexed_dim = 192, indexed_heads=16;
+constexpr int indexed_warps = 2, indexed_key_step = indexed_warps*16;
 constexpr int indexed_raw_words = indexed_dim / 32 * 34 / 4;
+constexpr float indexed_softmax_offset = 3.f*.6931f;
+constexpr float indexed_softmax_ftz = -20.f;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 struct alignas(32) IndexedScratch {
-    __half q[indexed_heads*indexed_dim];
-    __half kv[indexed_heads*indexed_dim];
-    uint32_t raw[2][2][indexed_heads*indexed_raw_words];
-    float sum_value[indexed_heads*indexed_dim];
-    float product[4][indexed_heads*indexed_heads];
-    __half probabilities[indexed_heads*indexed_heads];
-    int row[2][indexed_heads];
-    float maximum[indexed_heads], denominator[indexed_heads], scale[indexed_heads];
+    __half2 q[indexed_heads*indexed_dim/2];
+    // K and V are staged in turn. Reuse the same storage for the final half outputs.
+    __half2 kv[indexed_warps][indexed_heads*indexed_dim/2];
+    uint32_t raw[indexed_warps][indexed_heads*indexed_raw_words];
+    int slot[indexed_warps][16];
+    float max_score[indexed_warps][indexed_heads], rowsum[indexed_warps][indexed_heads];
 };
 static_assert(sizeof(IndexedScratch)<48*1024);
 
-__device__ inline void async_word(uint32_t* dst,const uint32_t* src,bool valid) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const auto sh=static_cast<uint32_t>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
-                 :: "r"(sh), "l"(src), "r"(valid?4:0) : "memory");
-#endif
+__device__ inline uint32_t indexed_bits(__half2 value) {
+    return uint32_t(__half_as_ushort(__low2half(value))) | uint32_t(__half_as_ushort(__high2half(value)))<<16;
+}
+__device__ inline __half2 indexed_half2(uint32_t bits) {
+    return __halves2half2(__ushort_as_half(uint16_t(bits)),__ushort_as_half(uint16_t(bits>>16)));
+}
+
+// A and B register order for m16n8k16.row.col. The FP16 pairs of B are
+// arranged as [output column][key], for both QK and PV.
+__device__ inline void indexed_mma_qk(float (&acc)[4],const uint32_t (&a)[4],uint32_t b0,uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(acc[0]),"+f"(acc[1]),"+f"(acc[2]),"+f"(acc[3])
+        : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b0),"r"(b1));
+}
+__device__ inline void indexed_mma_pv(uint32_t (&acc)[2],const uint32_t (&a)[4],uint32_t b0,uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(acc[0]),"+r"(acc[1]) : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b0),"r"(b1));
+}
+
+__device__ inline void indexed_prefetch_q8(IndexedScratch& s,int warp,int lane,const uint8_t* cache) {
+    const auto* src=reinterpret_cast<const uint32_t*>(cache);
+    for(int i=lane;i<16*indexed_raw_words;i+=32){
+        const int row=s.slot[warp][i/indexed_raw_words],col=i%indexed_raw_words;
+        const auto dest=static_cast<uint32_t>(__cvta_generic_to_shared(s.raw[warp]+i));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
+                     :: "r"(dest),"l"(src+size_t(max(row,0))*indexed_raw_words+col),"r"(row>=0?4:0):"memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
 template<bool Q8>
-__device__ inline void stage_indexed(IndexedScratch& s,int bank,int begin,int end,int lo,int pos,
-                       int kv,int n_kv,int slots,const int* ids,const uint8_t* k,const uint8_t* v) {
-    const int t=threadIdx.x;
-    if(t<indexed_heads){
-        const int i=begin+t;
-        const int at=i<end?(ids?ids[i]:lo+i):-1;
-        s.row[bank][t]=at>=0 && at<=pos?(at%slots)*n_kv+kv:-1;
+__device__ inline void indexed_load(IndexedScratch& s,int warp,int lane,const uint8_t* cache) {
+    constexpr int stride=indexed_dim/2;
+    if constexpr(Q8){
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncwarp();
+    }
+    for(int i=lane;i<16*stride;i+=32){
+        const int key=i/stride,col=i%stride;
+        if constexpr(Q8){
+            const auto* row=reinterpret_cast<const uint8_t*>(s.raw[warp])+key*204;
+            s.kv[warp][i]=__floats2half2_rn(read_kv(row,2*col,true),read_kv(row,2*col+1,true));
+        }else{
+            const int row=s.slot[warp][key];
+            s.kv[warp][i]=row<0?__floats2half2_rn(0,0):reinterpret_cast<const __half2*>(cache)[size_t(row)*stride+col];
+        }
+    }
+    __syncwarp();
+}
+#endif
+
+// Step-5's 192-wide GQA16 sparse MMA numerical layout follows llama.cpp's
+// fattn-mma-f16: FP16 query scaling, FP32 QK, two warps over 32 keys, and
+// FP16 PV with a shifted softmax maximum. CTA splits are merged in FP32.
+// This consumes the provider's selected original K/V rows, never dense/SWA.
+template<bool Q8,int Tile=indexed_tile>
+__global__ void indexed_attention(const float* q,const uint8_t* k,const uint8_t* v,const int* ids,
+                   float* partial,float* stats,int start,int slots,int tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(Tile%indexed_key_step==0);
+    constexpr int stride=indexed_dim/2;
+    __shared__ IndexedScratch s;
+    const int t=threadIdx.x,warp=t/32,lane=t%32,h=lane/4,j=lane%4;
+    const int provider=blockIdx.x,ti=blockIdx.y,row=blockIdx.z,pos=start+row;
+    const int* selected_ids=ids+(size_t(row)*providers+provider)*selected;
+    q+=(size_t(row)*providers+provider)*indexed_heads*indexed_dim;
+    const __half2 scale=__float2half2_rn(.07216878365f);
+    for(int i=t;i<indexed_heads*stride;i+=indexed_warps*32){
+        const float2 pair=reinterpret_cast<const float2*>(q)[i];
+        s.q[i]=__hmul2(__floats2half2_rn(pair.x,pair.y),scale);
     }
     __syncthreads();
-    if constexpr(Q8){
-        const auto* K=reinterpret_cast<const uint32_t*>(k);
-        const auto* V=reinterpret_cast<const uint32_t*>(v);
-        for(int i=t;i<indexed_heads*indexed_raw_words;i+=128){
-            const int row=s.row[bank][i/indexed_raw_words], col=i%indexed_raw_words;
-            async_word(s.raw[bank][0]+i,K+size_t(max(row,0))*indexed_raw_words+col,row>=0);
-            async_word(s.raw[bank][1]+i,V+size_t(max(row,0))*indexed_raw_words+col,row>=0);
-        }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.commit_group;" ::: "memory");
-#endif
+    uint32_t queries[stride/8][4];
+#pragma unroll
+    for(int c=0;c<stride/8;++c){
+        const int col=8*c+j;
+        queries[c][0]=indexed_bits(s.q[h*stride+col]);
+        queries[c][1]=indexed_bits(s.q[(h+8)*stride+col]);
+        queries[c][2]=indexed_bits(s.q[h*stride+col+4]);
+        queries[c][3]=indexed_bits(s.q[(h+8)*stride+col+4]);
     }
-}
 
-template<bool Q8>
-__device__ inline void expand_indexed(IndexedScratch& s,int bank,int which,const uint8_t* cache) {
-    const auto* packed=reinterpret_cast<const uint8_t*>(s.raw[bank][which]);
-    for(int i=threadIdx.x;i<indexed_heads*indexed_dim;i+=128){
-        const int row=i/indexed_dim, col=i%indexed_dim;
-        if constexpr(Q8) s.kv[i]=__float2half(read_kv(packed+row*204,col,true));
-        else {
-            const int at=s.row[bank][row];
-            s.kv[i]=at>=0?reinterpret_cast<const __half*>(cache)[size_t(at)*indexed_dim+col]:__float2half(0);
+    uint32_t values[indexed_dim/8][2]={};
+    float maximum[2]={-CUDART_INF_F,-CUDART_INF_F},sum[2]={};
+    const int first=ti*Tile, end=min(first+Tile,selected);
+    for(int base=first+warp*16;base<end;base+=indexed_key_step){
+        if(lane<16){
+            const int at=base+lane<end?selected_ids[base+lane]:-1;
+            s.slot[warp][lane]=(at>=0 && at<=pos && at<slots)?at*providers+provider:-1;
         }
-    }
-}
+        __syncwarp();
+        // An empty half tile contributes neither weights nor values.
+        if(!__any_sync(0xffffffff,lane<16 && s.slot[warp][lane]>=0))continue;
+        if constexpr(Q8)indexed_prefetch_q8(s,warp,lane,k);
+        indexed_load<Q8>(s,warp,lane,k);
+        if constexpr(Q8)indexed_prefetch_q8(s,warp,lane,v);
 
-// One block handles a physical KV provider and 16 query heads, one 128-key
-// slice. QK and PV use FP16 inputs and FP32 tensor-core accumulation. Only
-// indexed rows are staged; no dequantized cache is kept in global memory.
-template<bool Q8>
-__global__ void indexed_attention(const float* q,const uint8_t* k,const uint8_t* v,const int* ids,
-                   float* partial,float* stats,int start,int heads,int kv_heads,
-                   int slots,int window,int tiles) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int D=indexed_heads, E=indexed_dim;
-    __shared__ IndexedScratch s;
-    const int t=threadIdx.x,warp=t/32,lane=t%32;
-    const int kv=blockIdx.x,ti=blockIdx.y,row=blockIdx.z,pos=start+row;
-    const int h0=kv*D,lo=window?max(0,pos-window+1):0,hi=ids?selected:pos-lo+1;
-    const int end=min((ti+1)*indexed_tile,hi);
-    const int* sel=ids?ids+(size_t(row)*providers+kv)*selected:nullptr;
-    q+=(size_t(row)*heads+h0)*E;
-    for(int i=t;i<D*E;i+=128){s.q[i]=__float2half(q[i]);s.sum_value[i]=0.f;}
-    if(t<D){s.maximum[t]=-CUDART_INF_F;s.denominator[t]=0.f;}
-    int first=ti*indexed_tile,bank=0;
-    if(first<end)stage_indexed<Q8>(s,bank,first,end,lo,pos,kv,kv_heads,slots,sel,k,v);
-    for(int base=first;base<end;base+=D,bank^=1){
-        if constexpr(Q8) asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
-        expand_indexed<Q8>(s,bank,0,k);
-        // Keep one upcoming compressed tile in flight while computing QK and PV.
-        if(base+D<end)stage_indexed<Q8>(s,bank^1,base+D,end,lo,pos,kv,kv_heads,slots,sel,k,v);
-        __syncthreads();
-        if(warp==0){
-            tc::fragment<tc::matrix_a,D,D,D,__half,tc::row_major> a;
-            tc::fragment<tc::matrix_b,D,D,D,__half,tc::col_major> b;
-            tc::fragment<tc::accumulator,D,D,D,float> c;
-            tc::fill_fragment(c,0.f);
+        float scores[2][4]={};
 #pragma unroll
-            for(int d=0;d<E;d+=D){
-                tc::load_matrix_sync(a,s.q+d,E);
-                tc::load_matrix_sync(b,s.kv+d,E);
-                tc::mma_sync(c,a,b,c);
-            }
-            tc::store_matrix_sync(s.product[0],c,D,tc::mem_row_major);
+        for(int c=0;c<stride/8;++c){
+            const auto* x=s.kv[warp]+8*c+j;
+            indexed_mma_qk(scores[0],queries[c],indexed_bits(x[h*stride]),indexed_bits(x[h*stride+4]));
+            indexed_mma_qk(scores[1],queries[c],indexed_bits(x[(h+8)*stride]),indexed_bits(x[(h+8)*stride+4]));
         }
-        __syncthreads();
-        if(t<D){
-            float next=s.maximum[t],p[D];
+
+        uint32_t probabilities[4];
+        __half2 rescale[2];
 #pragma unroll
-            for(int j=0;j<D;++j){
-                p[j]=s.row[bank][j]>=0?s.product[0][t*D+j]*.07216878365f:-CUDART_INF_F;
-                next=fmaxf(next,p[j]);
-            }
-            float old=s.denominator[t]>0.f?expf(s.maximum[t]-next):0.f;
-            float total=s.denominator[t]*old;
+        for(int group=0;group<2;++group){
+            const int c=2*group;
+            float next=maximum[group];
 #pragma unroll
-            for(int j=0;j<D;++j){
-                const float v0=s.row[bank][j]>=0?expf(p[j]-next):0.f;
-                total+=v0;
-                s.probabilities[t*D+j]=__float2half(v0);
+            for(int part=0;part<2;++part){
+                if(s.slot[warp][8*part+2*j]<0)scores[part][c]=-CUDART_INF_F;
+                if(s.slot[warp][8*part+2*j+1]<0)scores[part][c+1]=-CUDART_INF_F;
+                next=fmaxf(next,scores[part][c]+indexed_softmax_offset);
+                next=fmaxf(next,scores[part][c+1]+indexed_softmax_offset);
             }
-            s.maximum[t]=next;s.denominator[t]=total;s.scale[t]=old;
-        }
-        expand_indexed<Q8>(s,bank,1,v);
-        __syncthreads();
-        tc::fragment<tc::matrix_a,D,D,D,__half,tc::row_major> p;
-        tc::load_matrix_sync(p,s.probabilities,D);
-        for(int d=warp*D;d<E;d+=4*D){
-            tc::fragment<tc::matrix_b,D,D,D,__half,tc::row_major> b;
-            tc::fragment<tc::accumulator,D,D,D,float> c;
-            tc::fill_fragment(c,0.f);
-            tc::load_matrix_sync(b,s.kv+d,E);
-            tc::mma_sync(c,p,b,c);
-            tc::store_matrix_sync(s.product[warp],c,D,tc::mem_row_major);
-            __syncwarp();
-            for(int i=lane;i<D*D;i+=32){
-                const int h=i/D,col=d+i%D;
-                auto& z=s.sum_value[h*E+col];
-                z=z*s.scale[h]+s.product[warp][i];
+            next=fmaxf(next,__shfl_xor_sync(0xffffffff,next,2));
+            next=fmaxf(next,__shfl_xor_sync(0xffffffff,next,1));
+            const float diff=maximum[group]-next;
+            const float old=diff>=indexed_softmax_ftz?expf(diff):0.f;
+            maximum[group]=next;
+            float add=0.f;
+#pragma unroll
+            for(int part=0;part<2;++part){
+                const float p0=expf(scores[part][c]-next),p1=expf(scores[part][c+1]-next);
+                add+=p0;add+=p1;
+                probabilities[2*part+group]=indexed_bits(__floats2half2_rn(p0,p1));
             }
-            __syncwarp();
+            sum[group]=old*sum[group]+add;
+            rescale[group]=__float2half2_rn(old);
         }
-        __syncthreads();
+        // The entire warp finished reading K before the shared tile becomes V.
+        __syncwarp();
+        indexed_load<Q8>(s,warp,lane,v);
+        const auto* x=reinterpret_cast<const __half*>(s.kv[warp]);
+#pragma unroll
+        for(int d=0;d<indexed_dim/8;++d){
+            const int col=d*8+h;
+            const int r=2*j*indexed_dim+col;
+            values[d][0]=indexed_bits(__hmul2(indexed_half2(values[d][0]),rescale[0]));
+            values[d][1]=indexed_bits(__hmul2(indexed_half2(values[d][1]),rescale[1]));
+            const uint32_t v0=indexed_bits(__halves2half2(x[r],x[r+indexed_dim]));
+            const uint32_t v1=indexed_bits(__halves2half2(x[r+8*indexed_dim],x[r+9*indexed_dim]));
+            indexed_mma_pv(values[d],probabilities,v0,v1);
+        }
+        __syncwarp();
     }
-    for(int i=t;i<D*E;i+=128){
-        const size_t group=(size_t(row)*heads+h0+i/E)*tiles+ti;
-        partial[group*E+i%E]=s.sum_value[i];
+#pragma unroll
+    for(int group=0;group<2;++group){
+        float den=sum[group];
+        den+=__shfl_xor_sync(0xffffffff,den,2);
+        den+=__shfl_xor_sync(0xffffffff,den,1);
+        const int head=h+8*group;
+        if(j==0){s.max_score[warp][head]=maximum[group];s.rowsum[warp][head]=den;}
+#pragma unroll
+        for(int d=0;d<indexed_dim/8;++d)s.kv[warp][head*stride+4*d+j]=indexed_half2(values[d][group]);
     }
-    if(t<D){
-        const size_t group=(size_t(row)*heads+h0+t)*tiles+ti;
-        stats[2*group]=s.maximum[t];
-        stats[2*group+1]=s.denominator[t];
+    __syncthreads();
+    for(int i=t;i<indexed_heads*stride;i+=indexed_warps*32){
+        const int h0=i/stride;
+        const float m=fmaxf(s.max_score[0][h0],s.max_score[1][h0]);
+        const float w0=s.rowsum[0][h0]>0?expf(s.max_score[0][h0]-m):0.f;
+        const float w1=s.rowsum[1][h0]>0?expf(s.max_score[1][h0]-m):0.f;
+        const float2 a=__half22float2(s.kv[0][i]),b=__half22float2(s.kv[1][i]);
+        const size_t group=((size_t(row)*providers+provider)*indexed_heads+h0)*tiles+ti;
+        reinterpret_cast<float2*>(partial)[group*stride+i%stride]=make_float2(a.x*w0+b.x*w1,a.y*w0+b.y*w1);
+        if(i%stride==0){stats[2*group]=m;stats[2*group+1]=s.rowsum[0][h0]*w0+s.rowsum[1][h0]*w1;}
     }
 #endif
 }

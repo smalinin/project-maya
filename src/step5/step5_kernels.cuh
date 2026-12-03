@@ -333,7 +333,8 @@ __global__ void attention(const float* q,const uint8_t* k,const uint8_t* v,const
     if(!lane){stats[2*which]=maxval;stats[2*which+1]=sum;}
 }
 constexpr int attention_merge_short_tiles=33;
-__global__ void attention_merge(const float* part,const float* stats,float* out,int tiles) {
+__global__ void attention_merge(const float* part,const float* stats,float* out,int tiles,
+                                float min_delta=-INFINITY) {
     const int c=threadIdx.x,h=blockIdx.x;
     part+=size_t(h)*tiles*192;stats+=size_t(h)*tiles*2;
     __shared__ float weights[attention_merge_short_tiles],sum;
@@ -341,7 +342,11 @@ __global__ void attention_merge(const float* part,const float* stats,float* out,
         float m=-CUDART_INF_F;
         for(int i=0;i<tiles;++i)m=fmaxf(m,stats[i*2]);
         sum=0;
-        for(int i=0;i<tiles;++i){weights[i]=isfinite(stats[2*i])?expf(stats[2*i]-m):0;sum+=weights[i]*stats[2*i+1];}
+        for(int i=0;i<tiles;++i){
+            const float delta=stats[2*i]-m;
+            weights[i]=isfinite(stats[2*i])&&delta>=min_delta?expf(delta):0;
+            sum+=weights[i]*stats[2*i+1];
+        }
     }
     __syncthreads();
     float y=0;

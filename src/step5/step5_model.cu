@@ -41,10 +41,11 @@ static unsigned grid(size_t n) { return unsigned((n+255)/256); }
 static bool expert(const Tensor* t) { return t->shape.size()==3; }
 static bool uses_layer_weight(const std::string& name,bool csa) { return csa||!name.starts_with("indexer."); }
 constexpr uint64_t dense_partial_limit = 128*MiB;
-static bool can_index_attention(const Layer& l) { return l.heads==l.kv_heads*gpu::indexed_heads; }
-static uint64_t partial_row_bytes(const Layer& l,int tokens,bool indexed) {
-    const int tile=indexed&&can_index_attention(l)?gpu::indexed_tile:gpu::tile;
-    return uint64_t(l.heads)*(1+(tokens-1)/tile)*194*sizeof(float);
+static bool can_index_attention(const Layer& l) {
+    return l.kv_heads==gpu::providers&&l.heads==gpu::providers*gpu::indexed_heads;
+}
+static uint64_t partial_row_bytes(const Layer& l,int tokens) {
+    return uint64_t(l.heads)*(1+(tokens-1)/gpu::tile)*194*sizeof(float);
 }
 
 // Each allocation remembers its device. Allocation is lazy for scratch but bounded by its preflight budget.
@@ -458,8 +459,7 @@ struct Model::Impl {
                 else if(uses_layer_weight(name,csa))c.fixed+=(t->bytes+255)&~size_t(255);
             }
             if(!csa&&!l.sliding){
-                // Requests may enable the smaller indexed tiles. Reserve for that case too.
-                const auto row=partial_row_bytes(l,o.context,true);
+                const auto row=partial_row_bytes(l,o.context);
                 dense_partials=std::max(dense_partials,std::max(row,std::min(row*o.chunk,dense_partial_limit)));
             }
             max_expert=std::max(max_expert,c.expert);
@@ -669,7 +669,7 @@ struct Model::Impl {
         if(!l.l->sliding&&o.dense_attention){
             // Full causal attention has context-dependent scratch. Bound it by slicing queries,
             // but never truncate the keys. A single query may exceed the cap at very long context.
-            const auto row=partial_row_bytes(*l.l,pos+rows,o.indexed);
+            const auto row=partial_row_bytes(*l.l,pos+rows);
             const int batch=int(std::clamp<uint64_t>(dense_partial_limit/row,1,rows));
             for(int s=0;s<rows;s+=batch){
                 const int b=std::min(batch,rows-s);
@@ -688,7 +688,10 @@ struct Model::Impl {
             gpu::store_index<<<rows,256,0,g.s>>>(ik,iz,l.kz.ptr<__nv_bfloat16>(),pos,l.index_rows);
             const int r0=pos/gpu::region,r1=(pos+rows)/gpu::region;
             if(r1>r0)gpu::summarize<<<r1-r0,256,0,g.s>>>(l.kz.ptr<__nv_bfloat16>(),l.summary.ptr<__half>(),r0,l.index_rows);
-            if((pos+rows-1)/8>gpu::budget){
+            // Match Dense even when a microbatch straddles the first pruned query.
+            const int direct=std::clamp((gpu::budget+1)*gpu::region-pos,0,rows);
+            if(direct)attention(g,l,q,a,nullptr,direct,pos);
+            if(direct<rows){
                 auto* iq=g.get("ix.query",size_t(rows)*4096);
                 auto* weights=g.get("ix.weight",size_t(rows)*16);
                 auto* ih=g.get<__half>("ix.proxy",size_t(rows)*4096);
@@ -698,9 +701,8 @@ struct Model::Impl {
                     iq,l.fp("indexer.q_norm.weight"),nullptr,pos,16,p.eps,l.l->theta,false);
                 gpu::query_proxy<<<grid(size_t(rows)*4096),256,0,g.s>>>(iq,ih,size_t(rows)*4096);
                 constexpr float one=1,zero=0;
-                for(int s=0;s<rows;s+=8){
-                    int b=std::min(8,rows-s),nr=(pos+s+b-1)/8;
-                    if(nr<=gpu::budget){attention(g,l,q+size_t(s)*H*192,a+size_t(s)*H*192,nullptr,b,pos+s);continue;}
+                for(int s=direct;s<rows;s+=8){
+                    int b=std::min(8,rows-s),nr=(pos+s+b-1)/gpu::region;
                     auto* scores=g.get("ix.scores",size_t(nr)*b*4);
                     auto* ids=g.get<int>("ix.ids",size_t(b)*4*gpu::selected);
                     if(o.fused_csa&&rows>=32){
@@ -719,7 +721,7 @@ struct Model::Impl {
                     ++g.stats.csa_select_calls;
                     attention(g,l,q+size_t(s)*H*192,a+size_t(s)*H*192,ids,b,pos+s);
                 }
-            } else attention(g,l,q,a,nullptr,rows,pos);
+            }
         } else attention(g,l,q,a,nullptr,rows,pos);
         if(auto gate=l.mat("attn_gate.weight")){
             auto* w=g.get("attn.head_gate",size_t(rows)*H);
@@ -733,23 +735,24 @@ struct Model::Impl {
     void attention(Device& g,LayerState& l,const float* q,float* out,const int* ids,int rows,int pos) {
         int count=l.l->sliding?std::min(p.window,pos+rows):ids?gpu::selected:pos+rows;
         const int heads=l.l->heads,kv=l.l->kv_heads;
-        // Normal CSA keeps the old prefill workspace bound. Dense slices its queries above.
-        const bool fast=o.indexed&&can_index_attention(*l.l)&&(ids||l.l->sliding||rows<=8||o.dense_attention);
+        // llama.cpp uses indexed MMA on selected CSA rows, not dense or sliding windows.
+        const bool fast=o.indexed&&ids&&can_index_attention(*l.l);
         const int tile=fast?gpu::indexed_tile:gpu::tile,tiles=(count+tile-1)/tile;
         const size_t groups=size_t(rows)*heads*tiles;
         auto* exp=g.get("attn.partial",groups*192);auto* scale=g.get("attn.stats",groups*2);
         const int window=l.l->sliding?p.window:0;
         if(fast){
             const dim3 blocks(kv,tiles,rows);
-            if(l.q8)gpu::indexed_attention<true><<<blocks,128,0,g.s>>>(
-                q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,heads,kv,l.slots,window,tiles);
-            else gpu::indexed_attention<false><<<blocks,128,0,g.s>>>(
-                q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,heads,kv,l.slots,window,tiles);
+            if(l.q8)gpu::indexed_attention<true><<<blocks,gpu::indexed_warps*32,0,g.s>>>(
+                q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,l.slots,tiles);
+            else gpu::indexed_attention<false><<<blocks,gpu::indexed_warps*32,0,g.s>>>(
+                q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,l.slots,tiles);
             ++g.stats.indexed_calls;
         }else gpu::attention<<<(groups+3)/4,128,0,g.s>>>(q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,rows,heads,
                        kv,l.slots,window,tiles,l.q8);
         if(tiles<=gpu::attention_merge_short_tiles)
-            gpu::attention_merge<<<rows*heads,192,0,g.s>>>(exp,scale,out,tiles);
+            gpu::attention_merge<<<rows*heads,192,0,g.s>>>(exp,scale,out,tiles,
+                fast?gpu::indexed_softmax_ftz:-INFINITY);
         else
             gpu::attention_merge_long<<<rows*heads,192,0,g.s>>>(exp,scale,out,tiles);
     }
