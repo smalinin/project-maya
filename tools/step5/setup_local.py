@@ -45,6 +45,9 @@ def setup(api, a, prev):
     prefill_cache = getattr(a,"prefill_expert_cache_mib",None)
     if prefill_cache is not None and not 0 <= prefill_cache <= 1024:
         api.fail("the Step-5 prefill expert cache must be 0..1024 MiB")
+    depth = getattr(a,"prefill_pipeline_depth",None)
+    if depth is not None and not 2 <= depth <= 8:
+        api.fail("the Step-5 prefill pipeline depth must be 2..8")
     models = api.setup_models_dir(a,prev)
     inst = prev.get("installer") or {}
     if a.model_dir:
@@ -146,7 +149,7 @@ def setup(api, a, prev):
     if active_drafter:
         command+=["--drafter",str(active_drafter)]
     api.keep_args(args,command,("--chunk","--cpu-threads","--reserve-mib","--draft","--expert-misses","--expert-stage-cache-mib",
-                                "--prefill-expert-cache-mib"))
+                                "--prefill-expert-cache-mib","--prefill-pipeline-depth"))
     for kind in ("swa", "csa"):
         flag = "--kv-" + kind
         value = getattr(a, "step5_kv_" + kind, None) or api.flag_value(args, flag)
@@ -165,6 +168,14 @@ def setup(api, a, prev):
         api.set_arg(command,"--expert-stage-cache-mib",str(stage_cache))
     if prefill_cache is not None:
         api.set_arg(command,"--prefill-expert-cache-mib",str(prefill_cache))
+    if depth is not None:
+        api.set_arg(command,"--prefill-pipeline-depth",str(depth))
+    for flag in ("--prefill-expert-overlap","--prefill-cache-repeat","--csa-block-topk"):
+        enabled = getattr(a,flag[2:].replace("-","_"),None)
+        if enabled is None:
+            enabled = flag in args
+        if enabled:
+            command.append(flag)
     if "--expert-misses" not in command:
         command+=["--expert-misses","auto"]
     if mode!="off" and "--draft" not in command:

@@ -16,11 +16,16 @@ struct Options {
     bool gpu_router = false, mtp_prefill = true;
     bool bf16_boundaries = false, serial_verify = false;
     MissMode misses = MissMode::automatic;
-    int stage_cache_mib = 128, prefill_cache_mib = 0;
-    bool stage_cache_default = true;
+    int stage_cache_mib = 128, prefill_cache_mib = 0, prefill_depth = 2;
+    bool prefill_repeat = false, csa_block_topk = false;
+    bool stage_cache_default = true, prefill_overlap = false;
     std::vector<int> gpus;
     std::filesystem::path profile, batch_profile;
     int batch_profile_gpu = -1;
+};
+struct PrefillOptions {
+    bool cache,trace,overlap,repeat,timing,csa_timing,block_topk,verify_topk;
+    int depth;
 };
 struct Counters {
     uint64_t gpu = 0, cpu = 0, bytes = 0, swaps = 0;
@@ -32,6 +37,7 @@ struct Counters {
     uint64_t stage_cache_hits = 0, stage_cache_fills = 0, stage_cache_saved = 0;
     uint64_t prefill_expert_reads = 0, prefill_expert_repeats = 0, prefill_expert_repeat_bytes = 0;
     uint64_t prefill_cache_hits = 0, prefill_cache_fills = 0, prefill_cache_saved = 0;
+    uint64_t prefill_overlap_batches = 0, prefill_overlap_uploads = 0;
 };
 class Model {
 public:
@@ -51,7 +57,8 @@ public:
     void request_paths(bool grouped, bool pipeline, bool drafting, bool learn, bool fused, bool indexed, bool graphs, bool gpu_router, MissMode misses, bool mtp_prefill);
     void memory_report() const;
     void begin_stage_cache(bool enabled);
-    void begin_prefill_cache(bool enabled, bool trace);
+    void begin_prefill(const PrefillOptions&);
+    void prefill_timing_report();
     void prefill_expert_report() const;
 private:
     struct Impl;

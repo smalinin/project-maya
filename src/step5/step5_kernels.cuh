@@ -6,6 +6,8 @@
 #include <cuda_bf16.h>
 #include <math_constants.h>
 #include <cstdint>
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 
 extern "C" __device__ float __nv_sinf(float);
 extern "C" __device__ float __nv_cosf(float);
@@ -303,6 +305,60 @@ __global__ void select_regions(const float* scores,int* ids,int nr,int first,int
         else if(i-nout*region<=p%region)x=visible*region+i-nout*region;
         ids[size_t(group)*selected+i]=x;
     }
+}
+
+// For medium-length prefixes, sort a bounded block once instead of repeatedly
+// scanning all visible scores. The unsigned transform and stable tie order are
+// the same as the streaming selector. Expand in ascending region order.
+template<int Items>
+__global__ void select_regions_block(const float* scores,int* ids,int nr,int first) {
+    constexpr int threads=256,words=threads*Items/32;
+    using Sort=cub::BlockRadixSort<unsigned,threads,Items,int>;
+    using Scan=cub::BlockScan<int,threads>;
+    __shared__ union {
+        typename Sort::TempStorage sort;
+        typename Scan::TempStorage scan;
+    } scratch;
+    __shared__ unsigned seen[words];
+    __shared__ int picked[budget];
+    const int group=blockIdx.x,t=threadIdx.x,p=first+group/providers,visible=p/region;
+    scores+=size_t(group)*nr;
+    unsigned keys[Items];
+    int ranks[Items];
+#pragma unroll
+    for(int j=0;j<Items;++j){
+        const int r=t*Items+j;
+        keys[j]=r<visible?radix(scores[r]):0;
+        ranks[j]=r;
+    }
+    if(t<words)seen[t]=0;
+    Sort(scratch.sort).SortDescending(keys,ranks);
+    __syncthreads();
+#pragma unroll
+    for(int j=0;j<Items;++j)if(t*Items+j<budget){
+        const int r=ranks[j];
+        atomicOr(seen+r/32,1u<<(r%32));
+    }
+    __syncthreads();
+    unsigned bits=t<words?seen[t]:0;
+    int offset=0;
+    Scan(scratch.scan).ExclusiveSum(__popc(bits),offset);
+    while(bits){
+        const int b=__ffs(bits)-1;
+        picked[offset++]=t*32+b;
+        bits&=bits-1;
+    }
+    __syncthreads();
+    for(int i=t;i<selected;i+=threads){
+        int value=-1;
+        if(i<budget*region)value=picked[i/region]*region+i%region;
+        else if(i-budget*region<=p%region)value=visible*region+i-budget*region;
+        ids[size_t(group)*selected+i]=value;
+    }
+}
+__global__ void compare_regions(const int* chosen,const int* reference,int* errors,size_t n) {
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(i<n&&chosen[i]!=reference[i])atomicExch(errors,1);
 }
 
 // One warp per query/head/tile. Online softmax and FP32 accumulators are reduced in a second pass.

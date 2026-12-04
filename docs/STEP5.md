@@ -49,6 +49,10 @@ For compatibility, old `max` or `xhigh` choices use `high`; they are not extra S
 | --expert-batch-gpu ID | all mixed GPUs | Restrict batch ranking and learning to one selected, CUDA-visible GPU ID. |
 | --expert-stage-cache-mib N | 128 | Maximum VRAM in MiB per partially resident GPU for reusing streamed experts during MTP decode. Set to `0` to disable. |
 | --prefill-expert-cache-mib N | 0 | Maximum VRAM in MiB per mixed GPU for retaining streamed experts between prompt microbatches. |
+| --prefill-expert-overlap | off | Overlap streamed expert uploads with prefill computation. |
+| --prefill-cache-repeat | off | Redistribute existing cache slots by adjacent reuse without changing VRAM. |
+| --prefill-pipeline-depth N | 2 | Adjust the number of microbatches per multi-GPU pipeline invocation (2..8). |
+| --csa-block-topk | off | Try bounded block sorting for medium-length CSA prefill prefixes. |
 | --no-learn | | Keep initial expert placement without updating the profile |
 | --no-prefill-pipeline | | Process one prompt microbatch at a time across the devices |
 | --no-mtp-prefill-opt | | Restore full MTP prefill and disable the prompt pipeline while MTP is active |
@@ -202,6 +206,38 @@ as `id:count` in `PREFILL_EXPERTS` lines. Only consecutive GPU-streamed microbat
 `STAT` reports prompt H2D bytes, adjacent repeats, hits, fills and bytes saved. The cache is reset per
 request and setup preserves its budget. With CPU-only misses or insufficient spare reserve, prefill
 continues without this cache.
+
+### Overlapping prefill uploads
+
+When started with `--prefill-expert-overlap`, a mixed GPU can provision one extra pinned/device
+weight slot without changing placement or either expert cache budget. The first cold expert begins
+uploading before resident expert computation. A separate copy stream alternates the slots and waits
+for their last use before overwriting them. Cached experts need no copies. The GPU computes experts
+and accumulates their results in the same order as the serial staging path. Decode does not use this
+overlap. If there is insufficient spare memory, the GPU continues on the serial path.
+
+With slots provisioned, use `prefill_overlap=0|1` per native GEN request for an A/B test in one process.
+The automatic CPU/GPU miss tuner measures the overlap path separately. `INFO` reports provisioned
+GPUs and bytes, and `STAT` reports prefill batches and expert uploads using the copy stream.
+Setup preserves the launch option and accepts `--no-prefill-expert-overlap` to remove it.
+
+### Prefill quota, pipeline and CSA diagnostics
+
+The optional repeat quota begins from the fixed distribution. After four microbatches and every
+eight thereafter, it ranks slots by observed consecutive reuse of the experts on that card.
+A quota change retains hot slots in place and does not allocate or copy any extra weights.
+With `trace_prefill_experts=1`, `PREFILL_QUOTA` shows the final quotas and number of redistributions.
+
+The pipeline depth changes how many microbatches advance before the next fill and drain, without
+changing the microbatch size or GPU placement. The one in-flight activation buffer per link is
+unchanged. Native requests can use `prefill_cache_repeat=0|1`, `prefill_depth=2..8`,
+and `prefill_timing=1`. The latter reports per-GPU host waits and wall time by pipeline phase.
+
+The block selector preserves stable score ties and physical region order. It falls back to the
+streaming radix selector outside the supported prefix range. To compare in one process, use
+`csa_block_topk=0|1`. `csa_timing=1` samples the score, top-k and attention stages with CUDA events.
+`verify_csa_topk=1` additionally checks the full selected row lists against the streaming selector.
+Verification adds work and should be left off when measuring speed.
 
 ## Checks
 

@@ -53,8 +53,9 @@ struct Request {
     double temp=0,top_p=1,min_p=0,repeat=1,freq=0,present=0;
     std::optional<uint64_t> seed;
     int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1,gpu_router=-1,misses=-1;
-    int mtp_prefill=-1,stage_cache=-1,prefill_cache=-1,serial_verify=-1;
-    bool trace_prefill_experts=false;
+    int mtp_prefill=-1,stage_cache=-1,prefill_cache=-1,prefill_overlap=-1,serial_verify=-1;
+    int prefill_repeat=-1,prefill_depth=0,csa_block_topk=-1;
+    bool trace_prefill_experts=false,prefill_timing=false,csa_timing=false,verify_topk=false;
     bool trace_draft=false;
     bool freeze_experts=false;
     std::vector<int> tokens;
@@ -101,7 +102,17 @@ static Request request(const std::string& line) {
         else if(k=="trace_draft")r.trace_draft=integer(v)!=0;
         else if(k=="stage_cache")r.stage_cache=int(integer(v)!=0);
         else if(k=="prefill_cache")r.prefill_cache=int(integer(v)!=0);
+        else if(k=="prefill_overlap")r.prefill_overlap=int(integer(v)!=0);
         else if(k=="trace_prefill_experts")r.trace_prefill_experts=integer(v)!=0;
+        else if(k=="prefill_cache_repeat")r.prefill_repeat=int(integer(v)!=0);
+        else if(k=="prefill_depth"){
+            r.prefill_depth=integer(v);
+            if(r.prefill_depth<2||r.prefill_depth>8)throw std::runtime_error("prefill_depth must be 2..8");
+        }
+        else if(k=="prefill_timing")r.prefill_timing=integer(v)!=0;
+        else if(k=="csa_timing")r.csa_timing=integer(v)!=0;
+        else if(k=="csa_block_topk")r.csa_block_topk=int(integer(v)!=0);
+        else if(k=="verify_csa_topk")r.verify_topk=integer(v)!=0;
         else if(k=="freeze_experts")r.freeze_experts=integer(v)!=0;
         else if(k=="penalty_last_n")r.penalty_n=integer(v);
         else if(k=="penalty_repeat")r.repeat=number();
@@ -184,7 +195,11 @@ struct Session {
                         r.misses < 0 ? o.misses : static_cast<MissMode>(r.misses),
                         r.mtp_prefill < 0 ? o.mtp_prefill : r.mtp_prefill != 0);
         m.begin_stage_cache(r.stage_cache<0 ? o.stage_cache_default : r.stage_cache!=0);
-        m.begin_prefill_cache(r.prefill_cache<0 ? o.prefill_cache_mib>0 : r.prefill_cache!=0,r.trace_prefill_experts);
+        m.begin_prefill({r.prefill_cache<0 ? o.prefill_cache_mib>0 : r.prefill_cache!=0,r.trace_prefill_experts,
+                         r.prefill_overlap<0 ? o.prefill_overlap : r.prefill_overlap!=0,
+                         r.prefill_repeat<0 ? o.prefill_repeat : r.prefill_repeat!=0,r.prefill_timing,r.csa_timing,
+                         r.csa_block_topk<0 ? o.csa_block_topk : r.csa_block_topk!=0,r.verify_topk,
+                         r.prefill_depth?r.prefill_depth:o.prefill_depth});
         const bool adaptive=drafting&&!measuring&&(r.adaptive < 0 ? o.adaptive : r.adaptive != 0);
         AdaptiveDraft policy(drafting?std::min(draft_limit,r.spec-1):0);
         std::array<int,4> lengths{};
@@ -234,6 +249,7 @@ struct Session {
         const auto prefill=ms(start);
         const auto old=m.counters();
         if(r.trace_prefill_experts)m.prefill_expert_report();
+        if(r.prefill_timing||r.csa_timing||r.verify_topk)m.prefill_timing_report();
         const auto begin=Clock::now();
         int produced=0,drafted=0,accepted=0,seed=-1,thinking=0;
         bool closed=false;
@@ -272,6 +288,8 @@ struct Session {
                      <<" prefill_cache_hits="<<old.prefill_cache_hits-before.prefill_cache_hits
                      <<" prefill_cache_fills="<<old.prefill_cache_fills-before.prefill_cache_fills
                      <<" prefill_cache_saved="<<old.prefill_cache_saved-before.prefill_cache_saved
+                     <<" prefill_overlap_batches="<<old.prefill_overlap_batches-before.prefill_overlap_batches
+                     <<" prefill_overlap_uploads="<<old.prefill_overlap_uploads-before.prefill_overlap_uploads
                      <<" tg_h2d_bytes="<<now.miss_bytes-old.miss_bytes
                      <<" tg_miss_cpu="<<now.miss_cpu_batches-old.miss_cpu_batches
                      <<" tg_miss_gpu="<<now.miss_gpu_batches-old.miss_gpu_batches
@@ -442,7 +460,11 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
              <<(o.misses==MissMode::automatic?"auto":o.misses==MissMode::gpu?"gpu":"cpu")
              <<" expert_stage_cache_mib="<<o.stage_cache_mib
              <<" expert_stage_cache_default="<<int(o.drafting&&o.stage_cache_default)
-             <<" prefill_expert_cache_mib="<<o.prefill_cache_mib;
+             <<" prefill_expert_cache_mib="<<o.prefill_cache_mib
+             <<" prefill_expert_overlap="<<int(o.prefill_overlap)
+             <<" prefill_cache_repeat="<<int(o.prefill_repeat)
+             <<" prefill_pipeline_depth="<<o.prefill_depth
+             <<" csa_block_topk="<<int(o.csa_block_topk);
     if(!o.dense_attention)std::cout<<" csa_formula=stepfun";
     if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp<<" draft_max="<<session.draft_limit;
     std::cout<<'\n';
@@ -541,6 +563,14 @@ int main(int argc,char** argv) {
                 opt.prefill_cache_mib=step5::integer(next());
                 if(opt.prefill_cache_mib<0||opt.prefill_cache_mib>1024)throw std::runtime_error(a+" must be 0..1024");
             }
+            else if(a=="--prefill-cache-repeat")opt.prefill_repeat=true;
+            else if(a=="--prefill-pipeline-depth"){
+                opt.prefill_depth=step5::integer(next());
+                if(opt.prefill_depth<2||opt.prefill_depth>8)throw std::runtime_error(a+" must be 2..8");
+            }
+            else if(a=="--csa-block-topk")opt.csa_block_topk=true;
+            else if(a=="--prefill-expert-overlap")opt.prefill_overlap=true;
+            else if(a=="--no-prefill-expert-overlap")opt.prefill_overlap=false;
             else if(a=="--mtp")drafting=Drafting::fixed;
             else if(a=="--draft")draft=step5::integer(next());
             else if(a=="--calibrate-ids")calibrate=next();

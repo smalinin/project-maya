@@ -14270,6 +14270,14 @@ def main() -> int:
                          "during MTP generation (default 128 MiB, 0 disables it; setup keeps a previous setting)")
     ap.add_argument("--prefill-expert-cache-mib", type=int, metavar="N",
                     help="Step-5 only: VRAM budget per GPU for reusing streamed experts during prefill (default off)")
+    ap.add_argument("--prefill-expert-overlap", action=argparse.BooleanOptionalAction,
+                    help="Step-5 only: overlap streamed weight uploads with prompt computation")
+    ap.add_argument("--prefill-cache-repeat", action=argparse.BooleanOptionalAction,
+                    help="Step-5 only: redistribute the prefill cache using adjacent expert reuse")
+    ap.add_argument("--prefill-pipeline-depth", type=int, metavar="N",
+                    help="Step-5 only: microbatches in each multi-GPU prefill pipeline run (2..8)")
+    ap.add_argument("--csa-block-topk", action=argparse.BooleanOptionalAction,
+                    help="Step-5 only: use a bounded block sort for medium-length CSA prefill selectors")
     ap.add_argument("--step5-kv-swa", choices=("f16", "q8"), help="Step-5: sliding-window KV format, including MTP")
     ap.add_argument("--step5-kv-csa", choices=("f16", "q8"), help="Step-5: global-layer KV format in either attention mode")
     ap.add_argument("--step5-attention", choices=("csa", "dense"),

@@ -52,8 +52,39 @@ static void prefill_test() {
     assert(index.batch(0,0,8,again,true,true).access.empty());
 }
 
+static void adaptive_prefill_test() {
+    step5::PrefillCacheIndex index;
+    const int missing[]={4,4,0};
+    const uint16_t hot[]={16,12,8,4},cold[]={2,0,0,0};
+    index.configure(missing,4);
+    index.clear(true);
+    int prior=-1;
+    for(int pos=0;pos<32;pos+=8){
+        index.advance(pos,8);
+        const auto batch=index.batch(0,pos,8,hot,true,false);
+        if(prior>=0)assert(batch.access[0].hit&&batch.access[0].slot==prior);
+        prior=batch.access[0].slot;
+        const uint16_t rotating[]={uint16_t(pos==0?2:0),uint16_t(pos==8?2:0),
+                                   uint16_t(pos==16?2:0),uint16_t(pos==24?2:0)};
+        index.batch(1,pos,8,rotating,true,false);
+    }
+    index.advance(32,8);
+    assert(index.slots()==4&&index.rebalances()==1&&index.quota(0)==4&&index.quota(1)==0);
+    const auto expanded=index.batch(0,32,8,hot,true,false);
+    assert(expanded.access[0].hit&&expanded.access[0].slot==prior&&expanded.access[1].hit);
+    assert(!expanded.access[2].hit&&!expanded.access[3].hit);
+    for(int i=0;i<4;++i){
+        assert(expanded.access[i].slot>=0&&expanded.access[i].slot<4);
+        for(int j=0;j<i;++j)assert(expanded.access[i].slot!=expanded.access[j].slot);
+    }
+    assert(index.batch(1,32,8,cold,true,false).access.empty());
+    index.clear();
+    assert(index.quota(0)==2&&index.quota(1)==2&&index.rebalances()==0);
+}
+
 int main() {
     prefill_test();
+    adaptive_prefill_test();
     step5::StageCacheIndex index;
     assert(index.slots() == 0);
     index.size(2);

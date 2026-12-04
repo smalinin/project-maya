@@ -43,6 +43,29 @@ static void topk() {
         }
     }
 }
+static void block_topk() {
+    std::mt19937 rand(71);
+    for(int first:{8192,9001,16377,16384,16385,27413,32761}){
+        constexpr int queries=8;
+        const int nr=(first+queries-1)/region;
+        std::vector<float> scores(size_t(queries)*providers*nr);
+        for(int g=0;g<queries*providers;++g)for(int r=0;r<nr;++r){
+            float score=g%4==0?0.f:g%4==1?float(int(rand()%150)-75):
+                        g%4==2?float(rand()%1700)*.001f-.5f:
+                        r%3==0?-INFINITY:float(r%200)*.1f;
+            scores[size_t(g)*nr+r]=score;
+        }
+        Device<float> a(scores.size());a.put(scores);
+        std::vector<int> old(queries*providers*selected),next(old.size());
+        Device<int> b(old.size());
+        select_regions<<<queries*providers,256>>>(a.p,b.p,nr,first,queries);
+        b.get(old);
+        if(nr<=2048)select_regions_block<8><<<queries*providers,256>>>(a.p,b.p,nr,first);
+        else select_regions_block<16><<<queries*providers,256>>>(a.p,b.p,nr,first);
+        b.get(next);
+        if(old!=next)throw std::runtime_error("block top-k physical rows differ from streaming radix");
+    }
+}
 static void proxy_rounding() {
     const std::vector<float> q{0.f,-0.f,.0009765625f,.0029296875f,-.0029296875f,448.f,464.f,-464.f,
                                464.01f,-500.f,INFINITY,-INFINITY,NAN};
@@ -344,7 +367,7 @@ static void resident_router(int rows,bool normalize,bool masked=false) {
 }
 int main() {
     try{
-        topk();proxy_rounding();norm_rope();summaries();pending_ring();score_paths();long_merge();
+        topk();block_topk();proxy_rounding();norm_rope();summaries();pending_ring();score_paths();long_merge();
         for(bool q8:{false,true})for(float q_scale:{1.f,4.f})indexed(q8,q_scale);
         for(int r:{1,2,3,4})for(bool n:{false,true})resident_router(r,n);
         resident_router(4,true,true);
