@@ -54,7 +54,7 @@ struct Request {
     std::optional<uint64_t> seed;
     int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1,gpu_router=-1,misses=-1;
     int mtp_prefill=-1,stage_cache=-1,prefill_cache=-1,prefill_overlap=-1,serial_verify=-1;
-    int prefill_repeat=-1,prefill_depth=0,csa_block_topk=-1;
+    int prefill_repeat=-1,prefill_depth=0,csa_block_topk=-1,prefill_expert_timing=0;
     bool trace_prefill_experts=false,prefill_timing=false,csa_timing=false,verify_topk=false;
     bool trace_draft=false;
     bool freeze_experts=false;
@@ -110,6 +110,11 @@ static Request request(const std::string& line) {
             if(r.prefill_depth<2||r.prefill_depth>8)throw std::runtime_error("prefill_depth must be 2..8");
         }
         else if(k=="prefill_timing")r.prefill_timing=integer(v)!=0;
+        else if(k=="prefill_expert_timing"){
+            r.prefill_expert_timing=integer(v);
+            if(r.prefill_expert_timing<0||r.prefill_expert_timing>64)
+                throw std::runtime_error("prefill_expert_timing must be 0..64");
+        }
         else if(k=="csa_timing")r.csa_timing=integer(v)!=0;
         else if(k=="csa_block_topk")r.csa_block_topk=int(integer(v)!=0);
         else if(k=="verify_csa_topk")r.verify_topk=integer(v)!=0;
@@ -199,7 +204,7 @@ struct Session {
                          r.prefill_overlap<0 ? o.prefill_overlap : r.prefill_overlap!=0,
                          r.prefill_repeat<0 ? o.prefill_repeat : r.prefill_repeat!=0,r.prefill_timing,r.csa_timing,
                          r.csa_block_topk<0 ? o.csa_block_topk : r.csa_block_topk!=0,r.verify_topk,
-                         r.prefill_depth?r.prefill_depth:o.prefill_depth});
+                         r.prefill_depth?r.prefill_depth:o.prefill_depth,r.prefill_expert_timing});
         const bool adaptive=drafting&&!measuring&&(r.adaptive < 0 ? o.adaptive : r.adaptive != 0);
         AdaptiveDraft policy(drafting?std::min(draft_limit,r.spec-1):0);
         std::array<int,4> lengths{};
@@ -249,7 +254,7 @@ struct Session {
         const auto prefill=ms(start);
         const auto old=m.counters();
         if(r.trace_prefill_experts)m.prefill_expert_report();
-        if(r.prefill_timing||r.csa_timing||r.verify_topk)m.prefill_timing_report();
+        if(r.prefill_timing||r.csa_timing||r.verify_topk||r.prefill_expert_timing)m.prefill_timing_report();
         const auto begin=Clock::now();
         int produced=0,drafted=0,accepted=0,seed=-1,thinking=0;
         bool closed=false;
@@ -533,7 +538,14 @@ int main(int argc,char** argv) {
             else if(a=="--cpu-threads")opt.threads=step5::integer(next());
             else if(a=="--reserve-mib")opt.reserve_mib=step5::integer(next());
             else if(a=="--gpus")opt.gpus=step5::ids(next());
-            else if(a=="--layer-split"){if(next()!="auto")throw std::runtime_error("Step-5 uses automatic layer split");}
+            else if(a=="--layer-split"){
+                const auto split=next();
+                if(split=="auto")opt.layer_starts.clear();
+                else{
+                    if(split.empty()||split.back()==',')throw std::runtime_error("--layer-split expects auto or comma-separated layer starts");
+                    opt.layer_starts=step5::ids(split);
+                }
+            }
             else if(a=="--profile")opt.profile=next();
             else if(a=="--expert-batch-profile")opt.batch_profile=next();
             else if(a=="--no-expert-batch-profile")no_batch_profile=true;

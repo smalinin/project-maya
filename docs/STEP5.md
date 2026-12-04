@@ -63,6 +63,7 @@ For compatibility, old `max` or `xhigh` choices use `high`; they are not extra S
 | --indexed-attention | off | Use indexed MMA for selected regions on 192-wide GQA16 CSA layers, including asynchronous Q8 KV loads. |
 | --cuda-graphs | off | Capture Q8 Q/K/V projection and normalization for one to four decode rows. |
 | --gpu-router | off | Select and group experts on the GPU for fully resident layers with grouped kernels and one to four rows. |
+| --layer-split auto or L1,L2,... | auto | With an explicit split, start each later GPU at the listed target layer. The order follows the selected GPUs. KV and weight budgets still apply. |
 | --expert-misses cpu, gpu or auto | auto | Choose how to compute off-VRAM experts during decode, MTP verification and prefill. |
 
 
@@ -231,7 +232,11 @@ With `trace_prefill_experts=1`, `PREFILL_QUOTA` shows the final quotas and numbe
 The pipeline depth changes how many microbatches advance before the next fill and drain, without
 changing the microbatch size or GPU placement. The one in-flight activation buffer per link is
 unchanged. Native requests can use `prefill_cache_repeat=0|1`, `prefill_depth=2..8`,
-and `prefill_timing=1`. The latter reports per-GPU host waits and wall time by pipeline phase.
+and `prefill_timing=1`. The latter reports per-GPU host waits, wall time by pipeline phase and expert
+weight H2D bytes. With `prefill_expert_timing=N` (1..64), time a sampled MoE microbatch every N
+chunks. The report separates H2D transfers, resident/shared and streamed GPU streams, CPU staging,
+routing and the CPU miss tail. Event intervals can include launch gaps and can overlap other work.
+Leave this sampling off during latency measurements.
 
 The block selector preserves stable score ties and physical region order. It falls back to the
 streaming radix selector outside the supported prefix range. To compare in one process, use

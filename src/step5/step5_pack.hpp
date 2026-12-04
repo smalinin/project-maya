@@ -52,7 +52,8 @@ struct DeviceRoom { uint64_t free; double rate = 1; };
 struct LayerCost { uint64_t fixed, expert; int count; };
 struct Placement { int device, residents; };
 std::vector<Placement> place(const std::vector<LayerCost>& layers,
-                             const std::vector<DeviceRoom>& devices);
+                             const std::vector<DeviceRoom>& devices,
+                             const std::vector<int>& layer_starts = {});
 uint64_t cache_bytes(const Pack&, const Layer&, int context, int chunk, bool q8, bool csa);
 
 } // namespace step5

@@ -19,13 +19,13 @@ struct Options {
     int stage_cache_mib = 128, prefill_cache_mib = 0, prefill_depth = 2;
     bool prefill_repeat = false, csa_block_topk = false;
     bool stage_cache_default = true, prefill_overlap = false;
-    std::vector<int> gpus;
+    std::vector<int> gpus, layer_starts;
     std::filesystem::path profile, batch_profile;
     int batch_profile_gpu = -1;
 };
 struct PrefillOptions {
     bool cache,trace,overlap,repeat,timing,csa_timing,block_topk,verify_topk;
-    int depth;
+    int depth,expert_sample;
 };
 struct Counters {
     uint64_t gpu = 0, cpu = 0, bytes = 0, swaps = 0;

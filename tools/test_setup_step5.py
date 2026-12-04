@@ -110,7 +110,8 @@ class Step5(unittest.TestCase):
                                          "--expert-batch-profile", "expert-batches.bin", "--expert-batch-gpu", "1",
                                          "--expert-stage-cache-mib", "128", "--prefill-expert-cache-mib", "384",
                                          "--attention-mode", "dense", "--prefill-expert-overlap",
-                                         "--prefill-cache-repeat", "--prefill-pipeline-depth", "4", "--csa-block-topk", *experimental],
+                                         "--prefill-cache-repeat", "--prefill-pipeline-depth", "4", "--csa-block-topk",
+                                         "--layer-split", "42", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
                    "installer": {"model_dir": d, "draft_source": "external"}}
             with ExitStack() as stack:
@@ -200,6 +201,7 @@ class Step5(unittest.TestCase):
             self.assertEqual(cfg["args"].count("--prefill-cache-repeat"),1)
             self.assertEqual(models.flag(cfg["args"],"--prefill-pipeline-depth"),"4")
             self.assertEqual(cfg["args"].count("--csa-block-topk"),1)
+            self.assertEqual(models.flag(cfg["args"],"--layer-split"),"42")
             self.assertEqual(models.flag(cfg["args"],"--attention-mode"),"dense")
             self.assertTrue(cfg["vision"]["step5_layout"])
             self.assertTrue(cfg["vision"]["gpu"])

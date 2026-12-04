@@ -291,39 +291,54 @@ uint64_t cache_bytes(const Pack& p, const Layer& l, int context, int chunk, bool
            (csa && !l.sliding ? csa_cache_bytes(context, chunk) : 0);
 }
 
-std::vector<Placement> place(const std::vector<LayerCost>& layers, const std::vector<DeviceRoom>& devices) {
+std::vector<Placement> place(const std::vector<LayerCost>& layers, const std::vector<DeviceRoom>& devices,
+                             const std::vector<int>& layer_starts) {
     // Search contiguous splits. The resident fraction is estimated per segment; CPU work
     // dominates the score when there is no place for its experts. Nothing is allocated here.
     const size_t n = layers.size(), groups = devices.size();
     require(groups && groups <= n, "need one or more layers per selected GPU");
-    struct Cell { double cost = std::numeric_limits<double>::infinity(); size_t begin = 0; };
-    std::vector<std::vector<Cell>> dp(groups + 1, std::vector<Cell>(n + 1));
-    dp[0][0].cost = 0;
-    const double rate = std::accumulate(devices.begin(), devices.end(), 0.0,
-                                       [](double s, const auto& d) { return s + d.rate; });
-    for (size_t d = 0; d < groups; ++d) {
-        require(devices[d].rate > 0 && std::isfinite(devices[d].rate), "invalid GPU rate");
-        for (size_t end = d + 1; end <= n - (groups-d-1); ++end) {
-            uint64_t fixed = 0, expert = 0;
-            for (size_t b = end; b > d;) {
-                const auto& l = layers[--b];
-                fixed += l.fixed;
-                expert += l.expert * l.count;
-                if (fixed > devices[d].free) break;
-                const auto kept = std::min(devices[d].free-fixed, expert);
-                const double ideal = n * devices[d].rate / rate;
-                const double imbalance = (end - b) - ideal;
-                const double cost = dp[d][b].cost + double(expert-kept) / (1ull<<30) + 0.02 * imbalance * imbalance;
-                if (cost < dp[d+1][end].cost) dp[d+1][end] = {cost, b};
+    std::vector<size_t> starts(groups+1);
+    starts.back()=n;
+    if(!layer_starts.empty()){
+        require(layer_starts.size()==groups-1,"--layer-split needs one start layer per GPU after the first");
+        for(size_t d=1;d<groups;++d){
+            const int layer=layer_starts[d-1];
+            require(layer>0&&size_t(layer)>starts[d-1]&&size_t(layer)<n,
+                    "--layer-split boundaries must increase and stay inside the target layers");
+            starts[d]=size_t(layer);
+        }
+    } else {
+        struct Cell { double cost = std::numeric_limits<double>::infinity(); size_t begin = 0; };
+        std::vector<std::vector<Cell>> dp(groups + 1, std::vector<Cell>(n + 1));
+        dp[0][0].cost = 0;
+        const double rate = std::accumulate(devices.begin(), devices.end(), 0.0,
+                                           [](double s, const auto& d) { return s + d.rate; });
+        for (size_t d = 0; d < groups; ++d) {
+            require(devices[d].rate > 0 && std::isfinite(devices[d].rate), "invalid GPU rate");
+            for (size_t end = d + 1; end <= n - (groups-d-1); ++end) {
+                uint64_t fixed = 0, expert = 0;
+                for (size_t b = end; b > d;) {
+                    const auto& l = layers[--b];
+                    fixed += l.fixed;
+                    expert += l.expert * l.count;
+                    if (fixed > devices[d].free) break;
+                    const auto kept = std::min(devices[d].free-fixed, expert);
+                    const double ideal = n * devices[d].rate / rate;
+                    const double imbalance = (end - b) - ideal;
+                    const double cost = dp[d][b].cost + double(expert-kept) / (1ull<<30) + 0.02 * imbalance * imbalance;
+                    if (cost < dp[d+1][end].cost) dp[d+1][end] = {cost, b};
+                }
             }
         }
+        require(std::isfinite(dp[groups][n].cost), "dense weights and KV do not fit; use a smaller context, chunk or more GPUs");
+        for(size_t d=groups;d>0;--d)starts[d-1]=dp[d][starts[d]].begin;
     }
-    require(std::isfinite(dp[groups][n].cost), "dense weights and KV do not fit; use a smaller context, chunk or more GPUs");
     std::vector<Placement> plan(n);
-    for (size_t d = groups, end = n; d > 0; --d) {
-        size_t b = dp[d][end].begin;
+    for(size_t d=1;d<=groups;++d){
+        const size_t b=starts[d-1],end=starts[d];
         uint64_t space = devices[d-1].free, total = 0;
         for (size_t i = b; i < end; ++i) {
+            require(layers[i].fixed<=space,"dense weights and KV do not fit the requested layer split");
             space -= layers[i].fixed;
             total += layers[i].count * layers[i].expert;
         }
@@ -342,7 +357,6 @@ std::vector<Placement> place(const std::vector<LayerCost>& layers, const std::ve
                 space -= extra * l.expert;
             }
         }
-        end = b;
     }
     return plan;
 }

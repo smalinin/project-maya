@@ -118,6 +118,47 @@ struct PrefillTimings {
     double score_ms=0,select_ms=0,attention_ms=0;
 };
 
+struct ExpertTiming {
+    enum Phase { shared,resident,h2d,streamed,phase_count };
+    struct Range { cudaEvent_t begin=nullptr,end=nullptr; Phase phase=shared; };
+    std::vector<Range> ranges;
+    std::array<double,phase_count> ms{};
+    uint64_t samples=0,bytes=0,pinned_ns=0,pinned_wait_ns=0,route_ns=0,cpu_tail_ns=0;
+    size_t used=0;
+    bool active=false;
+
+    ~ExpertTiming(){
+        for(auto& r:ranges){
+            if(r.begin)cudaEventDestroy(r.begin);
+            if(r.end)cudaEventDestroy(r.end);
+        }
+    }
+    void reset() {
+        ms={};samples=bytes=pinned_ns=pinned_wait_ns=route_ns=cpu_tail_ns=0;used=0;active=false;
+    }
+    size_t begin(Phase phase,cudaStream_t stream) {
+        if(!active)return SIZE_MAX;
+        if(used==ranges.size())ranges.emplace_back();
+        auto& range=ranges[used];
+        if(!range.begin)CUDA(cudaEventCreate(&range.begin));
+        if(!range.end)CUDA(cudaEventCreate(&range.end));
+        range.phase=phase;
+        CUDA(cudaEventRecord(range.begin,stream));
+        return used++;
+    }
+    void end(size_t at,cudaStream_t stream) {
+        if(at!=SIZE_MAX)CUDA(cudaEventRecord(ranges[at].end,stream));
+    }
+    void collect() {
+        for(size_t i=0;i<used;++i){
+            const auto& r=ranges[i];
+            float elapsed=0;
+            CUDA(cudaEventElapsedTime(&elapsed,r.begin,r.end));ms[r.phase]+=elapsed;
+        }
+        ++samples;used=0;active=false;
+    }
+};
+
 struct Device {
     int id;
     cudaStream_t s=nullptr;
@@ -127,6 +168,8 @@ struct Device {
     std::vector<Work> routes;
     Counters stats;
     PrefillTimings prefill_times;
+    ExpertTiming expert_times;
+    uint64_t prefill_miss_base=0,prefill_cpu_base=0,prefill_gpu_base=0;
     std::vector<cudaEvent_t> csa_events;
     void csa_event(size_t i) {
         while(csa_events.size()<=i){
@@ -506,7 +549,7 @@ struct Model::Impl {
     bool prompt_batch=false,batch_profile_dirty=false;
     bool stage_cache_active=false,prefill_cache_active=false,trace_prefill_experts=false,prefill_overlap_active=false;
     bool profile_prefill=false,profile_csa=false,block_topk=false,verify_topk=false;
-    int pipeline_depth=2;
+    int pipeline_depth=2,profile_experts=0;
     int last_commit=0,draft_pos=0,decodes=0;
     float* hidden=nullptr;
 
@@ -573,7 +616,7 @@ struct Model::Impl {
             std::fprintf(stderr,"INFO Step-5 GPU %d %s, free %.1f GiB, planning budget %.1f GiB\n",
                          id,prop.name,double(free)/(1ull<<30),double(rooms.back().free)/(1ull<<30));
         }
-        const auto plan=place(costs,rooms);
+        const auto plan=place(costs,rooms,o.layer_starts);
         for(size_t d=0;d<rooms.size();++d){
             int start=-1,end=-1,on=0,off=0;uint64_t bytes=0;
             for(int i=0;i<p.trunk;++i)if(plan[i].device==int(d)){
@@ -1043,17 +1086,24 @@ struct Model::Impl {
     }
 
     void upload_miss(Device& g,const LayerState& l,int id,MissUpload& slot,uint8_t* dst,bool pipe) {
+        auto& timing=g.expert_times;
+        using Clock=PrefillTimings::Clock;
+        auto at=timing.active?Clock::now():Clock::time_point{};
         slot.wait_host(); // do not overwrite pinned data until its preceding H2D is done
+        if(timing.active){timing.pinned_wait_ns+=PrefillTimings::ns(at);at=Clock::now();}
         auto* host=slot.host;
         for(const auto* t:l.we){
             const size_t bytes=t->bytes/p.experts;
             std::memcpy(host,t->data+size_t(id)*bytes,bytes);host+=bytes;
         }
+        if(timing.active){timing.pinned_ns+=PrefillTimings::ns(at);timing.bytes+=l.expert_bytes;}
         const auto stream=pipe?g.miss_copy:g.s;
         // A transient device slot cannot be overwritten before the last GEMM
         // using it. Cache destinations are distinct from current hits/fills.
         if(pipe&&dst==slot.weights.ptr()&&slot.used)CUDA(cudaStreamWaitEvent(stream,slot.consumed,0));
+        const auto span=timing.begin(ExpertTiming::h2d,stream);
         CUDA(cudaMemcpyAsync(dst,slot.host,l.expert_bytes,cudaMemcpyHostToDevice,stream));
+        timing.end(span,stream);
         CUDA(cudaEventRecord(slot.ready,stream));slot.pending=true;
         g.stats.miss_bytes+=l.expert_bytes;
     }
@@ -1126,10 +1176,12 @@ struct Model::Impl {
                 auto* t=l.we[j];
                 mats[j]={t,weights};weights+=t->bytes/E;
             }
+            const auto span=g.expert_times.begin(ExpertTiming::streamed,g.s);
             for(size_t r=0;r<group.size();++r)g.device_copy(gx+r*e,normed+size_t(group[r].token)*e,e*sizeof(float));
             mlp(g,mats[0],mats[1],mats[2],gx,gy,int(group.size()),l.l->expert_clamp);
             for(size_t r=0;r<group.size();++r)
                 gpu::add<<<grid(e),256,0,g.s>>>(y+size_t(group[r].token)*e,gy+r*e,e,group[r].w);
+            g.expert_times.end(span,g.s);
             if(flight.enabled&&!hit){
                 auto& slot=flight.head();
                 if(flight.dst==slot.weights.ptr()){
@@ -1144,6 +1196,8 @@ struct Model::Impl {
     }
 
     void moe(Device& g,LayerState& l,const float* normed,float* y,int rows,int pos) {
+        auto& timing=g.expert_times;
+        timing.active=prompt_batch&&profile_experts&&((pos/o.chunk)%profile_experts==0);
         const int e=p.embd,E=p.experts,used=p.used,ff=l.l->ff;
         auto* logits=g.get("router",size_t(rows)*E);
         g.mm(l.mat("ffn_gate_inp.weight"),normed,logits,rows);
@@ -1152,12 +1206,17 @@ struct Model::Impl {
         std::vector<float> scores;
         float* score_rows=g.route_host;
         auto shared=[&]{
+            const auto span=timing.begin(ExpertTiming::shared,g.s);
             mlp(g,l.mat("ffn_gate_shexp.weight"),l.mat("ffn_up_shexp.weight"),l.mat("ffn_down_shexp.weight"),
                 normed,y,rows,l.l->shared_clamp);
+            timing.end(span,g.s);
         };
         if(o.gpu_router&&rows<=4&&rows==batch&&pos==first&&!can_miss&&can_group(l)){
             shared();
+            const auto span=timing.begin(ExpertTiming::resident,g.s);
             route_resident(g,l,logits,normed,y,rows);
+            timing.end(span,g.s);
+            if(timing.active){g.sync();timing.collect();}
             return;
         }
         if(overlap){
@@ -1170,6 +1229,8 @@ struct Model::Impl {
             scores.resize(ns);score_rows=scores.data();
             g.download(score_rows,logits,ns*sizeof(float));
         }
+        using Clock=PrefillTimings::Clock;
+        const auto route_started=timing.active?Clock::now():Clock::time_point{};
         std::vector<std::vector<Route>> grouped(E);
         const auto* bias=l.l->get("exp_probs_b.bias");
         std::vector<int> ids(E);
@@ -1198,6 +1259,7 @@ struct Model::Impl {
                 grouped[id].push_back(r);
             }
         }
+        if(timing.active)timing.route_ns+=PrefillTimings::ns(route_started);
         if(prompt_batch&&prefill_cache_active)g.prefill_index.advance(pos,o.chunk);
         const int band=miss_band(rows,missing,missing_experts);
         const bool cache=prefill_cache_for(g,l);
@@ -1211,7 +1273,6 @@ struct Model::Impl {
         const bool has_cpu=missing&&!to_gpu;
         if(has_cpu){g.stats.cpu+=missing;++g.stats.miss_cpu_batches;}
         if(to_gpu){g.stats.gpu+=missing;g.stats.miss_gpu_rows+=missing;++g.stats.miss_gpu_batches;}
-        using Clock=std::chrono::steady_clock;
         // Both branches end with a completed layer result. Time the critical path,
         // including overlap, host accumulation and PCIe, not isolated GEMV latency.
         const auto begun=tune?Clock::now():Clock::time_point{};
@@ -1262,6 +1323,7 @@ struct Model::Impl {
             if(ahead.enabled)queue_prefill_miss(ahead,l,grouped,prefill);
         }
         if(!overlap)shared();
+        const auto resident_span=timing.begin(ExpertTiming::resident,g.s);
         auto* gx=g.get("expert.in",size_t(rows)*e);auto* gy=g.get("expert.out",size_t(rows)*e);
         if(!moe_grouped(g,l,grouped,normed,y,rows))for(int id=0;id<E;++id){
             const auto& group=grouped[id];if(group.empty()||l.by_expert[id]<0)continue;
@@ -1272,18 +1334,22 @@ struct Model::Impl {
             for(size_t r=0;r<group.size();++r)
                 gpu::add<<<grid(e),256,0,g.s>>>(y+size_t(group[r].token)*e,gy+r*e,e,group[r].w);
         }
+        timing.end(resident_span,g.s);
         if(to_gpu)stream_misses(g,l,grouped,normed,y,rows,prefill,ahead);
         if(has_cpu){
+            const auto wait=timing.active?Clock::now():Clock::time_point{};
             workers.get();
             for(size_t r=0;r<misses.size();++r)
                 for(int i=0;i<e;++i)hy[size_t(misses[r].token)*e+i]+=misses[r].w*result[r*e+i];
             auto* buf=g.get("expert.cpu",hy.size());g.upload(buf,hy.data(),hy.size()*sizeof(float));
             gpu::add<<<grid(hy.size()),256,0,g.s>>>(y,buf,hy.size());g.sync();
+            if(timing.active)timing.cpu_tail_ns+=PrefillTimings::ns(wait);
         }
         if(tune){
             const auto us=std::chrono::duration<double,std::micro>(Clock::now()-begun).count();
             (to_gpu?tune->gpu:tune->cpu).note(us,rows);
         }
+        if(timing.active){g.sync();timing.collect();}
     }
     void layer(Device& g,LayerState& l,float* x,int rows,int pos) {
         attn(g,l,x,rows,pos);
@@ -1599,9 +1665,14 @@ struct Model::Impl {
         block_topk=opts.block_topk;
         verify_topk=opts.verify_topk&&block_topk;
         pipeline_depth=opts.depth;
+        profile_experts=opts.expert_sample;
         for(auto& g:cards){
             if(prefill_cache_active||opts.trace)g->prefill_index.clear(prefill_cache_active&&opts.repeat);
             g->prefill_times={};
+            g->expert_times.reset();
+            g->prefill_miss_base=g->stats.miss_bytes;
+            g->prefill_cpu_base=g->stats.miss_cpu_batches;
+            g->prefill_gpu_base=g->stats.miss_gpu_batches;
             if(verify_topk){
                 g->set();CUDA(cudaMemsetAsync(g->get<int>("ix.check",1),0,sizeof(int),g->s));
             }
@@ -1612,7 +1683,19 @@ struct Model::Impl {
             const auto& t=g->prefill_times;
             if(profile_prefill)std::cout<<"PREFILL_GPU gpu="<<g->id<<" chunks="<<t.chunks
                 <<" wait_in_ms="<<t.bubbles_in/1.e6<<" wait_out_ms="<<t.bubbles_out/1.e6
-                <<" work_ms="<<t.work/1.e6<<" transfer_ms="<<t.transfer/1.e6<<'\n';
+                <<" work_ms="<<t.work/1.e6<<" transfer_ms="<<t.transfer/1.e6
+                <<" h2d_bytes="<<g->stats.miss_bytes-g->prefill_miss_base
+                <<" cpu_batches="<<g->stats.miss_cpu_batches-g->prefill_cpu_base
+                <<" gpu_batches="<<g->stats.miss_gpu_batches-g->prefill_gpu_base<<'\n';
+            if(profile_experts){
+                const auto& e=g->expert_times;
+                std::cout<<"PREFILL_EXPERT_TIMING gpu="<<g->id<<" samples="<<e.samples
+                    <<" h2d_bytes="<<e.bytes<<" h2d_ms="<<e.ms[ExpertTiming::h2d]
+                    <<" resident_ms="<<e.ms[ExpertTiming::resident]<<" shared_ms="<<e.ms[ExpertTiming::shared]
+                    <<" streamed_ms="<<e.ms[ExpertTiming::streamed]
+                    <<" pinned_ms="<<e.pinned_ns/1.e6<<" pinned_wait_ms="<<e.pinned_wait_ns/1.e6
+                    <<" route_ms="<<e.route_ns/1.e6<<" cpu_tail_ms="<<e.cpu_tail_ns/1.e6<<'\n';
+            }
             if(profile_csa)std::cout<<"PREFILL_CSA gpu="<<g->id<<" batches="<<t.csa_groups
                 <<" score_ms="<<t.score_ms<<" topk_ms="<<t.select_ms<<" attention_ms="<<t.attention_ms<<'\n';
             if(verify_topk&&t.topk_checks){

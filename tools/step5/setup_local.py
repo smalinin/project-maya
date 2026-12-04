@@ -149,7 +149,7 @@ def setup(api, a, prev):
     if active_drafter:
         command+=["--drafter",str(active_drafter)]
     api.keep_args(args,command,("--chunk","--cpu-threads","--reserve-mib","--draft","--expert-misses","--expert-stage-cache-mib",
-                                "--prefill-expert-cache-mib","--prefill-pipeline-depth"))
+                                "--prefill-expert-cache-mib","--prefill-pipeline-depth","--layer-split"))
     for kind in ("swa", "csa"):
         flag = "--kv-" + kind
         value = getattr(a, "step5_kv_" + kind, None) or api.flag_value(args, flag)
