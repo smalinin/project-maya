@@ -73,6 +73,32 @@ class Step5(unittest.TestCase):
         self.assertIn("maya-step5",maya.ENGINE_TARGETS)
         self.assertIn("maya-step5",maya.ENGINE_PROCESSES)
 
+    def test_pack_accepts_q2_k_and_iq2_xxs_experts(self):
+        from gguf_reader import TensorInfo
+        from step5 import pack_gguf
+
+        with tempfile.TemporaryDirectory() as d:
+            first = Path(d) / "model.gguf"
+            first.write_bytes(bytes(4096))
+            dense = ["blk.0.attn_norm.weight"]
+            dense.extend(f"blk.{layer}.indexer.{weight}" for layer in range(23)
+                         for weight in ("q_proj.weight", "k_proj.weight", "z_proj.weight", "proj.weight",
+                                        "q_norm.weight", "k_norm.weight", "k_norm.bias"))
+            tensors = [TensorInfo(name,[1],0,"F32",i*4) for i,name in enumerate(dense)]
+            tensors += [TensorInfo("blk.3.ffn_gate_exps.weight",[256,2,2],10,"Q2_K",1024),
+                        TensorInfo("blk.3.ffn_up_exps.weight",[256,2,2],16,"IQ2_XXS",1536)]
+            meta = {"general.architecture":"step35","step35.block_count":92,"step35.expert_count":352}
+            with patch.object(pack_gguf,"GGUFFile",return_value=SimpleNamespace(
+                    metadata=meta,tensors=tensors,data_start=0)):
+                index,_ = pack_gguf.inspect(first)
+                for t,block_bytes in zip(tensors[-2:],(84,66)):
+                    self.assertEqual(index["tensors"][t.name]["type"],t.type_name)
+                    self.assertEqual(index["tensors"][t.name]["bytes"],4*block_bytes)
+                    self.assertEqual(index["tensors"][t.name]["offset"],t.offset)
+                tensors[-1].shape = [128,4,2]
+                with self.assertRaisesRegex(ValueError,"unsupported type or shape"):
+                    pack_gguf.inspect(first)
+
     def test_link_keeps_complete_shard_set_in_place(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)

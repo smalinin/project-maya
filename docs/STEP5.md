@@ -3,6 +3,7 @@
 Maya builds a separate CUDA engine, **maya-step5**, for Step-5 Preview. The tested starting point is the local eight-part IQ3_M-AntirezLike-AttnQ8_0-MTPQ6_K GGUF set. The file's architecture key is step35. Its Step-5 CSA indexer and geometry distinguish it from Step3.5.
 
 Use the Step-5 Preview row in setup and choose **Add downloaded model**. Select the first shard of one quant, an optional MTP-only GGUF and one optional Step3VL projector. Link files indexes the original GGUFs and keeps them in place.
+The packer and CUDA runtime accept Q2_K and IQ2_XXS expert weights, including mixed quantizations.
 
 Example setup on this host:
 
