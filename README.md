@@ -36,6 +36,9 @@ Adds interactive setup for downloaded GGUF models, including directory/file brow
 
 - [unsloth/Inkling-2-Small -- IQ3_XXS](https://huggingface.co/unsloth/Inkling-2-Small-GGUF) - drafter >> [DSpark -- Q5_K-Mixed](https://huggingface.co/smalinin/Inkling-2-Small-dspark-GGUF)
 
+- [smalinin/Step-5-Preview -- Q2](https://huggingface.co/smalinin/Step-5-Preview-GGUF)
+- [smalinin/Step-5-Preview -- IQ3_M](https://huggingface.co/smalinin/Step-5-Preview-GGUF)
+
 
 - [Xylolabs/Hy4 -- IQ3_S](https://huggingface.co/Xylolabs/Hy4-GGUF) - drafter >> [Dfly2 -- Q5_K-Mixed](https://huggingface.co/smalinin/Hy4-DFly2-GGUF)
 - [AngelSlim/Hy4 -- IQ2](https://huggingface.co/AngelSlim/Hy4-GGUF) - drafter >> [Dfly2 -- Q5_K-Mixed](https://huggingface.co/smalinin/Hy4-DFly2-GGUF)
