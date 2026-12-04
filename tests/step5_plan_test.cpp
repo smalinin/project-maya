@@ -8,6 +8,11 @@ int main() {
     static_assert(step5::csa_index_rows(4096,3)==16);
     static_assert(step5::csa_index_rows(3,128)==8);
     static_assert(step5::csa_cache_bytes(131072,128)==8527872);
+    static_assert(step5::csa_workspace_elements(0,4)==0);
+    static_assert(step5::csa_workspace_elements(4105,4)==513*8*4);
+    static_assert(step5::csa_workspace_elements(32768,16)==4095*8*16);
+    static_assert(step5::csa_workspace_elements(65536,16)==8191*8*16);
+    static_assert(step5::csa_workspace_elements(128000,20)<=uint64_t(128000/8)*8*20);
 
     using namespace step5;
     std::vector<LayerCost> costs(92,{24,8,352});

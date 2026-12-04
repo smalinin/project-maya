@@ -55,7 +55,9 @@ struct Request {
     int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1,gpu_router=-1,misses=-1;
     int mtp_prefill=-1,stage_cache=-1,prefill_cache=-1,prefill_overlap=-1,serial_verify=-1;
     int prefill_repeat=-1,prefill_depth=0,csa_block_topk=-1,prefill_expert_timing=0;
-    bool trace_prefill_experts=false,prefill_timing=false,csa_timing=false,verify_topk=false;
+    bool trace_prefill_experts=false,prefill_timing=false,csa_timing=false,verify_topk=false,csa_digest=false;
+    int csa_prefill_packed=-1;
+    bool csa_workspace_reserve=true,csa_workspace_reset=false,csa_workspace_stats=false;
     bool trace_draft=false;
     bool freeze_experts=false;
     std::vector<int> tokens;
@@ -118,6 +120,11 @@ static Request request(const std::string& line) {
         else if(k=="csa_timing")r.csa_timing=integer(v)!=0;
         else if(k=="csa_block_topk")r.csa_block_topk=int(integer(v)!=0);
         else if(k=="verify_csa_topk")r.verify_topk=integer(v)!=0;
+        else if(k=="csa_prefill_packed")r.csa_prefill_packed=int(integer(v)!=0);
+        else if(k=="csa_ids_digest")r.csa_digest=integer(v)!=0;
+        else if(k=="csa_workspace_reserve")r.csa_workspace_reserve=integer(v)!=0;
+        else if(k=="csa_workspace_reset")r.csa_workspace_reset=integer(v)!=0;
+        else if(k=="csa_workspace_stats")r.csa_workspace_stats=integer(v)!=0;
         else if(k=="freeze_experts")r.freeze_experts=integer(v)!=0;
         else if(k=="penalty_last_n")r.penalty_n=integer(v);
         else if(k=="penalty_repeat")r.repeat=number();
@@ -204,7 +211,9 @@ struct Session {
                          r.prefill_overlap<0 ? o.prefill_overlap : r.prefill_overlap!=0,
                          r.prefill_repeat<0 ? o.prefill_repeat : r.prefill_repeat!=0,r.prefill_timing,r.csa_timing,
                          r.csa_block_topk<0 ? o.csa_block_topk : r.csa_block_topk!=0,r.verify_topk,
-                         r.prefill_depth?r.prefill_depth:o.prefill_depth,r.prefill_expert_timing});
+                         r.prefill_depth?r.prefill_depth:o.prefill_depth,r.prefill_expert_timing,
+                         r.csa_prefill_packed<0 ? o.csa_prefill_packed : r.csa_prefill_packed!=0,r.csa_digest,
+                         r.csa_workspace_reserve,r.csa_workspace_reset,r.csa_workspace_stats});
         const bool adaptive=drafting&&!measuring&&(r.adaptive < 0 ? o.adaptive : r.adaptive != 0);
         AdaptiveDraft policy(drafting?std::min(draft_limit,r.spec-1):0);
         std::array<int,4> lengths{};
@@ -254,7 +263,8 @@ struct Session {
         const auto prefill=ms(start);
         const auto old=m.counters();
         if(r.trace_prefill_experts)m.prefill_expert_report();
-        if(r.prefill_timing||r.csa_timing||r.verify_topk||r.prefill_expert_timing)m.prefill_timing_report();
+        if(r.prefill_timing||r.csa_timing||r.verify_topk||r.prefill_expert_timing||r.csa_digest||
+           r.csa_workspace_stats)m.prefill_timing_report();
         const auto begin=Clock::now();
         int produced=0,drafted=0,accepted=0,seed=-1,thinking=0;
         bool closed=false;
@@ -272,6 +282,7 @@ struct Session {
                      <<" fused_batches="<<now.fused_batches-before.fused_batches
                      <<" indexed_calls="<<now.indexed_calls-before.indexed_calls
                      <<" csa_select_calls="<<now.csa_select_calls-before.csa_select_calls
+                     <<" csa_packed_calls="<<now.csa_packed_calls-before.csa_packed_calls
                      <<" dense_attention_calls="<<now.dense_attention_calls-before.dense_attention_calls
                      <<" graph_replays="<<now.graph_replays-before.graph_replays
                      <<" mtp_prefill_rows="<<now.mtp_prefill_rows-before.mtp_prefill_rows
@@ -469,7 +480,8 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
              <<" prefill_expert_overlap="<<int(o.prefill_overlap)
              <<" prefill_cache_repeat="<<int(o.prefill_repeat)
              <<" prefill_pipeline_depth="<<o.prefill_depth
-             <<" csa_block_topk="<<int(o.csa_block_topk);
+             <<" csa_block_topk="<<int(o.csa_block_topk)
+             <<" csa_prefill_packed="<<int(o.csa_prefill_packed);
     if(!o.dense_attention)std::cout<<" csa_formula=stepfun";
     if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp<<" draft_max="<<session.draft_limit;
     std::cout<<'\n';
@@ -581,6 +593,7 @@ int main(int argc,char** argv) {
                 if(opt.prefill_depth<2||opt.prefill_depth>8)throw std::runtime_error(a+" must be 2..8");
             }
             else if(a=="--csa-block-topk")opt.csa_block_topk=true;
+            else if(a=="--csa-prefill-packed")opt.csa_prefill_packed=true;
             else if(a=="--prefill-expert-overlap")opt.prefill_overlap=true;
             else if(a=="--no-prefill-expert-overlap")opt.prefill_overlap=false;
             else if(a=="--mtp")drafting=Drafting::fixed;

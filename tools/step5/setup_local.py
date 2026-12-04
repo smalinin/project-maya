@@ -170,7 +170,7 @@ def setup(api, a, prev):
         api.set_arg(command,"--prefill-expert-cache-mib",str(prefill_cache))
     if depth is not None:
         api.set_arg(command,"--prefill-pipeline-depth",str(depth))
-    for flag in ("--prefill-expert-overlap","--prefill-cache-repeat","--csa-block-topk"):
+    for flag in ("--prefill-expert-overlap","--prefill-cache-repeat","--csa-block-topk","--csa-prefill-packed"):
         enabled = getattr(a,flag[2:].replace("-","_"),None)
         if enabled is None:
             enabled = flag in args

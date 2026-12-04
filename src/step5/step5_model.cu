@@ -116,6 +116,7 @@ struct PrefillTimings {
     }
     uint64_t bubbles_in=0,bubbles_out=0,work=0,transfer=0,chunks=0,topk_checks=0,csa_groups=0;
     double score_ms=0,select_ms=0,attention_ms=0;
+    uint64_t digest_groups=0,score_grows=0,dot_grows=0;
 };
 
 struct ExpertTiming {
@@ -171,6 +172,23 @@ struct Device {
     ExpertTiming expert_times;
     uint64_t prefill_miss_base=0,prefill_cpu_base=0,prefill_gpu_base=0;
     std::vector<cudaEvent_t> csa_events;
+    // Dedicated indexer workspaces. A cold benchmark can clear these without
+    // touching KV, MoE caches, or the rest of the CUDA scratch.
+    Buffer csa_scores,csa_dots;
+    float* csa_workspace(bool dots,size_t elements) {
+        auto& b=dots?csa_dots:csa_scores;
+        if(elements>b.size/sizeof(float)){
+            clear_graphs();
+            ++(dots?prefill_times.dot_grows:prefill_times.score_grows);
+            return b.use<float>(elements);
+        }
+        return b.ptr<float>();
+    }
+    void reset_csa_workspace() {
+        set();
+        clear_graphs();
+        csa_scores.clear();csa_dots.clear();
+    }
     void csa_event(size_t i) {
         while(csa_events.size()<=i){
             cudaEvent_t e;
@@ -549,6 +567,9 @@ struct Model::Impl {
     bool prompt_batch=false,batch_profile_dirty=false;
     bool stage_cache_active=false,prefill_cache_active=false,trace_prefill_experts=false,prefill_overlap_active=false;
     bool profile_prefill=false,profile_csa=false,block_topk=false,verify_topk=false;
+    bool packed_queries=false,hash_regions=false;
+    bool reserve_csa_workspace=true,report_csa_workspace=false;
+    int prefill_end=0;
     int pipeline_depth=2,profile_experts=0;
     int last_commit=0,draft_pos=0,decodes=0;
     float* hidden=nullptr;
@@ -602,7 +623,7 @@ struct Model::Impl {
         const uint64_t miss_slot=o.misses!=MissMode::cpu&&max_expert<=32*MiB?max_expert:0;
         const uint64_t partials=std::max(uint64_t(o.chunk)*128*17*194*4,dense_partials);
         const uint64_t work=192*MiB+miss_slot+partials+uint64_t(o.chunk)*(max_width*18ull+uint64_t(p.used)*(p.embd*4+6144))+
-                            (csa?uint64_t(o.context/8)*8*20*4:0);
+                            (csa?uint64_t(o.context/gpu::region)*csa_query_slice*(gpu::providers+gpu::ix_heads)*sizeof(float):0);
         for(int id:o.gpus){
             if(id<0||id>=all||!unique.insert(id).second)throw std::runtime_error("invalid or duplicate GPU ID");
             CUDA(cudaSetDevice(id));
@@ -838,17 +859,28 @@ struct Model::Impl {
                 constexpr float one=1,zero=0;
                 const bool timed=profile_csa&&prompt_batch&&((pos/o.chunk)%8==0);
                 size_t sample=0;
-                for(int s=direct;s<rows;s+=8){
-                    int b=std::min(8,rows-s),nr=(pos+s+b-1)/gpu::region;
-                    auto* scores=g.get("ix.scores",size_t(nr)*b*4);
+                const bool fused=o.fused_csa&&rows>=32;
+                const bool reserve=prompt_batch&&reserve_csa_workspace;
+                float* scores=nullptr;
+                float* dots=nullptr;
+                if(reserve){
+                    // Reserve against the actual prompt, not the configured
+                    // maximum context. Kernels retain each slice's stride.
+                    const int end=std::min(o.context,std::max(prefill_end,pos+rows));
+                    scores=g.csa_workspace(false,csa_workspace_elements(end,gpu::providers));
+                    if(!fused)dots=g.csa_workspace(true,csa_workspace_elements(end,gpu::ix_heads));
+                }
+                for(int s=direct;s<rows;s+=csa_query_slice){
+                    int b=std::min(csa_query_slice,rows-s),nr=(pos+s+b-1)/gpu::region;
+                    if(!reserve)scores=g.csa_workspace(false,size_t(nr)*b*gpu::providers);
                     auto* ids=g.get<int>("ix.ids",size_t(b)*4*gpu::selected);
                     if(timed&&!sample)g.csa_event(0);
-                    if(o.fused_csa&&rows>=32){
+                    if(fused){
                         gpu::fused_scores<<<dim3((nr+15)/16,(b+3)/4),128,0,g.s>>>(
                             ih+size_t(s)*4096,weights+size_t(s)*16,l.summary.ptr<__half>(),scores,nr,b,pos+s);
                         ++g.stats.fused_batches;
                     }else{
-                        auto* dots=g.get("ix.dots",size_t(nr)*b*16);
+                        if(!reserve)dots=g.csa_workspace(true,size_t(nr)*b*gpu::ix_heads);
                         BLAS(cublasGemmEx(g.handle,CUBLAS_OP_T,CUBLAS_OP_N,nr,b*16,256,&one,l.summary.ptr(),
                             CUDA_R_16F,256,ih+size_t(s)*4096,CUDA_R_16F,256,&zero,dots,CUDA_R_32F,nr,
                             CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
@@ -869,6 +901,12 @@ struct Model::Impl {
                         gpu::select_regions<<<b*4,256,0,g.s>>>(scores,reference,nr,pos+s,b);
                         gpu::compare_regions<<<grid(n),256,0,g.s>>>(ids,reference,errors,n);
                         ++g.prefill_times.topk_checks;
+                    }
+                    // Keep the sampled timing phases free from diagnostic hashing.
+                    if(hash_regions&&prompt_batch&&!timed){
+                        auto* digest=g.get<unsigned long long>("ix.digest",1);
+                        gpu::hash_selected_rows<<<b*gpu::providers,256,0,g.s>>>(ids,digest,pos+s,l.id);
+                        g.prefill_times.digest_groups+=b*gpu::providers;
                     }
                     ++g.stats.csa_select_calls;
                     attention(g,l,q+size_t(s)*H*192,a+size_t(s)*H*192,ids,b,pos+s);
@@ -897,7 +935,16 @@ struct Model::Impl {
         const int window=l.l->sliding?p.window:0;
         if(fast){
             const dim3 blocks(kv,tiles,rows);
-            if(l.q8)gpu::indexed_attention<true><<<blocks,gpu::indexed_warps*32,0,g.s>>>(
+            if(prompt_batch&&packed_queries){
+                const size_t words=size_t(rows)*heads*gpu::indexed_dim/2;
+                auto* query=g.get<uint32_t>("ix.packed_q",words);
+                gpu::prepare_indexed_queries<<<grid(words),256,0,g.s>>>(q,query,words);
+                if(l.q8)gpu::indexed_attention<true,gpu::indexed_tile,true><<<blocks,gpu::indexed_warps*32,0,g.s>>>(
+                    query,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,l.slots,tiles);
+                else gpu::indexed_attention<false,gpu::indexed_tile,true><<<blocks,gpu::indexed_warps*32,0,g.s>>>(
+                    query,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,l.slots,tiles);
+                ++g.stats.csa_packed_calls;
+            }else if(l.q8)gpu::indexed_attention<true><<<blocks,gpu::indexed_warps*32,0,g.s>>>(
                 q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,l.slots,tiles);
             else gpu::indexed_attention<false><<<blocks,gpu::indexed_warps*32,0,g.s>>>(
                 q,l.k.ptr(),l.v.ptr(),ids,exp,scale,pos,l.slots,tiles);
@@ -1449,6 +1496,7 @@ struct Model::Impl {
         const int e=p.embd;
         pending.clear();first=start;batch=count;
         prompt_batch=prompt_end>0;
+        prefill_end=prompt_end;
         mtp_warm_from=prompt_batch&&o.mtp_prefill?std::max(0,prompt_end-p.window):0;
         for(auto& g:cards){g->routes.clear();g->resident_routes.clear();}
         std::vector<float> embeddings(size_t(count)*e);
@@ -1591,6 +1639,7 @@ struct Model::Impl {
             result.fused_batches+=g->stats.fused_batches;
             result.indexed_calls+=g->stats.indexed_calls;
             result.csa_select_calls+=g->stats.csa_select_calls;
+            result.csa_packed_calls+=g->stats.csa_packed_calls;
             result.dense_attention_calls+=g->stats.dense_attention_calls;
             result.graph_replays+=g->stats.graph_replays;
             result.gpu_routed+=g->stats.gpu_routed;
@@ -1664,18 +1713,24 @@ struct Model::Impl {
         profile_csa=opts.csa_timing;
         block_topk=opts.block_topk;
         verify_topk=opts.verify_topk&&block_topk;
+        packed_queries=opts.packed_queries;
+        hash_regions=opts.region_digest;
+        reserve_csa_workspace=opts.reserve_workspace;
+        report_csa_workspace=opts.workspace_stats;
         pipeline_depth=opts.depth;
         profile_experts=opts.expert_sample;
         for(auto& g:cards){
             if(prefill_cache_active||opts.trace)g->prefill_index.clear(prefill_cache_active&&opts.repeat);
             g->prefill_times={};
+            if(opts.reset_workspace)g->reset_csa_workspace();
             g->expert_times.reset();
             g->prefill_miss_base=g->stats.miss_bytes;
             g->prefill_cpu_base=g->stats.miss_cpu_batches;
             g->prefill_gpu_base=g->stats.miss_gpu_batches;
-            if(verify_topk){
-                g->set();CUDA(cudaMemsetAsync(g->get<int>("ix.check",1),0,sizeof(int),g->s));
-            }
+            if(verify_topk||hash_regions)g->set();
+            if(verify_topk)CUDA(cudaMemsetAsync(g->get<int>("ix.check",1),0,sizeof(int),g->s));
+            if(hash_regions)CUDA(cudaMemsetAsync(g->get<unsigned long long>("ix.digest",1),0,
+                                               sizeof(unsigned long long),g->s));
         }
     }
     void prefill_timing_report() {
@@ -1698,6 +1753,15 @@ struct Model::Impl {
             }
             if(profile_csa)std::cout<<"PREFILL_CSA gpu="<<g->id<<" batches="<<t.csa_groups
                 <<" score_ms="<<t.score_ms<<" topk_ms="<<t.select_ms<<" attention_ms="<<t.attention_ms<<'\n';
+            if(report_csa_workspace)std::cout<<"PREFILL_CSA_WORKSPACE gpu="<<g->id
+                <<" score_grows="<<t.score_grows<<" dot_grows="<<t.dot_grows
+                <<" score_bytes="<<g->csa_scores.size<<" dot_bytes="<<g->csa_dots.size<<'\n';
+            if(hash_regions&&t.digest_groups){
+                unsigned long long digest=0;g->set();
+                g->download(&digest,g->get<unsigned long long>("ix.digest",1),sizeof(digest));
+                std::cout<<"PREFILL_CSA_DIGEST gpu="<<g->id<<" groups="<<t.digest_groups
+                    <<" digest="<<digest<<'\n';
+            }
             if(verify_topk&&t.topk_checks){
                 int errors=0;g->set();g->download(&errors,g->get<int>("ix.check",1),sizeof(int));
                 std::cout<<"PREFILL_CSA_CHECK gpu="<<g->id<<" batches="<<t.topk_checks<<" errors="<<errors<<'\n';

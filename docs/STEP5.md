@@ -61,6 +61,7 @@ For compatibility, old `max` or `xhigh` choices use `high`; they are not extra S
 | --adaptive-mtp | off | Adapt the draft width within 1–`--draft` during each request. Requires MTP. |
 | --fused-csa | off | Use the tensor-core score/reduction kernel for long CSA prefill batches (32 or more queries). |
 | --indexed-attention | off | Use indexed MMA for selected regions on 192-wide GQA16 CSA layers, including asynchronous Q8 KV loads. |
+| --csa-prefill-packed | off | Reuse scaled query fragments across selected-key tiles and compute warp merge weights once per head. Requires indexed attention. |
 | --cuda-graphs | off | Capture Q8 Q/K/V projection and normalization for one to four decode rows. |
 | --gpu-router | off | Select and group experts on the GPU for fully resident layers with grouped kernels and one to four rows. |
 | --layer-split auto or L1,L2,... | auto | With an explicit split, start each later GPU at the listed target layer. The order follows the selected GPUs. KV and weight budgets still apply. |
@@ -243,6 +244,18 @@ streaming radix selector outside the supported prefix range. To compare in one p
 `csa_block_topk=0|1`. `csa_timing=1` samples the score, top-k and attention stages with CUDA events.
 `verify_csa_topk=1` additionally checks the full selected row lists against the streaming selector.
 Verification adds work and should be left off when measuring speed.
+
+`csa_prefill_packed=0|1` compares the two indexed MMA paths at the same placement. The packed path
+preserves the query cast, score and value reduction order. It does not change KV storage or select
+new regions, and does not apply to decode, SWA or Dense. `STAT csa_packed_calls` counts its calls.
+`csa_ids_digest=1` reports a fingerprint of selected physical rows per GPU for comparisons. With
+`csa_timing=1` it hashes only the microbatches not sampled for stage timing.
+
+CSA prefill reserves score and dot workspaces at the first pruned query, based on the actual
+prompt length. The score matrix layout and the selector still use each slice's own dimensions.
+The existing maximum-context budget already covers these workspaces. Native tests can disable
+reservation with `csa_workspace_reserve=0`, clear just those two workspaces before a request with
+`csa_workspace_reset=1`, and report allocations and capacities with `csa_workspace_stats=1`.
 
 ## Checks
 

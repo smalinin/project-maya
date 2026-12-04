@@ -2,6 +2,7 @@
 #include "step5_route.cuh"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -267,8 +268,9 @@ static void long_merge() {
         }
     }
 }
-static void indexed(bool q8,float q_scale) {
-    constexpr int H=64,K=4,D=192,batch=3,slots=4352,start=4321;
+static void indexed(bool q8,float q_scale,int start=4321) {
+    constexpr int H=64,K=4,D=192,batch=3;
+    const int slots=start+batch+28;
     std::mt19937 rand(17);
     std::normal_distribution<float> dist(0,.35f);
     std::vector<float> q(batch*H*D),k(slots*K*D),v(k.size());
@@ -309,6 +311,21 @@ static void indexed(bool q8,float q_scale) {
     }
     std::cout << (q8?"Q8":"F16") << " indexed CSA vs FP32, Q amplitude " << q_scale << ": max error " << maxerr << '\n';
     if(maxerr>1.e-3f)throw std::runtime_error("indexed attention mismatch");
+
+    std::vector<float> p_before(size_t(batch)*H*n_new*D),s_before(size_t(batch)*H*n_new*2);
+    work.get(p_before);stat.get(s_before);
+    Device<uint32_t> packed(q.size()/2);
+    prepare_indexed_queries<<<(q.size()/2+255)/256,256>>>(dq.p,packed.p,q.size()/2);
+    if(q8)indexed_attention<true,indexed_tile,true><<<grid,indexed_warps*32>>>(
+        packed.p,ks.p,vs.p,di.p,work.p,stat.p,start,slots,n_new);
+    else indexed_attention<false,indexed_tile,true><<<grid,indexed_warps*32>>>(
+        packed.p,ks.p,vs.p,di.p,work.p,stat.p,start,slots,n_new);
+    attention_merge<<<batch*H,D>>>(work.p,stat.p,o.p,n_new,indexed_softmax_ftz);
+    std::vector<float> p_after(p_before.size()),s_after(s_before.size()),out(actual.size());
+    work.get(p_after);stat.get(s_after);o.get(out);
+    auto bits=[](const auto& a,const auto& b){return std::memcmp(a.data(),b.data(),a.size()*sizeof(float))==0;};
+    if(!bits(p_before,p_after)||!bits(s_before,s_after)||!bits(actual,out))
+        throw std::runtime_error("packed query changed indexed CSA arithmetic");
 }
 static void resident_router(int rows,bool normalize,bool masked=false) {
     constexpr int E=352,used=8,stride=256;
@@ -369,6 +386,7 @@ int main() {
     try{
         topk();block_topk();proxy_rounding();norm_rope();summaries();pending_ring();score_paths();long_merge();
         for(bool q8:{false,true})for(float q_scale:{1.f,4.f})indexed(q8,q_scale);
+        indexed(true,4.f,32771);
         for(int r:{1,2,3,4})for(bool n:{false,true})resident_router(r,n);
         resident_router(4,true,true);
         std::cout<<"Step-5 CSA, dense softmax merge and resident router tests passed\n";

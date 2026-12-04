@@ -14278,6 +14278,8 @@ def main() -> int:
                     help="Step-5 only: microbatches in each multi-GPU prefill pipeline run (2..8)")
     ap.add_argument("--csa-block-topk", action=argparse.BooleanOptionalAction,
                     help="Step-5 only: use a bounded block sort for medium-length CSA prefill selectors")
+    ap.add_argument("--csa-prefill-packed", action=argparse.BooleanOptionalAction,
+                    help="Step-5 only: reuse packed queries in selected CSA prefill attention")
     ap.add_argument("--step5-kv-swa", choices=("f16", "q8"), help="Step-5: sliding-window KV format, including MTP")
     ap.add_argument("--step5-kv-csa", choices=("f16", "q8"), help="Step-5: global-layer KV format in either attention mode")
     ap.add_argument("--step5-attention", choices=("csa", "dense"),

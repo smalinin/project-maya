@@ -111,7 +111,7 @@ class Step5(unittest.TestCase):
                                          "--expert-stage-cache-mib", "128", "--prefill-expert-cache-mib", "384",
                                          "--attention-mode", "dense", "--prefill-expert-overlap",
                                          "--prefill-cache-repeat", "--prefill-pipeline-depth", "4", "--csa-block-topk",
-                                         "--layer-split", "42", *experimental],
+                                         "--layer-split", "42", "--csa-prefill-packed", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
                    "installer": {"model_dir": d, "draft_source": "external"}}
             with ExitStack() as stack:
@@ -174,11 +174,13 @@ class Step5(unittest.TestCase):
                 args.prefill_pipeline_depth=8
                 args.prefill_cache_repeat=False
                 args.csa_block_topk=False
+                args.csa_prefill_packed=False
                 updated=json.loads(setup_local.setup(maya,args,old).read_text())
                 self.assertEqual(models.flag(updated["args"],"--prefill-pipeline-depth"),"8")
                 self.assertEqual(updated["args"].count("--prefill-pipeline-depth"),1)
                 self.assertNotIn("--prefill-cache-repeat",updated["args"])
                 self.assertNotIn("--csa-block-topk",updated["args"])
+                self.assertNotIn("--csa-prefill-packed",updated["args"])
                 args.step5_attention="csa"
                 updated=json.loads(setup_local.setup(maya,args,old).read_text())
                 self.assertEqual(updated["args"].count("--attention-mode"),1)
@@ -201,6 +203,7 @@ class Step5(unittest.TestCase):
             self.assertEqual(cfg["args"].count("--prefill-cache-repeat"),1)
             self.assertEqual(models.flag(cfg["args"],"--prefill-pipeline-depth"),"4")
             self.assertEqual(cfg["args"].count("--csa-block-topk"),1)
+            self.assertEqual(cfg["args"].count("--csa-prefill-packed"),1)
             self.assertEqual(models.flag(cfg["args"],"--layer-split"),"42")
             self.assertEqual(models.flag(cfg["args"],"--attention-mode"),"dense")
             self.assertTrue(cfg["vision"]["step5_layout"])
