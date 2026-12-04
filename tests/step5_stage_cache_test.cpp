@@ -2,12 +2,58 @@
 #undef NDEBUG
 #endif
 #include "step5_stage_cache.hpp"
+#include "step5_prefill_cache.hpp"
 #include <cassert>
 #include <deque>
 #include <random>
 #include <utility>
 
+static void prefill_test() {
+    step5::PrefillCacheIndex index;
+    const int missing[] = {4,4,0};
+    index.configure(missing,4);
+    assert(index.slots()==4 && !index.holds_layer(2));
+    const uint16_t first[] = {8,3,2,0};
+    auto a=index.batch(0,0,8,first,true,true);
+    auto b=index.batch(1,0,8,first,true,true);
+    assert(a.requested==3 && !a.adjacent && a.access[2].slot<0);
+    assert(a.access[0].slot==0 && a.access[1].slot==1);
+    assert(b.access[0].slot==2 && b.access[1].slot==3);
+
+    const uint16_t next[] = {4,0,1,55};
+    auto c=index.batch(0,8,8,next,true,true);
+    assert(c.adjacent==2 && c.access[0].hit && c.access[0].slot==0);
+    // Expert 2 is a repeat but was not yet in VRAM. It gets the freed slot
+    // before cold expert 3, without clobbering expert 0's pending hit.
+    assert(!c.access[2].hit && c.access[2].slot==1 && c.access[3].slot<0);
+    const auto d=index.batch(1,8,8,first,true,true);
+    assert(d.access[0].hit && d.access[1].hit && d.access[0].slot==2);
+    const uint16_t again[] = {0,0,2,7};
+    auto e=index.batch(0,16,8,again,true,true);
+    assert(e.adjacent==2 && e.access[2].hit && e.access[2].slot==1);
+    assert(e.access[3].slot==0 && index.repeats(0)[2]==2);
+    auto gap=index.batch(0,32,8,again,true,true);
+    assert(gap.adjacent==0 && gap.access[2].hit && gap.access[3].hit);
+
+    index.clear();
+    assert(index.slots()==4 && index.repeats(0).empty());
+    const auto observe=index.batch(0,0,8,again,false,true);
+    assert(observe.access.empty() && observe.adjacent==0);
+    const auto observe2=index.batch(0,8,8,again,false,true);
+    assert(observe2.access.empty() && observe2.adjacent==2);
+    const auto fresh=index.batch(0,16,8,again,true,true);
+    assert(!fresh.access[2].hit && !fresh.access[3].hit);
+
+    const int sparse[] = {1,2};
+    index.configure(sparse,32);
+    assert(index.slots()==3 && index.holds_layer(0) && index.holds_layer(1));
+    index.configure(sparse,0);
+    assert(index.slots()==0 && !index.holds_layer(0));
+    assert(index.batch(0,0,8,again,true,true).access.empty());
+}
+
 int main() {
+    prefill_test();
     step5::StageCacheIndex index;
     assert(index.slots() == 0);
     index.size(2);

@@ -108,7 +108,8 @@ class Step5(unittest.TestCase):
             experimental = ["--adaptive-mtp", "--no-expert-batch-profile", "--no-mtp-prefill-opt", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
             old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu",
                                          "--expert-batch-profile", "expert-batches.bin", "--expert-batch-gpu", "1",
-                                         "--expert-stage-cache-mib", "128", "--attention-mode", "dense", *experimental],
+                                         "--expert-stage-cache-mib", "128", "--prefill-expert-cache-mib", "384",
+                                         "--attention-mode", "dense", *experimental],
                    "vision": {"mmproj": str(projector), "gpu": True, "max_tokens": 512},
                    "installer": {"model_dir": d, "draft_source": "external"}}
             with ExitStack() as stack:
@@ -153,6 +154,11 @@ class Step5(unittest.TestCase):
                         updated=json.loads(setup_local.setup(maya,args,old).read_text())
                         self.assertEqual(updated["args"].count("--expert-stage-cache-mib"),1)
                         self.assertEqual(models.flag(updated["args"],"--expert-stage-cache-mib"),str(size))
+                        args.prefill_expert_cache_mib=size
+                        with_prefill=json.loads(setup_local.setup(maya,args,old).read_text())
+                        self.assertEqual(with_prefill["args"].count("--prefill-expert-cache-mib"),1)
+                        self.assertEqual(models.flag(with_prefill["args"],"--prefill-expert-cache-mib"),str(size))
+                        del args.prefill_expert_cache_mib
                 args.step5_attention="csa"
                 updated=json.loads(setup_local.setup(maya,args,old).read_text())
                 self.assertEqual(updated["args"].count("--attention-mode"),1)
@@ -170,6 +176,7 @@ class Step5(unittest.TestCase):
             self.assertEqual(models.flag(cfg["args"],"--expert-batch-profile"),"expert-batches.bin")
             self.assertEqual(models.flag(cfg["args"],"--expert-batch-gpu"),"1")
             self.assertEqual(models.flag(cfg["args"],"--expert-stage-cache-mib"),"128")
+            self.assertEqual(models.flag(cfg["args"],"--prefill-expert-cache-mib"),"384")
             self.assertEqual(models.flag(cfg["args"],"--attention-mode"),"dense")
             self.assertTrue(cfg["vision"]["step5_layout"])
             self.assertTrue(cfg["vision"]["gpu"])

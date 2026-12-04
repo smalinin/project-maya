@@ -53,7 +53,8 @@ struct Request {
     double temp=0,top_p=1,min_p=0,repeat=1,freq=0,present=0;
     std::optional<uint64_t> seed;
     int spec=4,grouped=-1,pipeline=-1,adaptive=-1,fused=-1,indexed=-1,graphs=-1,gpu_router=-1,misses=-1;
-    int mtp_prefill=-1,stage_cache=-1,serial_verify=-1;
+    int mtp_prefill=-1,stage_cache=-1,prefill_cache=-1,serial_verify=-1;
+    bool trace_prefill_experts=false;
     bool trace_draft=false;
     bool freeze_experts=false;
     std::vector<int> tokens;
@@ -99,6 +100,8 @@ static Request request(const std::string& line) {
         }
         else if(k=="trace_draft")r.trace_draft=integer(v)!=0;
         else if(k=="stage_cache")r.stage_cache=int(integer(v)!=0);
+        else if(k=="prefill_cache")r.prefill_cache=int(integer(v)!=0);
+        else if(k=="trace_prefill_experts")r.trace_prefill_experts=integer(v)!=0;
         else if(k=="freeze_experts")r.freeze_experts=integer(v)!=0;
         else if(k=="penalty_last_n")r.penalty_n=integer(v);
         else if(k=="penalty_repeat")r.repeat=number();
@@ -181,6 +184,7 @@ struct Session {
                         r.misses < 0 ? o.misses : static_cast<MissMode>(r.misses),
                         r.mtp_prefill < 0 ? o.mtp_prefill : r.mtp_prefill != 0);
         m.begin_stage_cache(r.stage_cache<0 ? o.stage_cache_default : r.stage_cache!=0);
+        m.begin_prefill_cache(r.prefill_cache<0 ? o.prefill_cache_mib>0 : r.prefill_cache!=0,r.trace_prefill_experts);
         const bool adaptive=drafting&&!measuring&&(r.adaptive < 0 ? o.adaptive : r.adaptive != 0);
         AdaptiveDraft policy(drafting?std::min(draft_limit,r.spec-1):0);
         std::array<int,4> lengths{};
@@ -227,9 +231,10 @@ struct Session {
             std::cout<<"PP "<<at<<' '<<n<<' '<<dt<<' '<<(1000*(at-reuse)/std::max(dt,.001))<<' '<<reuse<<std::endl;
         }
         if(history.size()>reuse)current=m.logits();
-        const auto begin=Clock::now();
         const auto prefill=ms(start);
         const auto old=m.counters();
+        if(r.trace_prefill_experts)m.prefill_expert_report();
+        const auto begin=Clock::now();
         int produced=0,drafted=0,accepted=0,seed=-1,thinking=0;
         bool closed=false;
         double draft_ms=0,verify_ms=0;
@@ -260,6 +265,13 @@ struct Session {
                      <<" stage_cache_fills="<<now.stage_cache_fills-old.stage_cache_fills
                      <<" stage_cache_saved="<<now.stage_cache_saved-old.stage_cache_saved
                      <<" stage_cache_prefill="<<old.stage_cache_hits-before.stage_cache_hits+old.stage_cache_fills-before.stage_cache_fills
+                     <<" prefill_h2d_bytes="<<old.miss_bytes-before.miss_bytes
+                     <<" prefill_expert_reads="<<old.prefill_expert_reads-before.prefill_expert_reads
+                     <<" prefill_expert_repeats="<<old.prefill_expert_repeats-before.prefill_expert_repeats
+                     <<" prefill_expert_repeat_bytes="<<old.prefill_expert_repeat_bytes-before.prefill_expert_repeat_bytes
+                     <<" prefill_cache_hits="<<old.prefill_cache_hits-before.prefill_cache_hits
+                     <<" prefill_cache_fills="<<old.prefill_cache_fills-before.prefill_cache_fills
+                     <<" prefill_cache_saved="<<old.prefill_cache_saved-before.prefill_cache_saved
                      <<" tg_h2d_bytes="<<now.miss_bytes-old.miss_bytes
                      <<" tg_miss_cpu="<<now.miss_cpu_batches-old.miss_cpu_batches
                      <<" tg_miss_gpu="<<now.miss_gpu_batches-old.miss_gpu_batches
@@ -429,7 +441,8 @@ static int serve(const Pack& p,Options o,int draft,std::vector<int> batch,int ge
              <<" expert_batch_profile="<<int(o.drafting&&!o.batch_profile.empty())<<" expert_misses="
              <<(o.misses==MissMode::automatic?"auto":o.misses==MissMode::gpu?"gpu":"cpu")
              <<" expert_stage_cache_mib="<<o.stage_cache_mib
-             <<" expert_stage_cache_default="<<int(o.drafting&&o.stage_cache_default);
+             <<" expert_stage_cache_default="<<int(o.drafting&&o.stage_cache_default)
+             <<" prefill_expert_cache_mib="<<o.prefill_cache_mib;
     if(!o.dense_attention)std::cout<<" csa_formula=stepfun";
     if(o.drafting)std::cout<<" drafter_gpu="<<model.cuda_device()<<" draft_heads="<<p.mtp<<" draft_max="<<session.draft_limit;
     std::cout<<'\n';
@@ -523,6 +536,10 @@ int main(int argc,char** argv) {
                 opt.stage_cache_mib=step5::integer(next());
                 if(opt.stage_cache_mib<0||opt.stage_cache_mib>1024)throw std::runtime_error(a+" must be 0..1024");
                 opt.stage_cache_default=a=="--expert-stage-cache-mib"&&opt.stage_cache_mib>0;
+            }
+            else if(a=="--prefill-expert-cache-mib"){
+                opt.prefill_cache_mib=step5::integer(next());
+                if(opt.prefill_cache_mib<0||opt.prefill_cache_mib>1024)throw std::runtime_error(a+" must be 0..1024");
             }
             else if(a=="--mtp")drafting=Drafting::fixed;
             else if(a=="--draft")draft=step5::integer(next());

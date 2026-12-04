@@ -14268,6 +14268,8 @@ def main() -> int:
     ap.add_argument("--expert-stage-cache-mib", type=int, metavar="N",
                     help="Step-5 only: VRAM budget per partially resident GPU for reusing streamed experts "
                          "during MTP generation (default 128 MiB, 0 disables it; setup keeps a previous setting)")
+    ap.add_argument("--prefill-expert-cache-mib", type=int, metavar="N",
+                    help="Step-5 only: VRAM budget per GPU for reusing streamed experts during prefill (default off)")
     ap.add_argument("--step5-kv-swa", choices=("f16", "q8"), help="Step-5: sliding-window KV format, including MTP")
     ap.add_argument("--step5-kv-csa", choices=("f16", "q8"), help="Step-5: global-layer KV format in either attention mode")
     ap.add_argument("--step5-attention", choices=("csa", "dense"),

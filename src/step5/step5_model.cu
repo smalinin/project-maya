@@ -1,5 +1,6 @@
 #include "step5_model.hpp"
 #include "step5_stage_cache.hpp"
+#include "step5_prefill_cache.hpp"
 #include "step5_expert_rank.hpp"
 #include "step5_fast.cuh"
 #include "step5_route.cuh"
@@ -100,6 +101,10 @@ struct Device {
     StageCacheIndex stage_cache_index;
     Buffer stage_cache;
     size_t stage_cache_stride=0;
+    std::array<MissTune,kMissBands> prefill_cache_tune;
+    PrefillCacheIndex prefill_index;
+    Buffer prefill_cache;
+    size_t prefill_cache_stride=0;
     cudaEvent_t route_ready=nullptr;
     float* route_host=nullptr;
     std::map<std::pair<int,uintptr_t>,cudaGraphExec_t> qkv_graphs;
@@ -207,6 +212,22 @@ struct Device {
         CUDA(status);
         stage_cache.dev=id;stage_cache.size=bytes;stage_cache_stride=stride;
         stage_cache_index.size(slots);
+    }
+    void prepare_prefill_cache(size_t budget,size_t slot_bytes,std::span<const int> missing) {
+        prefill_index.configure(missing,0); // tracing is available without a GPU cache
+        if(!miss_host||!budget||!slot_bytes||slot_bytes>miss_weights.size)return;
+        set();
+        const size_t stride=(slot_bytes+255)&~size_t(255);
+        size_t free,total;CUDA(cudaMemGetInfo(&free,&total));
+        constexpr size_t keep=512*MiB;
+        if(free<=keep)return;
+        prefill_index.configure(missing,int(std::min(budget,free-keep)/stride));
+        const size_t bytes=size_t(prefill_index.slots())*stride;
+        if(!bytes)return;
+        const auto status=cudaMalloc(&prefill_cache.v,bytes);
+        if(status==cudaErrorMemoryAllocation){(void)cudaGetLastError();prefill_index.configure(missing,0);return;}
+        CUDA(status);
+        prefill_cache.dev=id;prefill_cache.size=bytes;prefill_cache_stride=stride;
     }
     void upload(void* d,const void* h,size_t n) { CUDA(cudaMemcpyAsync(d,h,n,cudaMemcpyHostToDevice,s)); }
     void download(void* h,const void* d,size_t n) { CUDA(cudaMemcpyAsync(h,d,n,cudaMemcpyDeviceToHost,s));sync(); }
@@ -425,7 +446,7 @@ struct Model::Impl {
     uint64_t mtp_decode_kv_head_rows=0;
     int mtp_warm_from=0;
     bool prompt_batch=false,batch_profile_dirty=false;
-    bool stage_cache_active=false;
+    bool stage_cache_active=false,prefill_cache_active=false,trace_prefill_experts=false;
     int last_commit=0,draft_pos=0,decodes=0;
     float* hidden=nullptr;
 
@@ -561,6 +582,13 @@ struct Model::Impl {
             g->sync();
             if(o.drafting&&o.stage_cache_mib>0&&o.reserve_mib>=o.stage_cache_mib+512)
                 g->prepare_stage_cache(size_t(o.stage_cache_mib)*MiB,stage_slot_bytes[d]);
+            // Take the optional prefill cache from the remaining reserve. Do
+            // not change resident expert quotas or the existing decode cache.
+            const size_t reserve=size_t(o.reserve_mib)*MiB, margin=512*MiB+g->stage_cache.size;
+            const size_t room=reserve>margin?reserve-margin:0;
+            std::vector<int> missing(p.trunk,0);
+            for(int i=0;i<p.trunk;++i)if(plan[i].device==int(d))missing[i]=costs[i].count-plan[i].residents;
+            g->prepare_prefill_cache(std::min(room,size_t(o.prefill_cache_mib)*MiB),stage_slot_bytes[d],missing);
         }
     }
 
@@ -915,17 +943,36 @@ struct Model::Impl {
         return true;
     }
 
+    bool prefill_cache_for(const Device& g,const LayerState& l) const {
+        return prompt_batch&&prefill_cache_active&&g.prefill_index.holds_layer(l.id)&&l.expert_bytes<=g.prefill_cache_stride;
+    }
+
     void stream_misses(Device& g,LayerState& l,const std::vector<std::vector<Route>>& grouped,
-                       const float* normed,float* y,int rows) {
+                       const float* normed,float* y,int rows,int pos) {
         const int e=p.embd,E=p.experts;
+        PrefillCacheIndex::Batch prefill;
+        const bool cache=prefill_cache_for(g,l);
+        if(cache||(prompt_batch&&(prefill_cache_active||trace_prefill_experts))){
+            std::vector<uint16_t> uses(E);
+            for(int id=0;id<E;++id)if(l.by_expert[id]<0)uses[id]=uint16_t(grouped[id].size());
+            prefill=g.prefill_index.batch(l.id,pos,rows,uses,cache,trace_prefill_experts);
+            g.stats.prefill_expert_reads+=prefill.requested;
+            g.stats.prefill_expert_repeats+=prefill.adjacent;
+            g.stats.prefill_expert_repeat_bytes+=uint64_t(prefill.adjacent)*l.expert_bytes;
+        }
         auto* gx=g.get("expert.in",size_t(rows)*e);auto* gy=g.get("expert.out",size_t(rows)*e);
         for(int id=0;id<E;++id){
             const auto& group=grouped[id];
             if(group.empty()||l.by_expert[id]>=0)continue;
-            // Prefill keeps its original path and never warms or evicts the cache.
             auto* weights=g.miss_weights.ptr();
             bool hit=false;
-            if(stage_cache_active&&!prompt_batch&&g.stage_cache_index.slots()&&l.expert_bytes<=g.stage_cache_stride){
+            if(cache&&prefill.access[id].slot>=0){
+                const auto where=prefill.access[id];
+                weights=g.prefill_cache.ptr()+size_t(where.slot)*g.prefill_cache_stride;
+                hit=where.hit;
+                if(hit){++g.stats.prefill_cache_hits;g.stats.prefill_cache_saved+=l.expert_bytes;}
+                else ++g.stats.prefill_cache_fills;
+            }else if(stage_cache_active&&!prompt_batch&&g.stage_cache_index.slots()&&l.expert_bytes<=g.stage_cache_stride){
                 const auto where=g.stage_cache_index.touch(l.id,id);
                 hit=where.hit;
                 weights=g.stage_cache.ptr()+where.slot*g.stage_cache_stride;
@@ -1013,7 +1060,8 @@ struct Model::Impl {
             }
         }
         const int band=miss_band(rows,missing,missing_experts);
-        auto& miss_tune=stage_cache_active&&!prompt_batch&&g.stage_cache_index.slots()&&l.expert_bytes<=g.stage_cache_stride
+        auto& miss_tune=prefill_cache_for(g,l)?g.prefill_cache_tune:
+            stage_cache_active&&!prompt_batch&&g.stage_cache_index.slots()&&l.expert_bytes<=g.stage_cache_stride
             ?g.stage_cache_tune:g.miss_tune;
         auto* tune=o.misses==MissMode::automatic&&band>=0&&g.miss_host?&miss_tune[band]:nullptr;
         const bool to_gpu=missing&&g.miss_host&&l.expert_bytes<=g.miss_weights.size&&
@@ -1076,7 +1124,7 @@ struct Model::Impl {
             for(size_t r=0;r<group.size();++r)
                 gpu::add<<<grid(e),256,0,g.s>>>(y+size_t(group[r].token)*e,gy+r*e,e,group[r].w);
         }
-        if(to_gpu)stream_misses(g,l,grouped,normed,y,rows);
+        if(to_gpu)stream_misses(g,l,grouped,normed,y,rows,pos);
         if(has_cpu){
             workers.get();
             for(size_t r=0;r<misses.size();++r)
@@ -1327,6 +1375,12 @@ struct Model::Impl {
             result.stage_cache_hits+=g->stats.stage_cache_hits;
             result.stage_cache_fills+=g->stats.stage_cache_fills;
             result.stage_cache_saved+=g->stats.stage_cache_saved;
+            result.prefill_expert_reads+=g->stats.prefill_expert_reads;
+            result.prefill_expert_repeats+=g->stats.prefill_expert_repeats;
+            result.prefill_expert_repeat_bytes+=g->stats.prefill_expert_repeat_bytes;
+            result.prefill_cache_hits+=g->stats.prefill_cache_hits;
+            result.prefill_cache_fills+=g->stats.prefill_cache_fills;
+            result.prefill_cache_saved+=g->stats.prefill_cache_saved;
         }
         result.bytes=writes;result.swaps=swaps;
         result.mtp_prefill_rows=mtp_prefill_rows;result.mtp_prefill_pipeline=mtp_prefill_pipeline;
@@ -1334,8 +1388,8 @@ struct Model::Impl {
         return result;
     }
     void memory_report() const {
-        uint64_t stage_cache_bytes=0,index_pending_bytes=0,index_summary_bytes=0;
-        int stage_cache_gpus=0;
+        uint64_t stage_cache_bytes=0,prefill_cache_bytes=0,index_pending_bytes=0,index_summary_bytes=0;
+        int stage_cache_gpus=0,prefill_cache_gpus=0;
         for(size_t d=0;d<cards.size();++d){
             auto& g=*cards[d];g.set();
             size_t free,total;CUDA(cudaMemGetInfo(&free,&total));
@@ -1358,10 +1412,37 @@ struct Model::Impl {
                 std::cout<<"STAGE_CACHE "<<g.id<<' '<<g.stage_cache.size<<' '<<g.stage_cache_index.slots()<<'\n';
                 stage_cache_bytes+=g.stage_cache.size;++stage_cache_gpus;
             }
+            if(g.prefill_index.slots()){
+                std::cout<<"PREFILL_STAGE_CACHE "<<g.id<<' '<<g.prefill_cache.size<<' '<<g.prefill_index.slots()<<'\n';
+                prefill_cache_bytes+=g.prefill_cache.size;++prefill_cache_gpus;
+            }
         }
         std::cout<<"INFO csa_index_pending_bytes="<<index_pending_bytes
                  <<" csa_index_summary_bytes="<<index_summary_bytes<<'\n';
         std::cout<<"INFO expert_stage_cache_bytes="<<stage_cache_bytes<<" expert_stage_cache_gpus="<<stage_cache_gpus<<'\n';
+        std::cout<<"INFO prefill_expert_cache_bytes="<<prefill_cache_bytes<<" prefill_expert_cache_gpus="<<prefill_cache_gpus<<'\n';
+    }
+
+    void begin_prefill_cache(bool enabled,bool trace) {
+        prefill_cache_active=enabled&&o.prefill_cache_mib>0;
+        trace_prefill_experts=trace;
+        if(prefill_cache_active||trace)for(auto& g:cards)g->prefill_index.clear();
+    }
+    void prefill_expert_report() const {
+        for(const auto& g:cards)for(int l=0;l<int(g->prefill_index.layer_count());++l){
+            const auto& repeats=g->prefill_index.repeats(l);
+            std::vector<int> top;
+            for(int id=0;id<int(repeats.size());++id)if(repeats[id])top.push_back(id);
+            if(top.empty())continue;
+            const size_t n=std::min<size_t>(top.size(),8);
+            std::partial_sort(top.begin(),top.begin()+n,top.end(),[&](int a,int b){
+                return repeats[a]==repeats[b]?a<b:repeats[a]>repeats[b];
+            });
+            std::cout<<"PREFILL_EXPERTS gpu="<<g->id<<" layer="<<l<<" adjacent="<<
+                std::accumulate(repeats.begin(),repeats.end(),uint64_t(0))<<" top=";
+            for(size_t i=0;i<n;++i)std::cout<<(i?",":"")<<top[i]<<':'<<repeats[top[i]];
+            std::cout<<'\n';
+        }
     }
 
     void begin_stage_cache(bool enabled) {
@@ -1434,4 +1515,6 @@ void Model::request_paths(bool grouped,bool pipeline,bool drafting,bool learn,bo
 int Model::cuda_device()const{return p->cards[p->headdev]->id;}
 void Model::memory_report()const{p->memory_report();}
 void Model::begin_stage_cache(bool enabled){p->begin_stage_cache(enabled);}
+void Model::begin_prefill_cache(bool enabled,bool trace){p->begin_prefill_cache(enabled,trace);}
+void Model::prefill_expert_report()const{p->prefill_expert_report();}
 } // namespace step5

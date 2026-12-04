@@ -48,6 +48,7 @@ For compatibility, old `max` or `xhigh` choices use `high`; they are not extra S
 | --no-expert-batch-profile | | Use token visits alone for placement, even if a batch profile path is supplied. |
 | --expert-batch-gpu ID | all mixed GPUs | Restrict batch ranking and learning to one selected, CUDA-visible GPU ID. |
 | --expert-stage-cache-mib N | 128 | Maximum VRAM in MiB per partially resident GPU for reusing streamed experts during MTP decode. Set to `0` to disable. |
+| --prefill-expert-cache-mib N | 0 | Maximum VRAM in MiB per mixed GPU for retaining streamed experts between prompt microbatches. |
 | --no-learn | | Keep initial expert placement without updating the profile |
 | --no-prefill-pipeline | | Process one prompt microbatch at a time across the devices |
 | --no-mtp-prefill-opt | | Restore full MTP prefill and disable the prompt pipeline while MTP is active |
@@ -185,6 +186,22 @@ Each request starts with an empty LRU cache. Prefill, CPU misses, and generation
 For local protocol comparisons, `stage_cache=0|1` overrides the launch default. The older
 `--stage-cache-test-mib` flag only provisions the cache without enabling it by default. `freeze_experts=1`
 disables profile updates for an isolated comparison request.
+
+### Prefill expert cache
+
+`--prefill-expert-cache-mib N` uses spare reserve for a separate, bounded prompt cache. It does not
+reduce resident expert slots or change the MTP decode cache. It applies only when nonresident expert
+weights would be uploaded to a GPU. Each layer has its own slots, so a walk through the other layers
+cannot evict those weights. Current hits are protected. New admissions prefer repeated experts from
+the preceding microbatch, then larger route groups. The weights and the expert accumulation order are
+unchanged. The prefill miss tuner tracks this path separately from uncached prefill and decode.
+
+For A/B tests at one placement, provision the cache at launch and use `prefill_cache=0|1` per native
+GEN request. `trace_prefill_experts=1` reports each layer's most frequently repeated nonresident experts
+as `id:count` in `PREFILL_EXPERTS` lines. Only consecutive GPU-streamed microbatches are counted.
+`STAT` reports prompt H2D bytes, adjacent repeats, hits, fills and bytes saved. The cache is reset per
+request and setup preserves its budget. With CPU-only misses or insufficient spare reserve, prefill
+continues without this cache.
 
 ## Checks
 
