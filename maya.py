@@ -14269,13 +14269,13 @@ def main() -> int:
                     help="Step-5 only: VRAM budget per partially resident GPU for reusing streamed experts "
                          "during MTP generation (default 128 MiB, 0 disables it; setup keeps a previous setting)")
     ap.add_argument("--prefill-expert-cache-mib", type=int, metavar="N",
-                    help="Step-5 only: VRAM budget per GPU for reusing streamed experts during prefill (default off)")
+                    help="Step-5 only: VRAM budget per GPU for reusing streamed experts during prefill (default 384 MiB, 0 disables it)")
     ap.add_argument("--prefill-expert-overlap", action=argparse.BooleanOptionalAction,
                     help="Step-5 only: overlap streamed weight uploads with prompt computation")
     ap.add_argument("--prefill-cache-repeat", action=argparse.BooleanOptionalAction,
-                    help="Step-5 only: redistribute the prefill cache using adjacent expert reuse")
+                    help="Step-5 only: redistribute the prefill cache using adjacent expert reuse (on for new profiles)")
     ap.add_argument("--prefill-pipeline-depth", type=int, metavar="N",
-                    help="Step-5 only: microbatches in each multi-GPU prefill pipeline run (2..8)")
+                    help="Step-5 only: microbatches in each multi-GPU prefill pipeline run (2..8, setup default 8)")
     ap.add_argument("--csa-block-topk", action=argparse.BooleanOptionalAction,
                     help="Step-5 only: use a bounded block sort for medium-length CSA prefill selectors")
     ap.add_argument("--csa-prefill-packed", action=argparse.BooleanOptionalAction,

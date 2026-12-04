@@ -93,7 +93,7 @@ def setup(api, a, prev):
     api.step(2,"your choices")
     ctx=api.choose_context(a,int(api.flag_value(args,"--max-context") or 0) or None,
                            (8192,16384,32768,65536,128000,131072,144000),32768)
-    kv=getattr(a,"kv",None) or api.flag_value(args,"--kv") or "f16"
+    kv=getattr(a,"kv",None) or api.flag_value(args,"--kv") or "q8"
     if kv in ("q8_0","int8"):kv="q8"
     if kv not in ("f16","q8"):
         api.fail("Step-5 supports F16 and Q8_0 KV")
@@ -153,6 +153,8 @@ def setup(api, a, prev):
     for kind in ("swa", "csa"):
         flag = "--kv-" + kind
         value = getattr(a, "step5_kv_" + kind, None) or api.flag_value(args, flag)
+        if value is None and kind == "swa":
+            value = "f16"
         if value is not None:
             if value not in ("f16", "q8"):
                 api.fail(f"Step-5 {flag} must be f16 or q8")
@@ -166,14 +168,14 @@ def setup(api, a, prev):
         command+=["--attention-mode",attention]
     if stage_cache is not None:
         api.set_arg(command,"--expert-stage-cache-mib",str(stage_cache))
-    if prefill_cache is not None:
-        api.set_arg(command,"--prefill-expert-cache-mib",str(prefill_cache))
-    if depth is not None:
-        api.set_arg(command,"--prefill-pipeline-depth",str(depth))
+    if prefill_cache is not None or "--prefill-expert-cache-mib" not in command:
+        api.set_arg(command,"--prefill-expert-cache-mib",384 if prefill_cache is None else prefill_cache)
+    if depth is not None or "--prefill-pipeline-depth" not in command:
+        api.set_arg(command,"--prefill-pipeline-depth",8 if depth is None else depth)
     for flag in ("--prefill-expert-overlap","--prefill-cache-repeat","--csa-block-topk","--csa-prefill-packed"):
         enabled = getattr(a,flag[2:].replace("-","_"),None)
         if enabled is None:
-            enabled = flag in args
+            enabled = flag in args or (not old and flag == "--prefill-cache-repeat")
         if enabled:
             command.append(flag)
     if "--expert-misses" not in command:
@@ -182,9 +184,13 @@ def setup(api, a, prev):
         command+=["--draft","3"]
     command += [flag for flag in ("--separate-experts", "--no-prefill-pipeline", "--no-mtp-prefill-opt", "--no-route-overlap", "--no-learn", "--no-expert-batch-profile",
                                           "--adaptive-mtp", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router") if flag in args]
+    if not old and attention != "dense":
+        command.append("--indexed-attention")
     api.keep_args(args,command,("--profile","--expert-batch-profile","--expert-batch-gpu"))
+    if mode != "off" and not any(flag in command for flag in ("--expert-batch-profile","--no-expert-batch-profile")):
+        command += ["--expert-batch-profile",str(d/"expert-hot.mtp-batches-all.bin")]
     if "--chunk" not in command:
-        command+=["--chunk","128"]
+        command+=["--chunk","256"]
     ids=[g["index"] for g in pc["gpus"]]
     env=dict(os.environ,CUDA_DEVICE_ORDER="PCI_BUS_ID",CUDA_VISIBLE_DEVICES=",".join(map(str,ids)))
     result=subprocess.run([str(exe),*command,"--plan"],env=env,capture_output=True,text=True)
@@ -208,7 +214,7 @@ def setup(api, a, prev):
     cfg_path=api.ROOT/f"maya-{d.name.lower()}.json"
     out={"exe":str(exe),"args":command,"cwd":str(api.ROOT),"tokenizer":str(pack/"tokenizer"),
          "model_name":d.name.lower(),"backend":"cuda","gpu":ids,"port":a.port or 8080,"log":str(cfg_path.with_suffix(".log")),
-         "sampling":{"temperature":.7,"top_p":.95,"top_k":64,"min_p":0},"reasoning_effort":"auto",
+         "sampling":{"temperature":1.0,"top_p":.95,"top_k":0},"reasoning_effort":"auto",
          "lib_dirs":meta.get("lib_dirs") or old.get("lib_dirs") or [],
          "env":{**(old.get("env") or {}),**api.parse_env(a.env)},
          "installer":{"family":"step5","quant":d.name,"model_dir":str(d),"models_dir":str(models),

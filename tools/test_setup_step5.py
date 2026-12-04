@@ -106,7 +106,7 @@ class Step5(unittest.TestCase):
             args = SimpleNamespace(yes=False, model_dir=d, port=None, no_vision=False,
                                    env=[], host=None, api_key=None, drafting=None, kv=None)
             experimental = ["--adaptive-mtp", "--no-expert-batch-profile", "--no-mtp-prefill-opt", "--fused-csa", "--indexed-attention", "--cuda-graphs", "--gpu-router"]
-            old = {"port": 8092, "args": ["--kv", "q8", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu",
+            old = {"port": 8092, "args": ["--kv", "f16", "--kv-swa", "q8", "--kv-csa", "f16", "--chunk", "64", "--no-route-overlap", "--draft", "2", "--expert-misses", "cpu",
                                          "--expert-batch-profile", "expert-batches.bin", "--expert-batch-gpu", "1",
                                          "--expert-stage-cache-mib", "128", "--prefill-expert-cache-mib", "384",
                                          "--attention-mode", "dense", "--prefill-expert-overlap",
@@ -141,6 +141,18 @@ class Step5(unittest.TestCase):
                         args.drafting=requested
                         fresh=json.loads(setup_local.setup(maya,args,previous).read_text())
                         flags=fresh["args"]
+                        self.assertEqual(flags.count("--chunk"),1)
+                        self.assertEqual(models.flag(flags,"--chunk"),"256")
+                        self.assertEqual(models.flag(run.call_args.args[0],"--chunk"),"256")
+                        self.assertEqual(models.flag(flags,"--kv"),"q8")
+                        self.assertEqual(models.flag(flags,"--kv-swa"),"f16")
+                        self.assertEqual(models.flag(flags,"--prefill-expert-cache-mib"),"384")
+                        self.assertEqual(models.flag(flags,"--prefill-pipeline-depth"),"8")
+                        if not previous:
+                            self.assertEqual(flags.count("--indexed-attention"),1)
+                            self.assertEqual(flags.count("--prefill-cache-repeat"),1)
+                        batch = None if mode=="off" else str(folder/"expert-hot.mtp-batches-all.bin")
+                        self.assertEqual(models.flag(flags,"--expert-batch-profile"),batch)
                         self.assertEqual(fresh["installer"]["draft_source"],mode)
                         self.assertEqual(models.flag(flags,"--drafting"),"off" if mode=="off" else "mtp")
                         self.assertEqual(models.flag(flags,"--expert-misses"),"auto")
@@ -150,6 +162,15 @@ class Step5(unittest.TestCase):
                         self.assertNotIn("--expert-stage-cache-mib",flags)
                         self.assertNotIn("--attention-mode",flags)
                 args.drafting=None
+                args.step5_attention="dense"
+                args.prefill_cache_repeat=False
+                disabled=json.loads(setup_local.setup(maya,args,{}).read_text())
+                self.assertNotIn("--indexed-attention",disabled["args"])
+                self.assertNotIn("--prefill-cache-repeat",disabled["args"])
+                del args.step5_attention, args.prefill_cache_repeat
+                repeat=json.loads(setup_local.setup(maya,args,disabled).read_text())
+                self.assertNotIn("--prefill-cache-repeat",repeat["args"])
+                self.assertNotIn("--indexed-attention",repeat["args"])
                 for size in (0,256):
                     with self.subTest(stage_cache_mib=size):
                         args.expert_stage_cache_mib=size
@@ -190,6 +211,9 @@ class Step5(unittest.TestCase):
             self.assertEqual(cfg["port"],8092)
             self.assertEqual(cfg["gpu"],[2,3])
             self.assertEqual(models.flag(cfg["args"],"--chunk"),"64")
+            self.assertEqual(models.flag(cfg["args"],"--kv"),"f16")
+            self.assertEqual(models.flag(cfg["args"],"--kv-swa"),"q8")
+            self.assertEqual(models.flag(cfg["args"],"--kv-csa"),"f16")
             self.assertEqual(models.flag(cfg["args"],"--drafter"),str(draft))
             self.assertIn("--no-route-overlap",cfg["args"])
             self.assertTrue(set(experimental).issubset(cfg["args"]))
@@ -210,7 +234,10 @@ class Step5(unittest.TestCase):
             self.assertTrue(cfg["vision"]["gpu"])
             self.assertTrue(cfg["vision"]["resident"])
             self.assertEqual(cfg["vision"]["max_tokens"],512)
-            self.assertEqual(server.sampling_defaults_from_config(cfg)["top_k"],64)
+            sampling = {"temperature": 1.0, "top_p": 0.95, "top_k": 0}
+            self.assertEqual(cfg["sampling"],sampling)
+            self.assertEqual(server.sampling_defaults_from_config(cfg),sampling)
+            self.assertIn("top_k=0",server.StrataEngine.sampling_keys(sampling,full_vocab=True).split())
             self.assertEqual(run.call_args.args[0][-1],"--plan")
 
     def test_vision_toggle_keeps_projector_configuration(self):

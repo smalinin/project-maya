@@ -9,6 +9,11 @@ Example setup on this host:
     ./maya.sh --setup --model step5 --model-dir /home/sergei/.models/smalinin/Step-5-Preview/ --gpus 0,1,2,3,4,5 --context 32768 --no-start
 
 Use the generated run script once setup has written the profile. The profile keeps the engine, pack, GPU order, context, KV type and drafting options in JSON.
+New setup profiles use global Q8 and sliding-window F16 KV, indexed attention in CSA,
+and prefill with `--chunk 256 --prefill-expert-cache-mib 384 --prefill-cache-repeat --prefill-pipeline-depth 8`.
+With MTP enabled, setup writes the batch profile path as `expert-hot.mtp-batches-all.bin`
+in the directory containing the linked GGUF files.
+Repeating setup keeps explicit profile values and the existing prefill-cache repeat and indexed-attention choices.
 Setup defaults to fixed MTP with three proposed tokens when a compatible drafter is available. With no MTP, it uses target-only generation. An explicit previous selection is preserved. The Models page can change KV and drafting separately. Setup with --drafting measure adds a calibration prompt
 to the pack. The runtime compares zero to three draft tokens at the same placement and selects drafting only
 when it improves generation by at least 5% in the paired trials. This measures a short prompt on the selected
@@ -104,8 +109,8 @@ attention. The attention mode is fixed at startup because it changes the cache l
 
 The two modes already use the full causal prefix below the CSA selection threshold (around
 4K tokens). Dense can slow down long prompts substantially. For a quality comparison,
-match KV format, prompt/template, sampling, and drafting, and leave the opt-in
-`--indexed-attention` kernel off initially. Startup reports `attention_mode`.
+match KV format, prompt/template, sampling, and drafting, and remove
+`--indexed-attention` from the profile initially. Startup reports `attention_mode`.
 The native `STAT` reports `dense_attention_calls` and `csa_select_calls`.
 
 For mixed KV, pass `--kv q8 --kv-swa f16` to the runtime, or combine `--kv q8` and
