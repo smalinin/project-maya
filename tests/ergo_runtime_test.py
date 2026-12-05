@@ -259,6 +259,10 @@ def main():
             assert r.returncode and "--prefill-batch" in r.stderr,r
         r = run("--check","--draft-verify","unknown")
         assert r.returncode and "--draft-verify" in r.stderr,r
+        r = run("--check","--expert-cache-slots","129")
+        assert r.returncode and "--expert-cache-slots" in r.stderr,r
+        r = run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--expert-cache-slots","32")
+        assert r.returncode==0 and r.stdout.count("cache_slots=0")==2 and "non-resident routed weights=0.0" in r.stdout,r
         profile = Path(work)/"expert-hot.profile"
         invalid = Path(work)/"keep-this.txt"
         invalid.write_text("unrelated data\n")

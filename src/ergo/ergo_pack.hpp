@@ -56,7 +56,8 @@ struct Pack {
 
 struct DevicePlan {
     size_t begin{}, end{};
-    uint64_t fixed{}, kv{}, staging{}, batch{}, resident{}, budget{};
+    uint64_t fixed{}, kv{}, staging{}, batch{}, resident{}, budget{}, expert_cache{};
+    int cache_slots{};
 };
 
 struct Placement {
@@ -69,6 +70,6 @@ struct Placement {
 // Budgets are free memory before the per-device driver/workspace reserve.
 // The optional fixed split contains one positive layer count per device.
 Placement place(const Pack& pack, int context, const std::vector<uint64_t>& budgets,
-                uint64_t reserve, const std::vector<int>& fixed = {}, int batch = 1);
+                uint64_t reserve, const std::vector<int>& fixed = {}, int batch = 1, int cache_slots = 0);
 
 } // namespace ergo

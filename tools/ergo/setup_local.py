@@ -132,7 +132,8 @@ def setup(api, a, prev):
     api.step(5,"the local GGUF model")
     command = ["--gguf",str(model),"--max-context",str(ctx)]
     api.keep_args(args,command,("--reserve-mib","--layer-split","--prefill-batch","--draft-verify",
-                                "--draft-max","--draft-min-confidence","--expert-profile","--expert-profile-save"))
+                                "--draft-max","--draft-min-confidence","--expert-profile","--expert-profile-save",
+                                "--expert-cache-slots"))
     if active_draft:
         command += ["--dspark",str(drafter)]
     if getattr(a,"vram_reserve_mib",None) is not None:

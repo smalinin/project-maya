@@ -1,14 +1,17 @@
 #include "ergo_pack.hpp"
+#include "ergo_expert_cache.hpp"
 
 #include <numeric>
 
 namespace ergo {
 
 Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
-                uint64_t reserve, const std::vector<int>& fixed, int batch) {
+                uint64_t reserve, const std::vector<int>& fixed, int batch, int cache_slots) {
     const size_t n = p.layers.size(), g = budgets.size();
     if (ctx <= 0 || ctx > p.max_context) throw std::runtime_error("context outside model limit");
     if (batch < 1 || batch > max_batch) throw std::runtime_error("Ergo batch must be in [1,32]");
+    if (cache_slots < 0 || cache_slots > max_expert_cache_slots)
+        throw std::runtime_error("Ergo expert cache must be in [0,128] slots per GPU");
     if (g == 0 || g > n) throw std::runtime_error("need 1..n_layers GPU budgets");
     for (auto b : budgets) if (b <= reserve) throw std::runtime_error("GPU budget does not cover reserve");
     std::vector<uint64_t> weights(n + 1), kv(n + 1), experts(n + 1);
@@ -76,6 +79,9 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
         if (v.fixed + v.kv + v.staging + v.batch > v.budget)
             throw std::runtime_error("fixed weights, KV and workspace exceed the budget for GPU " + std::to_string(i));
         uint64_t left = v.budget - v.fixed - v.kv - v.staging - v.batch;
+        v.cache_slots = fit_expert_cache(left,experts[v.end]-experts[v.begin],v.staging,cache_slots);
+        v.expert_cache = v.staging*uint64_t(v.cache_slots);
+        left -= v.expert_cache;
         for (size_t j = v.begin; j < v.end; ++j) out.owner[j] = static_cast<int>(i);
         // Distribute resident experts evenly until a measured profile can rank their value.
         for (int pass = 0; pass < p.experts; ++pass) {

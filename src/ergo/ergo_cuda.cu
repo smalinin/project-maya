@@ -1,4 +1,5 @@
 #include "ergo_cuda.hpp"
+#include "ergo_expert_cache.hpp"
 #include "ds4_iq.cuh"
 
 #include <cuda_fp16.h>
@@ -292,6 +293,9 @@ struct Dev {
     float *batch_state{}, *batch_x{}, *batch_branch{}, *batch_router{}, *batch_results{}, *batch_gains{};
     int8_t* q8{};
     uint8_t* stage{};
+    uint8_t* cached_weights{};
+    size_t cache_stride{}, cache_first{};
+    std::unique_ptr<ExpertCache> cache;
     int* token{};
 };
 struct Weights {
@@ -598,9 +602,9 @@ struct Model::Impl {
     std::vector<float> tap_rows, anchor_row;
 
     Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
-         int width_batch, ExpertProfile* expert_profile)
+         int width_batch, ExpertProfile* expert_profile, int cache_slots)
         : p(pack), ctx(context), batch(width_batch),
-          layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch)),
+          layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots)),
           w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false), logits_router(size_t(p.experts)),
           probabilities(size_t(p.experts)), selected(size_t(p.experts)),
           profile(expert_profile), learning(profile && profile->learning()) {
@@ -646,6 +650,12 @@ struct Model::Impl {
             d->q8 = d->alloc<int8_t>(size_t(quant_width));
             d->scale = d->alloc<float>(size_t((quant_width + 31)/32));
             d->stage = d->alloc(a.staging);
+            if (a.cache_slots) {
+                d->cache_first = a.begin;
+                d->cache_stride = a.staging;
+                d->cached_weights = d->alloc(a.expert_cache);
+                d->cache = std::make_unique<ExpertCache>(a.cache_slots,(a.end-a.begin)*p.experts);
+            }
             if (i == 0) { emb = d->weight(p.embedding,reader); d->token = d->alloc<int>(1); }
             if (i+1 == layout.devices.size()) {
                 out = d->weight(p.output,reader); out_norm = d->weight(p.output_norm,reader);
@@ -837,19 +847,36 @@ struct Model::Impl {
         return denom;
     }
 
-    const uint8_t* expert_weights(Dev& d, const Layer& t, const Weights& z, size_t l, int e, uint64_t rows) {
+    const uint8_t* expert_weights(Dev& d, const Layer& t, const Weights& z, size_t l, int e, uint64_t rows,
+                                  bool allow_cache = false) {
         const int slot = resident_slot[l][e];
         if (slot >= 0) {
             stat.hit += rows;
             return z.resident + size_t(slot)*t.expert_bytes;
         }
         const size_t up = t.up_exps->expert_bytes(), down = t.down_exps->expert_bytes();
-        ck(cudaMemcpyAsync(d.stage,t.up_exps->expert(e),up,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert up");
-        ck(cudaMemcpyAsync(d.stage+up,t.down_exps->expert(e),down,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert down");
+        auto* dst = d.stage;
+        size_t key = 0, cached = ExpertCache::miss;
+        if (allow_cache && d.cache) {
+            key = (l-d.cache_first)*p.experts+e;
+            cached = d.cache->find(key);
+            if (cached != ExpertCache::miss) {
+                stat.hit += rows;
+                stat.cache_hits += rows;
+                return d.cached_weights + cached*d.cache_stride;
+            }
+            cached = d.cache->reserve();
+            dst = d.cached_weights + cached*d.cache_stride;
+        }
+        // An older expert's kernels on this stream finish before its slot is
+        // overwritten. Do not publish a slot if only one of the copies queued.
+        ck(cudaMemcpyAsync(dst,t.up_exps->expert(e),up,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert up");
+        ck(cudaMemcpyAsync(dst+up,t.down_exps->expert(e),down,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert down");
+        if (cached != ExpertCache::miss) d.cache->publish(cached,key);
         stat.staged += rows;
         ++stat.uploads;
         stat.bytes += up + down;
-        return d.stage;
+        return dst;
     }
 
     void expert_mlp(Dev& d, const Layer& t, const uint8_t* q, const float* x) {
@@ -865,7 +892,7 @@ struct Model::Impl {
         if (trace) *trace << "route " << pos << ' ' << l;
         for (int j = 0; j < p.top_k; ++j) {
             const int e = selected[j];
-            const auto* q = expert_weights(d,t,z,l,e,1);
+            const auto* q = expert_weights(d,t,z,l,e,1,decode);
             const float weight = probabilities[e] / denom * p.expert_scale;
             if (trace) *trace << ' ' << e << ':' << weight;
             expert_mlp(d,t,q,d.x);
@@ -960,10 +987,11 @@ struct Model::Impl {
             const auto hot = std::accumulate(layout.residents.begin()+std::ptrdiff_t(l.begin),
                                              layout.residents.begin()+std::ptrdiff_t(l.end),0);
             out_stream << "VRAM dev=" << d.id << " pci=" << pci << " total=" << total << " free=" << free
-                       << " weights=" << l.fixed << " pool=" << l.resident << " kv=" << l.kv
+                       << " weights=" << l.fixed << " pool=" << l.resident+l.expert_cache << " kv=" << l.kv
                        << " drafter=" << (draft && i+1 == dev.size() ? draft->bytes : 0)
                        << " batch=" << l.batch
-                       << " act=" << d.allocated-l.fixed-l.resident-l.kv-(draft && i+1 == dev.size() ? draft->bytes : 0)
+                       << " expert_cache=" << l.expert_cache << " cache_slots=" << l.cache_slots
+                       << " act=" << d.allocated-l.fixed-l.resident-l.expert_cache-l.kv-(draft && i+1 == dev.size() ? draft->bytes : 0)
                        << " slots=" << hot << " layers=" << l.begin << '-' << l.end-1 << '\n';
         }
     }
@@ -1080,8 +1108,8 @@ struct Model::Impl {
 };
 
 Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
-             ExpertProfile* profile)
-    : impl_(std::make_unique<Impl>(p, ctx, reserve, s, draft, batch, profile)) {}
+             ExpertProfile* profile, int cache_slots)
+    : impl_(std::make_unique<Impl>(p, ctx, reserve, s, draft, batch, profile,cache_slots)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
 void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {
