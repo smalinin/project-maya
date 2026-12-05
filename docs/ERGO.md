@@ -77,7 +77,8 @@ weights and the same profile can follow its GGUF through a symlink or a
 different GPU split. `--plan` reports the predicted hit rate on the data
 in a loaded profile, not a held-out benchmark.
 
-`--expert-cache-slots 16` also reserves up to 16 LRU slots per GPU for
+Setup configures `--expert-cache-slots 64` by default, reserving up to
+64 LRU slots per GPU for
 cold expert weights during token-by-token generation. It uses part of the
 same expert VRAM budget, so it leaves fewer fixed resident slots and may
 increase prefill traffic. The cache keeps the original GGUF bytes and
@@ -85,8 +86,9 @@ survives `WRAP` and new requests, but is empty after restart. A GPU that
 already fits all its routed weights does not allocate cache slots. `--plan`
 shows the real slot count and memory. In the engine log, `expert_static_hits`
 and `expert_cache_hits` distinguish fixed and dynamic VRAM hits, and
-`expert_stage_mib` counts actual uploads. The cache is off by default and
-setup preserves an explicitly configured size.
+`expert_stage_mib` counts actual uploads. Set `--expert-cache-slots 0` to
+disable the cache. Setup preserves an explicit size on reconfiguration.
+The standalone engine defaults to zero when the flag is omitted.
 
 For numerical comparisons, `--serve --logits-out path.bin` writes one row of
 float32 logits in vocabulary order at the end of each completed request.

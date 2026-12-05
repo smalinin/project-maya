@@ -130,7 +130,7 @@ def setup(api, a, prev):
     if not exe.is_file():
         api.fail(f"the Ergo runtime was not built ({exe})")
     api.step(5,"the local GGUF model")
-    command = ["--gguf",str(model),"--max-context",str(ctx)]
+    command = ["--gguf",str(model),"--max-context",str(ctx),"--expert-cache-slots","64"]
     api.keep_args(args,command,("--reserve-mib","--layer-split","--prefill-batch","--draft-verify",
                                 "--draft-max","--draft-min-confidence","--expert-profile","--expert-profile-save",
                                 "--expert-cache-slots"))
