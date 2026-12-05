@@ -21,10 +21,10 @@ FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling")
 # ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
 #  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
-         "qwen": "CYBER-FROST-3.8-PS", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini", "ling": "Ling-3.2-air", "step5": "Step-5-Preview"}   # ("hy4": Tencent's Hy4-flash, on maya-hy4)
+         "qwen": "CYBER-FROST-3.8-PS", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini", "ling": "Ling-3.2-air", "step5": "Step-5-Preview", "ergo": "Ergo"}   # ("hy4": Tencent's Hy4-flash, on maya-hy4)
 SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1",
          "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "hy4": "Hy4-Flash",
-         "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air", "step5": "Step-5-Preview"}   # the model's name on screen (the chat header: serve/web/lib.js's
+         "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air", "step5": "Step-5-Preview", "ergo": "Ergo"}   # the model's name on screen (the chat header: serve/web/lib.js's
                                                          # modelName(id, true), "Qwen-3.8-Flash-Next"); its ids stay
 SEP = " · "
 
@@ -38,6 +38,7 @@ SEP = " · "
 #   MiniMax-M3.1-Flash: MiniMaxAI's card and generation_config.json (54e4e69) - temperature 1.0, top_p 0.95; no
 #     default effort named, so "auto" (the template's own: the model decides whether to think)
 MODEL_DEFAULTS = {
+    "ergo": ({"temperature": 1.0, "top_p": 0.95, "top_k": 0}, "auto"),
     "glm": ({"temperature": 1.0, "top_p": 0.95}, "max"),
     "deepseek": ({"temperature": 1.0, "top_p": 1.0}, "high"),
     "minimax": ({"temperature": 1.0, "top_p": 0.95}, "auto"),
@@ -364,6 +365,8 @@ def family_of(cfg: dict) -> str:
     "glm"."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
+    if inst.get("family") == "ergo" or exe.startswith("maya-ergo"):
+        return "ergo"
     if inst.get("family") == "step5" or exe.startswith("maya-step5"):
         return "step5"
     if inst.get("family") == "hy4" or exe.startswith("maya-hy4"):

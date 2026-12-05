@@ -1781,7 +1781,7 @@ class StrataEngine:
         return " ablate=1" if sampling.get("ablate") is True else ""
 
     def _request_sampling_keys(self, sampling):
-        return self.sampling_keys(sampling or {}, full_vocab=getattr(self, "info", {}).get("engine_kind") == "step5")
+        return self.sampling_keys(sampling or {}, full_vocab=getattr(self, "info", {}).get("engine_kind") in ("step5","ergo"))
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -3231,6 +3231,8 @@ class Service:
                             (_special_ids("<｜hy_end%s｜>" % template.hy4_tag) +
                              _special_ids("<｜hy_start%s｜>" % template.hy4_tag)
                              if getattr(template, "hy4", False) else []))
+        if getattr(template, "ergo", False):
+            self.stop_ids.update(_special_ids("<ctrl100>"))
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (MAYA_DS4_RESTORE_POINTS)
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
@@ -3253,6 +3255,8 @@ class Service:
         end = _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
             if getattr(template, "hy4", False) else _special_ids("</think>")
+        if getattr(template, "ergo", False):
+            end = _special_ids("<ctrl2>")
         self.think_end_id = end[0] if end else None
         # Inkling 2 writes no think tags: its reasoning is a typed segment, <|content_thinking|> ... <|end_message|>,
         # and its answer the next message's <|message_model|><|content_text|> (or a call).  Its thinking budget closes
@@ -4434,6 +4438,9 @@ class Service:
             # Hy4-flash: GLM's form under its own suffixed tags, inside its <tool_calls:..> wrapper.  The prompt gets
             # the opening as its template writes it; the parser reads it in GLM's spelling, as it reads the answer
             given["_prefill"], prefill = CALL_START + (force or ""), self.template.hy4_call_open(force)
+        if prefill and force is not None and getattr(self.template, "ergo", False):
+            body = ('{"name":' + json.dumps(force, ensure_ascii=False) + ',"arguments":') if force else ""
+            given["_prefill"], prefill = CALL_START + body, "<ctrl3>" + body
         given["_blocked"] = self._block_suffixes(blocked, tools, kwargs) if blocked and force is None else None
         if looping and tools and force is None and not loop_guard.answers_user(asked):   # (an answer to the user ends)
             keep = self._keep_suffix(tools, kwargs)
@@ -4941,6 +4948,8 @@ class Service:
             call_end = f"</{dsml_token}{tool_calls_block_name}>"
         elif getattr(self.template, "hy4", False):   # (Hy4-flash: the end of its wrapper, after the last call's own)
             call_end = "</tool_calls%s>" % self.template.hy4_tag
+        elif getattr(self.template, "ergo", False):
+            call_end = "<ctrl4>"
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -5238,9 +5247,11 @@ class Service:
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
-                                token_only_end=getattr(self.template, "deepseek", False) and self.think_end_id is not None,
+                                token_only_end=(getattr(self.template, "deepseek", False) or
+                                                getattr(self.template, "ergo", False)) and self.think_end_id is not None,
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
+                                ergo=getattr(self.template, "ergo", False),
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False))
         parser = new_parser()
@@ -7150,7 +7161,7 @@ def make_handler(svc: Service):
                         svc.default_effort) or svc.default_effort
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
-                    if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5")):
+                    if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5", "ergo")):
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
                 levels = svc.template.thinking_levels()
@@ -8108,7 +8119,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[maya] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            low = 0 if models.family(cfg) == "step5" else 1
+            low = 0 if models.family(cfg) in ("step5", "ergo") else 1
             if not number or not low <= value <= 64 or value != int(value):
                 raise SystemExit(f"[maya] config sampling.top_k={value!r}: the sampled path takes an integer {low}..64")
             out[key] = int(value)
@@ -8608,7 +8619,7 @@ def main() -> int:
                                                      else "none")
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
-        if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5")):
+        if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5", "ergo")):
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",

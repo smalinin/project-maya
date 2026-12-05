@@ -1,0 +1,170 @@
+#include "ergo_draft.hpp"
+#include "ergo_profile.hpp"
+
+#include <charconv>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+
+namespace ergo {
+#ifdef MAYA_ERGO_CUDA
+int serve(const Pack&, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace, std::string_view logits_out,
+          const DraftPack* draft, int draft_max, float min_confidence, int prefill_batch, bool batch_verify,
+          ExpertProfile* profile);
+std::vector<uint64_t> cuda_budgets();
+#endif
+namespace {
+uint64_t integer(std::string_view s) {
+    uint64_t value = 0;
+    const auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), value);
+    if (error != std::errc{} || end != s.data() + s.size()) throw std::runtime_error("invalid integer: " + std::string(s));
+    return value;
+}
+int int_option(std::string_view s) {
+    const auto n = integer(s);
+    if (n > uint64_t(INT32_MAX)) throw std::runtime_error("integer out of range: " + std::string(s));
+    return static_cast<int>(n);
+}
+uint64_t mib(std::string_view s) {
+    const auto n = integer(s);
+    if (n > UINT64_MAX / MiB) throw std::runtime_error("memory quantity too large");
+    return n * MiB;
+}
+template <class F>
+auto csv(std::string_view s, F f) {
+    std::vector<decltype(f(s))> out;
+    while (true) {
+        const auto sep = s.find(',');
+        out.push_back(f(s.substr(0, sep)));
+        if (sep == s.npos) return out;
+        s.remove_prefix(sep + 1);
+    }
+}
+} // namespace
+} // namespace ergo
+
+int main(int argc, char** argv) {
+    using namespace ergo;
+    try {
+        bool check = false, plan = false, server = false;
+        int context = 8192;
+        uint64_t reserve = 1024 * MiB;
+        std::filesystem::path model, drafter, profile_in, profile_out;
+        int draft_max = 3, prefill_batch = 1;
+        bool batch_verify = false;
+        float min_confidence = 0.f;
+        std::vector<uint64_t> budgets;
+        std::vector<int> split;
+        std::string trace, logits_out;
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view a = argv[i];
+            const auto arg = [&]() -> std::string_view {
+                if (++i == argc) throw std::runtime_error("missing value for " + std::string(a));
+                return argv[i];
+            };
+            if (a == "--help" || a == "-h") {
+                std::cout << "maya-ergo --gguf <first.gguf> [--check | --plan | --serve]\n"
+                             "  --max-context <tokens>            F16 KV capacity (default 8192)\n"
+                             "  --gpu-budget-mib <list>           free MiB per device for offline --plan\n"
+                             "  --reserve-mib <MiB>               per-GPU workspace/driver reserve (default 1024)\n"
+                             "  --layer-split <auto|list>         contiguous layer counts\n"
+                             "  --prefill-batch <1..32>           group expert uploads across prompt tokens (default 1)\n"
+                             "  --expert-profile <file>          preload experts from a saved profile\n"
+                             "  --expert-profile-save <file>     resume and save expert counts after each request\n"
+                             "  --trace <path>                    write per-token diagnostics in serve mode\n"
+                             "  --logits-out <path>               write a float32 logits row per successful request\n"
+                             "  --dspark <path>                   optional Ergo DSpark GGUF (default off)\n"
+                             "  --draft-verify <serial|batch>      target verification mode (default serial)\n"
+                             "  --draft-max <tokens>              size of proposal block (default 3)\n"
+                             "  --draft-min-confidence <p>        truncate proposals below p (default 0)\n";
+                return 0;
+            }
+            if (a == "--gguf") model = arg();
+            else if (a == "--check") check = true;
+            else if (a == "--plan") plan = true;
+            else if (a == "--serve") server = true;
+            else if (a == "--max-context") context = int_option(arg());
+            else if (a == "--gpu-budget-mib") budgets = csv(arg(), mib);
+            else if (a == "--reserve-mib") reserve = mib(arg());
+            else if (a == "--trace") trace = arg();
+            else if (a == "--logits-out") logits_out = arg();
+            else if (a == "--prefill-batch") prefill_batch = int_option(arg());
+            else if (a == "--expert-profile") profile_in = arg();
+            else if (a == "--expert-profile-save") profile_out = arg();
+            else if (a == "--dspark") drafter = arg();
+            else if (a == "--draft-verify") {
+                const auto mode = arg();
+                if (mode != "serial" && mode != "batch") throw std::runtime_error("--draft-verify needs serial or batch");
+                batch_verify = mode == "batch";
+            }
+            else if (a == "--draft-max") draft_max = int_option(arg());
+            else if (a == "--draft-min-confidence") {
+                const auto input = arg();
+                const auto [end,error] = std::from_chars(input.data(),input.data()+input.size(),min_confidence);
+                if (error != std::errc{} || end != input.data()+input.size() ||
+                    !std::isfinite(min_confidence) || min_confidence < 0.f || min_confidence > 1.f)
+                    throw std::runtime_error("--draft-min-confidence must be in [0,1]");
+            }
+            else if (a == "--layer-split") { auto v = arg(); if (v != "auto") split = csv(v, int_option); }
+            else throw std::runtime_error("unknown option: " + std::string(a));
+        }
+        if (model.empty() || (int(check) + int(plan) + int(server)) > 1)
+            throw std::runtime_error("pass --gguf <first.gguf> and at most one mode (see --help)");
+        if (!server && (!trace.empty() || !logits_out.empty()))
+            throw std::runtime_error("--trace and --logits-out require --serve");
+        if (server && !budgets.empty()) throw std::runtime_error("--gpu-budget-mib is only for offline planning");
+        if (prefill_batch < 1 || prefill_batch > max_batch) throw std::runtime_error("--prefill-batch must be in [1,32]");
+        Pack p(model);
+        auto profile = (profile_in.empty() && profile_out.empty()) ? nullptr :
+            std::make_unique<ExpertProfile>(p,profile_in,profile_out);
+        const auto draft = drafter.empty() ? nullptr : std::make_unique<DraftPack>(p,drafter);
+        batch_verify = batch_verify && bool(draft);
+        if (draft && (draft_max < 1 || draft_max > draft->max_draft()))
+            throw std::runtime_error("--draft-max outside the Ergo DSpark GGUF block");
+        if (server) {
+#ifdef MAYA_ERGO_CUDA
+            return serve(p,context,reserve,split,trace,logits_out,draft.get(),draft_max,min_confidence,prefill_batch,
+                         batch_verify,profile.get());
+#else
+            throw std::runtime_error("serve requires the CUDA build of maya-ergo");
+#endif
+        }
+        if (plan) {
+#ifdef MAYA_ERGO_CUDA
+            if (budgets.empty()) budgets = cuda_budgets();
+#endif
+            const auto fit = place(p,context,budgets_for_draft(budgets,draft.get(),context),reserve,split,
+                                   std::max(prefill_batch,batch_verify ? draft_max+1 : 1));
+            std::cout << std::fixed << std::setprecision(1);
+            for (size_t i = 0; i < fit.devices.size(); ++i) {
+                const auto& d = fit.devices[i];
+                const auto mb = [](uint64_t b) { return double(b) / MiB; };
+                std::cout << "GPU " << i << " layers " << d.begin << "-" << d.end - 1
+                          << " fixed=" << mb(d.fixed) << " KV=" << mb(d.kv) << " staging=" << mb(d.staging)
+                          << " batch=" << mb(d.batch)
+                          << " resident=" << mb(d.resident) << " budget=" << mb(d.budget) << " MiB\n";
+            }
+            if (draft)
+                std::cout << "DSpark GPU " << fit.devices.size()-1 << ": "
+                          << double(draft->weights_bytes)/GiB << " GiB weights, "
+                          << double(draft->kv_bytes(context))/MiB << " MiB KV, "
+                          << double(draft->reserve_bytes(context))/GiB << " GiB reserved total\n";
+            std::cout << "non-resident routed weights=" << double(fit.cold) / GiB << " GiB\n";
+            if (profile && profile->loaded()) profile->report(std::cout,fit);
+            return 0;
+        }
+        std::cout << std::fixed << std::setprecision(3) << "Ergo GGUF OK: " << p.paths.size() << " shards, "
+                  << p.tensors.size() << " tensors, " << p.layers.size() << " layers ("
+                  << std::ranges::count(p.layers, true, &Layer::swa) << " SWA), "
+                  << p.vocab << " tokens, " << double(p.bytes) / GiB << " GiB ("
+                  << double(p.routed_bytes) / GiB << " GiB routed)\n";
+        if (draft)
+            std::cout << "Ergo DSpark GGUF OK: " << draft->layers.size() << " layers, "
+                      << draft->taps.size() << " target features, block " << draft->block
+                      << ", SWA " << draft->window << ", " << double(draft->weights_bytes)/GiB << " GiB\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "maya-ergo: " << e.what() << '\n';
+        return 1;
+    }
+}

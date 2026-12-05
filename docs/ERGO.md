@@ -1,0 +1,82 @@
+# Ergo on Maya
+
+Ergo uses the standalone CUDA executable `maya-ergo`. The current runtime is
+text-only and uses F16 KV. It memory-maps the original GGUFs and keeps the layers
+and as many routed experts as the selected GPUs can hold. Non-resident expert
+weights are staged on demand. No GGUF conversion or weight copy is needed.
+
+## Link a local model
+
+Pick **Ergo**, then **Add downloaded model** and the directory that holds every
+GGUF shard. **Link files** points to those existing files. Setup builds the
+runtime and writes a Maya profile and a launch script. Select the CUDA GPUs
+before choosing the context. Start with 8K on a machine that has not run Ergo.
+
+For a non-interactive setup with no server start:
+
+```sh
+./maya.sh --setup --yes --no-start --model Ergo --model-dir /path/to/Ergo \
+  --gpus 0,1,2,3,4,5 --context 8192
+```
+
+To inspect the files and placement without loading model weights:
+
+```sh
+build/maya-ergo --gguf /path/to/Ergo-IQ2_S-00001-of-00009.gguf --check
+build/maya-ergo --gguf /path/to/Ergo-IQ2_S-00001-of-00009.gguf --max-context 32768 --plan
+```
+
+## Optional DSpark
+
+Ergo DSpark Q8_0 and Q4_K_M are separate GGUFs. Select one as **Drafter** when
+linking Ergo, then choose whether to enable it. It is off by default. A linked
+DSpark can also be toggled in the model's settings. In non-interactive setup,
+`--drafting on` enables the linked drafter and prefers Q8_0 if there is no
+previous selection. For a hand-edited profile the runtime arguments are
+`--dspark /path/to/Ergo-dspark-Q8_0.gguf --draft-max 3`.
+
+The drafter shares the target embedding and LM head and adds weights and KV to
+the last GPU. Its keys use F16, but its values use F32 because draft V can
+overflow F16 even with these quantized weights. Target K/V remains F16. The
+memory preflight accounts for the drafter's memory. DSpark is optional and its
+default verifier is serial. `--draft-verify batch` evaluates the anchor and
+proposals together, then commits only the verified prefix. It uses the target
+sampler, including the same RNG draw for the replacement after a rejection.
+Benchmark it against `--draft-verify serial` and no drafter on your workload.
+
+## Batched prefill
+
+`--prefill-batch 8` processes prompt tokens in groups of eight. Each routed
+expert needed by multiple rows of a layer is loaded from host memory once;
+its normalized results are still summed per token in the original route
+order. Use `1` for the serial reference (also the default), or select a
+group size up to 32. Existing Ergo setup profiles retain both explicit flags
+on reconfiguration. `--plan` reports the extra GPU workspace under `batch`.
+
+The engine reports cold expert references in `pp_staged`, actual uploads in
+`pp_uploads`, and uploaded MiB in `pp_expert_mib` after prefill. During a draft
+batch, tentative SWA and global K/V stay in separate buffers. `--trace` also
+prints `verify POSITION ROWS COMMITTED` for each checked draft block.
+
+## Hot expert placement
+
+Add `--expert-profile-save /path/to/ergo-expert-hot.profile` to the runtime
+arguments to record routed experts. The file is saved atomically after a
+completed request and, if already present, also used to choose the resident
+experts on startup. Add `--expert-profile /path/to/ergo-expert-hot.profile`
+instead to load an existing profile without updating it. Use a separate
+file per model quant and a single writer per file. Neither flag is on by
+default. Existing explicit flags survive reconfiguration in setup.
+
+Ranking gives priority to committed decode counts, breaking ties with
+prefill counts and then expert ID. Rejected DSpark target rows do not train
+the profile. The profile only changes which experts occupy the existing
+per-layer slots on the next launch. It does not move weights between cards
+or increase the VRAM budget. A model fingerprint prevents reusing unrelated
+weights and the same profile can follow its GGUF through a symlink or a
+different GPU split. `--plan` reports the predicted hit rate on the data
+in a loaded profile, not a held-out benchmark.
+
+For numerical comparisons, `--serve --logits-out path.bin` writes one row of
+float32 logits in vocabulary order at the end of each completed request.
+Use requests with zero output tokens to dump logits at prompt checkpoints.

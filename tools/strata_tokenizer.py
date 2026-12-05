@@ -253,11 +253,14 @@ class Tokenizer:
         without it, a GLM pack was split the qwen35 way - every number one digit a token where GLM groups up to three
         (#27: numbers came back garbled in long prompts).  No tokenizer.json (never written by extract): qwen35."""
         t = pathlib.Path(path)
+        meta = json.loads((t / "tokenizer.json").read_text(encoding="utf-8")) if (t / "tokenizer.json").exists() else {}
+        if meta.get("model") == "ergo-spm":
+            from ergo.tokenizer import ErgoTokenizer
+            return ErgoTokenizer.from_dir(t)
         vocab = json.loads((t / "vocab.json").read_text(encoding="utf-8"))
         tokens = [None] * len(vocab)
-        for s, i in vocab.items():
-            tokens[i] = s
-        meta = json.loads((t / "tokenizer.json").read_text(encoding="utf-8")) if (t / "tokenizer.json").exists() else {}
+        for word, i in vocab.items():
+            tokens[i] = word
         types = json.loads((t / "token_type.json").read_text()) if (t / "token_type.json").exists() else None
         tk = cls(tokens, (t / "merges.txt").read_text(encoding="utf-8").split("\n"), types,
                  meta.get("pre", "qwen35"), meta.get("special_ids") or None)

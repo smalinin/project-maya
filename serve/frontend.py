@@ -99,12 +99,16 @@ class ChatTemplate:
         # "args"}<|end_message|> - which InklingRewriter turns into what OutputParser reads; reasoning_effort by name
         # (none .. max, its effort_map) or a number; tool call arguments must be objects
         self.inkling = "<|content_invoke_tool_json|>" in self.source and "effort_map" in self.source
+        self.ergo = "<ctrl100>" in self.source and "Assistant<ctrl0><ctrl1>" in self.source
+        self.keeps_thinking |= self.ergo
         self.ling = "<|role_end|>" in self.source and "detailed thinking on" in self.source
         if self.ling:   # (Ling's sets enable_thinking = true only as its default when none is given: not CYBER-FROST's)
             self.forced_thinking = False
 
     def effort_shown(self, value) -> str | None:
         """The model's effective thinking level for /health and startup, where it has its own mapping."""
+        if self.ergo:
+            return "none" if effort_level(value) == "none" else AUTO
         if self.step5:
             level = effort_name(value)
             # Old profiles, old chats and Anthropic budget conversion can still ask for Max.
@@ -118,12 +122,15 @@ class ChatTemplate:
         """Thinking choices for models with a dedicated selector, including Maya's Off and Auto."""
         if self.step5:
             return ["none", AUTO, "low", "medium", "high"]
+        if self.ergo:
+            return ["none", AUTO]
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
         """Whether a rendered prompt ends in an open thinking block (Hy4-flash: its suffixed <think:..>)."""
         end = prompt.rstrip()
-        return end.endswith("<think>") or (self.hy4 and end.endswith("<think%s>" % self.hy4_tag))
+        return end.endswith("<think>") or (self.hy4 and end.endswith("<think%s>" % self.hy4_tag)) or \
+            (self.ergo and end.endswith("<ctrl1>"))
 
     def hy4_call_open(self, name: str = "") -> str:
         """Hy4-flash: a tool call's opening as its template writes one (the wrapper, the call, the tool's name) - what
@@ -239,7 +246,7 @@ class ChatTemplate:
             # that same default to templates which use enable_thinking; templates which ignore it
             # remain unchanged.
             kwargs["enable_thinking"] = kwargs.get("enable_thinking") is not False
-        if self.qwen and tools:
+        if (self.qwen or self.ergo) and tools:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools]
         out = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                    **kwargs)
@@ -1661,7 +1668,8 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
-                 token_only_end: bool = False, unions: bool = False, inkling: bool = False):
+                 token_only_end: bool = False, unions: bool = False, inkling: bool = False,
+                 ergo: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1669,6 +1677,7 @@ class OutputParser:
         # through close_reasoning(), at the token.  A template that spells the end as text (GLM's, Qwen's) keeps the
         # text search.
         self.token_only_end = token_only_end
+        self.ergo = ergo
         self.unions = unions   # GLM-5.3 (glm_dsa): a parameter whose schema allows a string stays one (_declared_type)
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
@@ -2010,7 +2019,7 @@ class OutputParser:
                 if i < 0:
                     self._call_resume = max(0, len(self.buf) - len(CALL_END) + 1)
                 complete = True
-                if self.stream_tools:
+                if self.stream_tools and not self.ergo:
                     if i >= 0:
                         whole, self.buf = self.buf, self.buf[:i]     # scan only the body
                         out += self._scan()
@@ -2029,7 +2038,19 @@ class OutputParser:
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(CALL_END):]
                 try:
-                    call = parse_tool_call(body, self.schemas.get(call_name(body)), self.unions)
+                    if self.ergo:
+                        try:
+                            obj = json.loads(body)
+                            if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not obj["name"]:
+                                raise ValueError("Ergo tool call needs a name")
+                            args = obj.get("arguments", {})
+                            if not isinstance(args, dict):
+                                raise ValueError("Ergo tool arguments must be an object")
+                            call = ToolCall(name=obj["name"], arguments=args)
+                        except (ValueError, TypeError) as e:
+                            raise MalformedToolCall(body) from e
+                    else:
+                        call = parse_tool_call(body, self.schemas.get(call_name(body)), self.unions)
                 except MalformedToolCall as e:
                     # a call that does not parse never fails the whole answer (#613: 24K tokens lost to one): one
                     # already announced goes out as written so far, marked incomplete (as one the output ended

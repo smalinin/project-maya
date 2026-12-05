@@ -2221,3 +2221,5 @@ endif()
 include(cmake/glm_dsa.cmake OPTIONAL)
 
 include(cmake/step5.cmake)
+
+include(cmake/ergo.cmake)

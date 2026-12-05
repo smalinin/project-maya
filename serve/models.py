@@ -173,8 +173,8 @@ def pack_of(cfg: dict) -> Path | None:
     args = cfg.get("args") or []
     p = flag(args, "--glm-pack") or flag(args, "--pack")
     # (Inkling 2 reads --model only, as before; maya-ling also reads its GGUF from --gguf or -m)
-    own_gguf = flag(args, "--model") or (family(cfg) == "ling" and (flag(args, "--gguf") or flag(args, "-m")))
-    if not p and family(cfg) in ("ik2", "ling") and own_gguf and cfg.get("tokenizer"):
+    own_gguf = flag(args, "--model") or (family(cfg) in ("ling", "ergo") and (flag(args, "--gguf") or flag(args, "-m")))
+    if not p and family(cfg) in ("ik2", "ling", "ergo") and own_gguf and cfg.get("tokenizer"):
         # (maya-ik2 reads its GGUF in place: the setup's folder beside it - the tokenizer and its sources.json - stands
         #  for the pack, in the model's folder)
         return Path(str(cfg["tokenizer"])).parent
@@ -294,7 +294,7 @@ def trained_context_of(cfg: dict) -> int | None:
         key, read_it = ("gguf", str(Path(args[args.index("--glm-pack") + 1]).resolve().parent)), trained_context
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
-    elif family(cfg) == "ling" and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
+    elif family(cfg) in ("ling", "ergo") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
@@ -532,6 +532,15 @@ def choices(cfg: dict) -> dict:
     return out
 
 
+def ergo_drafter_file(cfg: dict) -> Path | None:
+    inst = cfg.get("installer") or {}
+    active = flag(cfg.get("args") or [], "--dspark")
+    saved = inst.get("dspark_file")
+    model = flag(cfg.get("args") or [], "--gguf")
+    path = Path(active) if active else Path(model).parent/saved if model and saved else None
+    return path if path and path.is_file() else None
+
+
 def _choices(cfg: dict) -> dict:
     if family(cfg) == "minimax":
         return {"draft": ["dspark", "none"] if mm3_pack_has(cfg, "dspark.num_hidden_layers") else ["none"],
@@ -543,6 +552,8 @@ def _choices(cfg: dict) -> dict:
         # (auto: the engine measures once on this PC which decodes fastest - no drafting or a drafter the pack holds)
         drafters = (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else [])
         return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg)}
+    if family(cfg) == "ergo":
+        return {"draft": ["dspark", "none"] if ergo_drafter_file(cfg) else ["none"], "images": False, "kv": ["f16"]}
     if family(cfg) == "step5":
         args = cfg.get("args") or []
         inst = cfg.get("installer") or {}
@@ -606,6 +617,9 @@ def settings_of(cfg: dict) -> dict:
                    tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
+        return out
+    if family(cfg) == "ergo":
+        out.update(images=False, draft="dspark" if flag(args,"--dspark") else "none", parallel=1, kv="f16")
         return out
     if family(cfg) == "step5":
         external = flag(args,"--drafter")
@@ -733,6 +747,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     fam = family(cfg)
     ds4 = fam == "deepseek"
     known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS, "ling": LING_KEYS,
+             "ergo": ("context","gpus","env","draft"),
              "step5": ("context","gpus","env","draft","images","kv","kv_swa","kv_csa","prefill_chunk","cpu_threads","reserve_mib")}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "hy4":
@@ -843,6 +858,16 @@ def apply(cfg: dict, settings: dict) -> dict:
             out["env"] = env2
         else:
             out.pop("env", None)
+    elif fam == "ergo":
+        if gpus != gpus_of(cfg):
+            args = drop_flag(args, "--layer-split")
+        if s["draft"] not in can["draft"]:
+            raise ValueError("Ergo DSpark needs a linked drafter")
+        dsp = ergo_drafter_file(cfg)
+        if dsp:
+            gguf = flag(args, "--gguf")
+            out.setdefault("installer",{})["dspark_file"] = dsp.name if gguf and dsp.parent == Path(gguf).parent else str(dsp)
+        args = set_flag(args,"--dspark",dsp) if s["draft"] == "dspark" else drop_flag(args,"--dspark")
     elif fam == "step5":
         if s["draft"] not in can["draft"] or s["kv"] not in can["kv"]:
             raise ValueError("Step-5: select a supported MTP source and F16 or Q8 KV")
@@ -1288,6 +1313,7 @@ def describe(path: Path, running: str | None) -> dict:
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
                          "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS,
+                         "ergo": (8192, 16384, 32768, 65536, 128000, 131072),
                          "step5": (8192, 16384, 32768, 65536, 128000, 131072, 144000)}.get(family(cfg), GLM53_CONTEXTS if own else GLM_FLASH_CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}

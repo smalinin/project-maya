@@ -1,0 +1,1098 @@
+#include "ergo_cuda.hpp"
+#include "ds4_iq.cuh"
+
+#include <cuda_fp16.h>
+#include <math_constants.h>
+#include <cublas_v2.h>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <numeric>
+
+namespace ergo {
+namespace {
+namespace iq = maya::ds4::gguf::iq;
+
+void ck(cudaError_t v, const char* op) {
+    if (v != cudaSuccess) throw std::runtime_error(std::string(op) + ": " + cudaGetErrorString(v));
+}
+void cb(cublasStatus_t v, const char* op) {
+    if (v != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string(op) + ": cublas status " + std::to_string(v));
+}
+
+__device__ float warp_sum(float x) {
+    for (int d = 16; d; d >>= 1) x += __shfl_down_sync(0xffffffff, x, d);
+    return x;
+}
+template <bool Max>
+__device__ float reduce256(float x) {
+    __shared__ float part[8], out;
+    int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    for (int d = 16; d; d >>= 1) {
+        float v = __shfl_down_sync(0xffffffff, x, d);
+        x = Max ? fmaxf(x, v) : x + v;
+    }
+    if (!lane) part[warp] = x;
+    __syncthreads();
+    if (!warp) {
+        x = lane < 8 ? part[lane] : (Max ? -CUDART_INF_F : 0.f);
+        for (int d = 16; d; d >>= 1) {
+            float v = __shfl_down_sync(0xffffffff, x, d);
+            x = Max ? fmaxf(x, v) : x + v;
+        }
+        if (!lane) out = x;
+    }
+    __syncthreads();
+    float result = out;
+    __syncthreads();
+    return result;
+}
+
+// Out and input may alias. Optional residual, accumulation, and per-head shared weights.
+__global__ void rms(float* out, const float* in, const float* w, int width, float eps,
+                    const float* residual, const float* scale, float gain, bool accumulate) {
+    const int row = blockIdx.x;
+    const float* data = in + size_t(row) * width;
+    float s = 0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) s += data[i] * data[i];
+    const float inv = rsqrtf(reduce256<false>(s) / float(width) + eps);
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        float& dst = out[size_t(row) * width + i];
+        const float base = data[i] * inv * w[i];
+        if (accumulate) dst = fmaf(base,gain,dst);
+        else {
+            float y = base * gain;
+            if (residual) y += residual[i] * scale[i];
+            dst = y;
+        }
+    }
+}
+__global__ void rope(float* qk, int width, int rot, int pos, float base, bool neox = false) {
+    float* row = qk + size_t(blockIdx.x) * width;
+    for (int i = threadIdx.x; i < rot / 2; i += blockDim.x) {
+        const float theta = float(pos) * powf(base, -2.0f * float(i) / float(rot));
+        float s, c;
+        sincosf(theta, &s, &c);
+        const int a = neox ? i : 2*i, b = neox ? i+rot/2 : 2*i+1;
+        const float x = row[a], y = row[b];
+        row[a] = x*c - y*s;
+        row[b] = x*s + y*c;
+    }
+}
+__global__ void relu_sq(float* x, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { const float v = fmaxf(0, x[i]); x[i] = v * v; }
+}
+__global__ void add(float* out, const float* residual, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) out[i] += residual[i];
+}
+__global__ void kv_write(__half* k, __half* v, const float* key, const float* val, int width, int slot) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) {
+        k[size_t(slot) * width + i] = __float2half_rn(key[i]);
+        v[size_t(slot) * width + i] = __float2half_rn(val[i]);
+    }
+}
+template <bool Pending = false>
+__global__ void scores(float* dst, const float* q, const __half* k, int head_dim, int kv_heads,
+                       int ratio, int cap, int start, int count, const __half* batch = nullptr, int begin = 0) {
+    const int qh = blockIdx.y, kh = qh / ratio, lane = threadIdx.x & 31;
+    const int j = blockIdx.x * 8 + threadIdx.x / 32;
+    if (j >= count) return;
+    const int pos = start+j;
+    const auto* src = Pending && pos >= begin ? batch : k;
+    const size_t slot = Pending && pos >= begin ? pos-begin : pos%cap;
+    const __half* row = src + (slot * kv_heads + kh) * head_dim;
+    const float* qry = q + qh * head_dim;
+    float dist = 0.f;
+    for (int c = lane; c < head_dim; c += 32) dist += qry[c] * __half2float(row[c]);
+    const float s = warp_sum(dist);
+    if (!lane) dst[size_t(qh) * count + j] = s * rsqrtf(float(head_dim));
+}
+__global__ void softmax(float* dst, int count) {
+    float* row = dst + size_t(blockIdx.x) * count;
+    float m = -CUDART_INF_F;
+    for (int j = threadIdx.x; j < count; j += blockDim.x) m = fmaxf(m, row[j]);
+    m = reduce256<true>(m);
+    float s = 0;
+    for (int j = threadIdx.x; j < count; j += blockDim.x) {
+        const float a = expf(row[j] - m);
+        row[j] = a;
+        s += a;
+    }
+    s = reduce256<false>(s);
+    for (int j = threadIdx.x; j < count; j += blockDim.x) row[j] /= s;
+}
+template <bool Pending = false>
+__global__ void mix_values(float* dst, const float* attn, const __half* v, int width, int kv_heads,
+                           int ratio, int cap, int start, int count, const __half* batch = nullptr, int begin = 0) {
+    const int h = blockIdx.y, kh = h / ratio, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    const float* s = attn + size_t(h) * count;
+    float sum = 0;
+    for (int j = 0; j < count; ++j) {
+        const int pos = start+j;
+        const auto* src = Pending && pos >= begin ? batch : v;
+        const size_t slot = Pending && pos >= begin ? pos-begin : pos%cap;
+        sum += s[j] * __half2float(src[(slot * kv_heads + kh) * width + c]);
+    }
+    dst[h*width + c] = sum;
+}
+__global__ void sum_experts(float* dst, const float* results, const float* gains, int width, int top) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const size_t row = size_t(blockIdx.y)*top;
+    float sum = 0.f;
+    for (int j = 0; j < top; ++j)
+        sum = fmaf(results[(row+j)*width+i],gains[row+j],sum);
+    dst[size_t(blockIdx.y)*width+i] = sum;
+}
+__global__ void quantize(const float* x, int8_t* q, float* scale) {
+    const int b = blockIdx.x, i = threadIdx.x;
+    const float f = x[b*32+i];
+    float a = fabsf(f);
+    for (int j = 16; j; j >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, j));
+    const float s = a / 127.f;
+    if (i == 0) scale[b] = s;
+    q[b*32+i] = s == 0.f ? 0 : int8_t(__float2int_rn(f / s));
+}
+template <typename T>
+__global__ void convert_mv(const T* w, const float* x, float* out, int k, int nr) {
+    const int r = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (r >= nr) return;
+    float sum = 0;
+    for (int j = lane; j < k; j += 32) {
+        const auto v = w[size_t(r)*k + j];
+        float f;
+        if constexpr (sizeof(T) == 2) {
+            if constexpr (std::is_same_v<T, __half>) f = __half2float(v);
+            else f = __uint_as_float(uint32_t(v) << 16);
+        } else f = v;
+        sum += f * x[j];
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) out[r] = sum;
+}
+template <typename T>
+__global__ void convert_row(const T* w, float* out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if constexpr (std::is_same_v<T, __half>) out[i] = __half2float(w[i]);
+    else if constexpr (std::is_same_v<T, uint16_t>) out[i] = __uint_as_float(uint32_t(w[i]) << 16);
+    else out[i] = w[i];
+}
+
+// Resident weights leave RAM as soon as the upload completes. Linux direct reads avoid
+// populating hundreds of GiB of file cache just to copy those bytes to VRAM. Fault the
+// cold weights through the original mmap as needed during inference.
+class StartupReader {
+public:
+    explicit StartupReader(const std::vector<std::filesystem::path>& paths) {
+#if defined(__linux__) && defined(O_DIRECT)
+        buffer_ = std::aligned_alloc(alignment, chunk + alignment);
+        if (!buffer_) return;
+        try {
+            files_.reserve(paths.size());
+            for (const auto& file : paths)
+                files_.push_back(::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT));
+        } catch (...) {
+            for (int fd : files_) if (fd >= 0) ::close(fd);
+            std::free(buffer_);
+            throw;
+        }
+#else
+        (void)paths;
+#endif
+    }
+    StartupReader(const StartupReader&) = delete;
+    ~StartupReader() {
+#if defined(__linux__) && defined(O_DIRECT)
+        for (int fd : files_) if (fd >= 0) ::close(fd);
+        std::free(buffer_);
+#endif
+    }
+
+    void upload(void* device, const Tensor& t, uint64_t relative, size_t n) {
+        size_t copied = 0;
+#if defined(__linux__) && defined(O_DIRECT)
+        if (n >= MiB && buffer_ && files_[t.shard] >= 0) {
+            while (copied < n) {
+                const auto offset = t.file->data_start() + t.info->offset + relative + copied;
+                const auto aligned = offset & ~(uint64_t(alignment)-1);
+                const auto skip = size_t(offset - aligned);
+                const size_t take = std::min(n-copied, chunk-skip);
+                const size_t read = (skip + take + alignment-1) & ~(alignment-1);
+                ssize_t got;
+                do {
+                    got = ::pread(files_[t.shard],buffer_,read,static_cast<off_t>(aligned));
+                } while (got < 0 && errno == EINTR);
+                if (got < 0 || size_t(got) < skip+take) {
+                    // Unsupported geometry/filesystem. The same offset is valid through mmap.
+                    ::close(files_[t.shard]);
+                    files_[t.shard] = -1;
+                    break;
+                }
+                ck(cudaMemcpy(static_cast<uint8_t*>(device)+copied,
+                              static_cast<const uint8_t*>(buffer_)+skip,take,cudaMemcpyHostToDevice),
+                   "upload streamed Ergo weight");
+                copied += take;
+            }
+        }
+#endif
+        if (copied != n)
+            ck(cudaMemcpy(static_cast<uint8_t*>(device)+copied,t.data()+relative+copied,n-copied,
+                          cudaMemcpyHostToDevice),"upload mapped Ergo weight");
+    }
+
+private:
+#if defined(__linux__) && defined(O_DIRECT)
+    static constexpr size_t alignment = 4096, chunk = 16*MiB;
+    std::vector<int> files_;
+    void* buffer_{};
+#endif
+};
+
+struct Dev {
+    explicit Dev(int index) : id(index) {
+        ck(cudaSetDevice(id), "select CUDA device");
+        ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create CUDA stream");
+    }
+    ~Dev() {
+        (void)cudaSetDevice(id);
+        if (stream) (void)cudaStreamSynchronize(stream);
+        for (auto v : allocations) (void)cudaFree(v);
+        if (blas) (void)cublasDestroy(blas);
+        if (stream) (void)cudaStreamDestroy(stream);
+    }
+    Dev(const Dev&) = delete;
+    void select() const { ck(cudaSetDevice(id), "select CUDA device"); }
+    void sync() const { ck(cudaStreamSynchronize(stream), "synchronize Ergo CUDA"); }
+    template <class T = uint8_t> T* alloc(size_t n) {
+        if (!n) return nullptr;
+        void* v = nullptr;
+        ck(cudaMalloc(&v, n * sizeof(T)), "allocate Ergo device buffer");
+        allocations.push_back(v);
+        allocated += n * sizeof(T);
+        return static_cast<T*>(v);
+    }
+    const uint8_t* weight(const Tensor* tensor, StartupReader& reader) {
+        if (!tensor) return nullptr;
+        auto* d = alloc(tensor->bytes);
+        reader.upload(d,*tensor,0,tensor->bytes);
+        return d;
+    }
+    int id;
+    size_t allocated{};
+    cudaStream_t stream{};
+    cublasHandle_t blas{};
+    std::vector<void*> allocations;
+    float *state{}, *x{}, *qkv{}, *attn{}, *score{}, *branch{}, *hidden{}, *router{}, *sum{}, *tmp{}, *scale{}, *logits{};
+    float *batch_state{}, *batch_x{}, *batch_branch{}, *batch_router{}, *batch_results{}, *batch_gains{};
+    int8_t* q8{};
+    uint8_t* stage{};
+    int* token{};
+};
+struct Weights {
+    const uint8_t *an{}, *ap{}, *ar{}, *qkv{}, *q{}, *k{}, *v{}, *ao{}, *qn{}, *kn{};
+    const uint8_t *fn{}, *fp{}, *fr{}, *up{}, *down{}, *router{}, *expn{}, *sharedn{};
+    uint8_t* resident{};
+    __half *keys{}, *vals{};
+    __half *batch_keys{}, *batch_vals{};
+    int cap{};
+};
+
+const float* f32(const uint8_t* v) { return reinterpret_cast<const float*>(v); }
+void mv(Dev& d, const Tensor& t, const uint8_t* w, const float* x, float* out) {
+    const int k = static_cast<int>(t.info->shape[0]), n = static_cast<int>(t.info->shape[1]);
+    if (t.type() == 0) {
+        if (!d.blas) {
+            cb(cublasCreate(&d.blas), "create cuBLAS handle");
+            cb(cublasSetStream(d.blas, d.stream), "set cuBLAS stream");
+            cb(cublasSetMathMode(d.blas, CUBLAS_PEDANTIC_MATH), "set exact F32 math");
+        }
+        constexpr float one = 1.f, zero = 0.f;
+        cb(cublasSgemv(d.blas, CUBLAS_OP_T, k, n, &one, f32(w), k, x, 1, &zero, out, 1), "F32 GEMV");
+    } else if (t.type() == 1) {
+        convert_mv<<<(n+3)/4,128,0,d.stream>>>(reinterpret_cast<const __half*>(w), x, out, k, n);
+    } else if (t.type() == 30) {
+        convert_mv<<<(n+3)/4,128,0,d.stream>>>(reinterpret_cast<const uint16_t*>(w), x, out, k, n);
+    } else {
+        quantize<<<k/32,32,0,d.stream>>>(x, d.q8, d.scale);
+        const iq::MvJob j{w, size_t(t.row_bytes), t.type(), k, n, 1, d.q8, d.scale, out, size_t(n)};
+        if (!iq::mv(&j, 1, d.stream)) throw std::runtime_error(t.info->name + ": unsupported CUDA GEMV");
+    }
+}
+
+__global__ void ds_swiglu(float* up, const float* gate, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) {
+        const float g = gate[i];
+        up[i] *= g / (1.0f + expf(-g));
+    }
+}
+
+// Draft V has no Q/K-style RMS normalization. The Ergo DSpark GGUFs produce
+// values outside F16 range, also in the noise block, before the next residual.
+__global__ void ds_kv_write(__half* keys, float* vals, const float* k, const float* v, int width, int slot) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) {
+        const size_t j = size_t(slot)*width+i;
+        keys[j] = __float2half_rn(k[i]);
+        vals[j] = v[i];
+    }
+}
+
+// Read injected prefix K/V from the ring and speculative K/V from separate scratch.
+// Noise block rows never become committed cache entries.
+__global__ void ds_scores(float* dst, const float* q, const __half* history, const __half* block,
+                          int dim, int kv_heads, int ratio, int cap, int start, int prefix, int count) {
+    const int qh = blockIdx.y, kh = qh / ratio, lane = threadIdx.x & 31;
+    const int j = blockIdx.x * 8 + threadIdx.x / 32;
+    if (j >= count) return;
+    const auto* base = j < prefix ? history : block;
+    const int slot = j < prefix ? (start+j)%cap : j-prefix;
+    const auto* row = base + (size_t(slot)*kv_heads+kh)*dim;
+    const auto* qr = q + qh*dim;
+    float dist = 0.f;
+    for (int c = lane; c < dim; c += 32) dist += qr[c]*__half2float(row[c]);
+    const float s = warp_sum(dist);
+    if (!lane) dst[size_t(qh)*count+j] = s * rsqrtf(float(dim));
+}
+
+__global__ void ds_values(float* dst, const float* score, const float* history, const float* block,
+                          int dim, int kv_heads, int ratio, int cap, int start, int prefix, int count) {
+    const int h = blockIdx.y, kh = h/ratio, c = blockIdx.x*blockDim.x+threadIdx.x;
+    if (c >= dim) return;
+    const float* s = score+size_t(h)*count;
+    float sum = 0.f;
+    for (int j = 0; j < count; ++j) {
+        const auto* base = j < prefix ? history : block;
+        const int slot = j < prefix ? (start+j)%cap : j-prefix;
+        sum += s[j]*base[(size_t(slot)*kv_heads+kh)*dim+c];
+    }
+    dst[h*dim+c] = sum;
+}
+
+__global__ void ds_add_logits(float* original, const float* markov, const float* bias, int vocab) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < vocab) original[i] += markov[i]+(bias ? bias[i] : 0.f);
+}
+
+template <typename T>
+__global__ void ds_confidence(float* out, const T* weight, const float* hidden, const float* markov,
+                              const float* bias, int embd, int rank) {
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < embd+rank; i += blockDim.x) {
+        float w;
+        if constexpr (std::is_same_v<T, __half>) w = __half2float(weight[i]);
+        else if constexpr (std::is_same_v<T, uint16_t>) w = __uint_as_float(uint32_t(weight[i])<<16);
+        else w = weight[i];
+        sum += w * (i < embd ? hidden[i] : markov[i-embd]);
+    }
+    const float value = reduce256<false>(sum);
+    if (!threadIdx.x) *out = 1.f/(1.f+expf(-(value+(bias ? *bias : 0.f))));
+}
+
+void gather_row(Dev& d, const Tensor& t, const uint8_t* w, int id, float* dst, int* device_id) {
+    const int n = int(t.info->shape[0]), rows = int(t.info->shape[1]);
+    const auto* row = w + size_t(id)*t.row_bytes;
+    const auto s = d.stream;
+    if (t.type() == 0) convert_row<<<(n+255)/256,256,0,s>>>(f32(row),dst,n);
+    else if (t.type() == 1) convert_row<<<(n+255)/256,256,0,s>>>(reinterpret_cast<const __half*>(row),dst,n);
+    else if (t.type() == 30) convert_row<<<(n+255)/256,256,0,s>>>(reinterpret_cast<const uint16_t*>(row),dst,n);
+    else {
+        ck(cudaMemcpyAsync(device_id,&id,sizeof id,cudaMemcpyHostToDevice,s),"upload Ergo draft token");
+        if (!iq::embed_rows(t.type(),w,t.row_bytes,device_id,1,n,rows,dst,s))
+            throw std::runtime_error("unsupported Ergo draft embedding tensor");
+        d.sync(); // the token id on the host stack must remain valid
+    }
+}
+
+struct DraftCuda {
+    struct Layer {
+        const uint8_t *an{}, *q{}, *k{}, *v{}, *qn{}, *kn{}, *o{}, *fn{}, *gate{}, *up{}, *down{};
+        __half *keys{};
+        float *vals{};
+    };
+
+    const DraftPack& p;
+    Dev& d;
+    const int ring;
+    size_t bytes{};
+    const uint8_t *fc{}, *enc_norm{}, *out_norm{}, *markov_row{}, *markov_head{}, *markov_bias{}, *conf{}, *conf_bias{};
+    float *features{}, *injected{}, *norm{}, *state{}, *mask{}, *branch{}, *gate{}, *up{};
+    float *qkv{}, *scores{}, *mix{}, *markov{}, *lm{}, *bias{}, *confidence{};
+    __half *key_scratch{};
+    float *value_scratch{};
+    int* lookup_id{};
+    std::vector<float> logits;
+    std::vector<Layer> layers;
+
+    DraftCuda(const DraftPack& pack, Dev& device, int context)
+        : p(pack), d(device), ring(p.capacity(context)), logits(size_t(p.vocab)) {
+        d.select();
+        const size_t start_bytes = d.allocated;
+        const int kv = p.kv_heads*p.head_dim, q = p.heads*p.head_dim, n = p.embd, b = p.block;
+        const std::vector<std::filesystem::path> paths{p.path};
+        StartupReader reader(paths);
+        const auto weight = [&](const Tensor* t) { return d.weight(t,reader); };
+        fc = weight(p.fc); enc_norm = weight(p.enc_norm); out_norm = weight(p.out_norm);
+        markov_row = weight(p.markov_row); markov_head = weight(p.markov_head); markov_bias = weight(p.markov_bias);
+        conf = weight(p.confidence); conf_bias = weight(p.confidence_bias);
+        for (const auto& src : p.layers) {
+            Layer x{weight(src.attn_norm),weight(src.q),weight(src.k),weight(src.v),weight(src.q_norm),weight(src.k_norm),
+                    weight(src.out),weight(src.ffn_norm),weight(src.gate),weight(src.up),weight(src.down)};
+            x.keys = d.alloc<__half>(size_t(ring)*kv);
+            x.vals = d.alloc<float>(size_t(ring)*kv);
+            layers.push_back(x);
+        }
+        features = d.alloc<float>(size_t(n)*p.taps.size());
+        injected = d.alloc<float>(n); norm = d.alloc<float>(n); mask = d.alloc<float>(n);
+        state = d.alloc<float>(size_t(n)*b); branch = d.alloc<float>(n);
+        gate = d.alloc<float>(p.ff); up = d.alloc<float>(p.ff);
+        qkv = d.alloc<float>(size_t(q+2*kv)*b); scores = d.alloc<float>(size_t(p.heads)*(ring+b));
+        mix = d.alloc<float>(q);
+        key_scratch = d.alloc<__half>(size_t(kv)*b);
+        value_scratch = d.alloc<float>(size_t(kv)*b);
+        markov = d.alloc<float>(p.rank); lm = d.alloc<float>(p.vocab); bias = d.alloc<float>(p.vocab);
+        confidence = d.alloc<float>(1); lookup_id = d.alloc<int>(1);
+        bytes = d.allocated-start_bytes;
+        if (bytes > p.reserve_bytes(context)) throw std::runtime_error("Ergo DSpark exceeded its memory plan");
+    }
+
+    void inject(const float* taps, int pos) {
+        const auto s = d.stream;
+        const int n = p.embd, kv = p.kv_heads*p.head_dim;
+        ck(cudaMemcpyAsync(features,taps,size_t(n)*p.taps.size()*sizeof(float),cudaMemcpyHostToDevice,s),
+           "upload Ergo DSpark features");
+        mv(d,*p.fc,fc,features,injected);
+        rms<<<1,256,0,s>>>(injected,injected,f32(enc_norm),n,p.epsilon,nullptr,nullptr,1,false);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const auto& a = layers[il];
+            const auto& t = p.layers[il];
+            mv(d,*t.k,a.k,injected,qkv);
+            mv(d,*t.v,a.v,injected,qkv+kv);
+            rms<<<p.kv_heads,256,0,s>>>(qkv,qkv,f32(a.kn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
+            rope<<<p.kv_heads,128,0,s>>>(qkv,p.head_dim,p.head_dim,pos,p.rope_base,true);
+            ds_kv_write<<<(kv+255)/256,256,0,s>>>(a.keys,a.vals,qkv,qkv+kv,kv,pos%ring);
+        }
+    }
+
+    std::vector<Proposal> propose(const Tensor& shared_head, const uint8_t* head, const float* anchor,
+                                  int token, int pos, int count, float min_confidence) {
+        const auto s = d.stream;
+        const int n = p.embd, kv = p.kv_heads*p.head_dim, qn = p.heads*p.head_dim, stride = qn+2*kv;
+        const int begin = int(!p.sample_from_anchor), block = count+begin;
+        ck(cudaMemcpyAsync(state,anchor,size_t(n)*sizeof(float),cudaMemcpyHostToDevice,s),"upload Ergo DSpark anchor");
+        for (int j = 1; j < block; ++j)
+            ck(cudaMemcpyAsync(state+size_t(j)*n,mask,size_t(n)*sizeof(float),cudaMemcpyDeviceToDevice,s),
+               "initialize Ergo DSpark mask row");
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const auto& a = layers[il];
+            const auto& t = p.layers[il];
+            for (int j = 0; j < block; ++j) {
+                float* q = qkv+size_t(j)*stride;
+                float* k = q+qn;
+                float* v = k+kv;
+                rms<<<1,256,0,s>>>(norm,state+size_t(j)*n,f32(a.an),n,p.epsilon,nullptr,nullptr,1,false);
+                mv(d,*t.q,a.q,norm,q); mv(d,*t.k,a.k,norm,k); mv(d,*t.v,a.v,norm,v);
+                rms<<<p.heads,256,0,s>>>(q,q,f32(a.qn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
+                rms<<<p.kv_heads,256,0,s>>>(k,k,f32(a.kn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
+                rope<<<p.heads,128,0,s>>>(q,p.head_dim,p.head_dim,pos+j,p.rope_base,true);
+                rope<<<p.kv_heads,128,0,s>>>(k,p.head_dim,p.head_dim,pos+j,p.rope_base,true);
+                ds_kv_write<<<(kv+255)/256,256,0,s>>>(key_scratch,value_scratch,k,v,kv,j);
+            }
+            for (int j = 0; j < block; ++j) {
+                const int low = std::max(0,pos+j+1-ring), start = std::min(low,pos), prefix = pos-start;
+                const int first_in_block = low-start, span = prefix+block-first_in_block;
+                const int ratio = p.heads/p.kv_heads;
+                ds_scores<<<dim3((span+7)/8,p.heads),256,0,s>>>(scores,qkv+size_t(j)*stride,a.keys,
+                           key_scratch+size_t(first_in_block)*kv,p.head_dim,p.kv_heads,ratio,ring,start,prefix,span);
+                softmax<<<p.heads,256,0,s>>>(scores,span);
+                ds_values<<<dim3((p.head_dim+127)/128,p.heads),128,0,s>>>(mix,scores,a.vals,
+                           value_scratch+size_t(first_in_block)*kv,p.head_dim,p.kv_heads,ratio,ring,start,prefix,span);
+                mv(d,*t.out,a.o,mix,branch);
+                float* x = state+size_t(j)*n;
+                add<<<(n+255)/256,256,0,s>>>(x,branch,n);
+                rms<<<1,256,0,s>>>(norm,x,f32(a.fn),n,p.epsilon,nullptr,nullptr,1,false);
+                mv(d,*t.gate,a.gate,norm,gate); mv(d,*t.up,a.up,norm,up);
+                ds_swiglu<<<(p.ff+255)/256,256,0,s>>>(up,gate,p.ff);
+                mv(d,*t.down,a.down,up,branch);
+                add<<<(n+255)/256,256,0,s>>>(x,branch,n);
+            }
+        }
+        std::vector<Proposal> result;
+        for (int j = begin; j < block; ++j) {
+            rms<<<1,256,0,s>>>(norm,state+size_t(j)*n,f32(out_norm),n,p.epsilon,nullptr,nullptr,1,false);
+            mv(d,shared_head,head,norm,lm);
+            gather_row(d,*p.markov_row,markov_row,token,markov,lookup_id);
+            mv(d,*p.markov_head,markov_head,markov,bias);
+            ds_add_logits<<<(p.vocab+255)/256,256,0,s>>>(lm,bias,f32(markov_bias),p.vocab);
+            float conf_value = 1.0f;
+            if (conf) {
+                if (p.confidence->type() == 30)
+                    ds_confidence<<<1,256,0,s>>>(confidence,reinterpret_cast<const uint16_t*>(conf),norm,markov,
+                                                f32(conf_bias),n,p.rank);
+                else if (p.confidence->type() == 1)
+                    ds_confidence<<<1,256,0,s>>>(confidence,reinterpret_cast<const __half*>(conf),norm,markov,
+                                                f32(conf_bias),n,p.rank);
+                else ds_confidence<<<1,256,0,s>>>(confidence,f32(conf),norm,markov,f32(conf_bias),n,p.rank);
+                ck(cudaMemcpyAsync(&conf_value,confidence,sizeof(float),cudaMemcpyDeviceToHost,s),
+                   "download Ergo DSpark confidence");
+            }
+            ck(cudaMemcpyAsync(logits.data(),lm,logits.size()*sizeof(float),cudaMemcpyDeviceToHost,s),
+               "download Ergo DSpark scores");
+            ck(cudaPeekAtLastError(),"launch Ergo DSpark graphs");
+            d.sync();
+            const auto top = std::max_element(logits.begin(),logits.end(),[](float a,float b) {
+                return (std::isfinite(a) ? a : -INFINITY) < (std::isfinite(b) ? b : -INFINITY);
+            });
+            if (top == logits.end() || !std::isfinite(*top) || !std::isfinite(conf_value) ||
+                conf_value < min_confidence) break;
+            token = int(top-logits.begin());
+            result.push_back({token,conf_value});
+        }
+        return result;
+    }
+};
+
+float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
+} // namespace
+
+std::vector<uint64_t> cuda_budgets() {
+    int n = 0;
+    ck(cudaGetDeviceCount(&n), "enumerate Ergo CUDA devices");
+    std::vector<uint64_t> result;
+    for (int i = 0; i < n; ++i) {
+        ck(cudaSetDevice(i), "query CUDA device");
+        size_t free = 0, total = 0;
+        ck(cudaMemGetInfo(&free, &total), "query free VRAM");
+        result.push_back(free);
+    }
+    return result;
+}
+
+struct Model::Impl {
+    const Pack& p;
+    int ctx, batch, batch_pos{}, batch_size{};
+    Placement layout;
+    std::vector<std::unique_ptr<Dev>> dev;
+    std::vector<Weights> w;
+    std::vector<std::vector<int>> resident_slot;
+    const uint8_t *emb{}, *out_norm{}, *out{};
+    float* transfer{};
+    std::vector<bool> peer;
+    std::vector<float> logits_router;
+    std::vector<float> probabilities;
+    std::vector<int> selected;
+    std::vector<float> router_rows, gains;
+    std::vector<int> experts, order;
+    ExpertProfile* profile;
+    bool learning{}, decode{};
+    std::vector<int> batch_routes;
+    ExpertStats stat;
+    std::unique_ptr<DraftCuda> draft;
+    std::vector<int> capture_at;
+    std::vector<float> tap_rows, anchor_row;
+
+    Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
+         int width_batch, ExpertProfile* expert_profile)
+        : p(pack), ctx(context), batch(width_batch),
+          layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch)),
+          w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false), logits_router(size_t(p.experts)),
+          probabilities(size_t(p.experts)), selected(size_t(p.experts)),
+          profile(expert_profile), learning(profile && profile->learning()) {
+        const int q = p.heads * p.head_dim, kv = p.kv_heads * p.head_dim;
+        const int wide = std::max({p.embd, p.dense_ff, p.expert_ff, p.shared_ff, q});
+        if (batch > 1) {
+            router_rows.resize(size_t(batch)*p.experts);
+            experts.resize(size_t(batch)*p.top_k);
+            gains.resize(experts.size());
+            order.resize(experts.size());
+            if (learning) batch_routes.resize(w.size()*experts.size());
+        }
+        StartupReader reader(p.paths);
+        for (size_t i = 0; i < layout.devices.size(); ++i) {
+            auto d = std::make_unique<Dev>(int(i));
+            const auto& a = layout.devices[i];
+            int max_cap = std::min(p.window, ctx);
+            for (size_t l = a.begin; l < a.end; ++l) if (!p.layers[l].swa) max_cap = ctx;
+            d->state = d->alloc<float>(size_t(p.embd));
+            d->x = d->alloc<float>(size_t(p.embd));
+            d->qkv = d->alloc<float>(size_t(q + 2 * kv));
+            d->attn = d->alloc<float>(size_t(q));
+            d->score = d->alloc<float>(size_t(p.heads) * max_cap);
+            d->branch = d->alloc<float>(size_t(p.embd));
+            d->hidden = d->alloc<float>(size_t(wide));
+            d->router = d->alloc<float>(size_t(p.experts));
+            d->sum = d->alloc<float>(size_t(p.embd));
+            d->tmp = d->alloc<float>(size_t(p.embd));
+            if (batch > 1) {
+                const size_t rows = size_t(batch)*p.embd;
+                d->batch_state = d->alloc<float>(rows);
+                d->batch_x = d->alloc<float>(rows);
+                d->batch_branch = d->alloc<float>(rows);
+                d->batch_router = d->alloc<float>(router_rows.size());
+                d->batch_results = d->alloc<float>(rows*p.top_k);
+                d->batch_gains = d->alloc<float>(gains.size());
+            }
+            int quant_width = wide;
+            if (draft_pack && i+1 == layout.devices.size())
+                quant_width = std::max({wide,draft_pack->ff,draft_pack->rank,
+                                        int(draft_pack->embd*draft_pack->taps.size()),
+                                        draft_pack->heads*draft_pack->head_dim});
+            d->q8 = d->alloc<int8_t>(size_t(quant_width));
+            d->scale = d->alloc<float>(size_t((quant_width + 31)/32));
+            d->stage = d->alloc(a.staging);
+            if (i == 0) { emb = d->weight(p.embedding,reader); d->token = d->alloc<int>(1); }
+            if (i+1 == layout.devices.size()) {
+                out = d->weight(p.output,reader); out_norm = d->weight(p.output_norm,reader);
+                d->logits = d->alloc<float>(size_t(p.vocab));
+            }
+            if (i != 0) {
+                int access = 0;
+                ck(cudaDeviceCanAccessPeer(&access, int(i), int(i-1)), "check CUDA peer path");
+                if (access) {
+                    const auto e = cudaDeviceEnablePeerAccess(int(i-1), 0);
+                    if (e == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+                    else ck(e, "enable CUDA peer path");
+                    peer[i] = true;
+                }
+            }
+            std::cout << "NOTE Ergo GPU " << i << " layers " << a.begin << '-' << a.end - 1
+                      << ", uploading " << double(a.fixed+a.resident)/GiB << " GiB of weights, KV "
+                      << double(a.kv)/MiB << " MiB" << std::endl;
+            for (size_t l = a.begin; l < a.end; ++l) {
+                const auto& t = p.layers[l];
+                auto& z = w[l];
+                z.an = d->weight(t.attn_norm,reader); z.ap = d->weight(t.attn_post,reader); z.ar = d->weight(t.attn_resid,reader);
+                z.qkv = d->weight(t.qkv,reader); z.q = d->weight(t.q,reader); z.k = d->weight(t.k,reader); z.v = d->weight(t.v,reader);
+                z.ao = d->weight(t.attn_out,reader); z.qn = d->weight(t.q_norm,reader); z.kn = d->weight(t.k_norm,reader);
+                z.fn = d->weight(t.ffn_norm,reader); z.fp = d->weight(t.ffn_post,reader); z.fr = d->weight(t.ffn_resid,reader);
+                z.up = d->weight(t.up,reader); z.down = d->weight(t.down,reader); z.router = d->weight(t.router,reader);
+                z.expn = d->weight(t.exp_norm,reader); z.sharedn = d->weight(t.shared_norm,reader);
+                z.cap = t.swa ? std::min(ctx, p.window) : ctx;
+                z.keys = d->alloc<__half>(size_t(z.cap)*kv); z.vals = d->alloc<__half>(size_t(z.cap)*kv);
+                if (batch > 1) {
+                    z.batch_keys = d->alloc<__half>(size_t(batch)*kv);
+                    z.batch_vals = d->alloc<__half>(size_t(batch)*kv);
+                }
+                const auto slots = layout.residents[l];
+                z.resident = d->alloc(size_t(slots) * t.expert_bytes);
+                if (!t.router) continue;
+                resident_slot[l].assign(size_t(p.experts),-1);
+                std::vector<int> owned;
+                if (profile && profile->loaded()) {
+                    owned = profile->ranked(l,slots);
+                    std::sort(owned.begin(),owned.end()); // read the shard sequentially during startup
+                } else {
+                    owned.resize(size_t(slots));
+                    std::iota(owned.begin(),owned.end(),0);
+                }
+                for (int slot = 0; slot < slots; ++slot) {
+                    const int e = owned[slot];
+                    resident_slot[l][e] = slot;
+                    auto* pair = z.resident + size_t(slot)*t.expert_bytes;
+                    const size_t up = t.up_exps->expert_bytes(), down = t.down_exps->expert_bytes();
+                    reader.upload(pair,*t.up_exps,size_t(e)*up,up);
+                    reader.upload(pair+up,*t.down_exps,size_t(e)*down,down);
+                }
+            }
+            dev.push_back(std::move(d));
+        }
+        if (draft_pack) {
+            draft = std::make_unique<DraftCuda>(*draft_pack,*dev.back(),ctx);
+            capture_at.assign(p.layers.size(),-1);
+            for (size_t i = 0; i < draft_pack->taps.size(); ++i)
+                capture_at[size_t(draft_pack->taps[i])] = int(i);
+            tap_rows.resize(size_t(batch)*p.embd*draft_pack->taps.size());
+            anchor_row.resize(size_t(p.embd));
+            copy_embedding(draft_pack->mask_token);
+            auto& d = *dev.back();
+            d.select();
+            ck(cudaMemcpy(draft->mask,anchor_row.data(),size_t(p.embd)*sizeof(float),cudaMemcpyHostToDevice),
+               "upload Ergo DSpark mask embedding");
+            std::cout << "NOTE Ergo DSpark loaded on GPU " << d.id
+                      << " (window " << draft->ring << ", block " << draft_pack->block << ")" << std::endl;
+        }
+        if (dev.size() > 1)
+            ck(cudaMallocHost(reinterpret_cast<void**>(&transfer), sizeof(float)*size_t(p.embd)*batch), "allocate pinned activation");
+    }
+    ~Impl() { if (transfer) (void)cudaFreeHost(transfer); }
+
+    void embed(Dev& d, int token, float* dst) const {
+        const int n = p.embd;
+        const auto* row = emb + size_t(token)*p.embedding->row_bytes;
+        switch (p.embedding->type()) {
+            case 0: convert_row<<<(n+255)/256,256,0,d.stream>>>(f32(row),dst,n); return;
+            case 1: convert_row<<<(n+255)/256,256,0,d.stream>>>(reinterpret_cast<const __half*>(row),dst,n); return;
+            case 30: convert_row<<<(n+255)/256,256,0,d.stream>>>(reinterpret_cast<const uint16_t*>(row),dst,n); return;
+            default:
+                ck(cudaMemcpyAsync(d.token, &token, sizeof(token), cudaMemcpyHostToDevice, d.stream), "upload token ID");
+                if (!iq::embed_rows(p.embedding->type(), emb, p.embedding->row_bytes, d.token, 1, n, p.vocab,
+                                    dst, d.stream)) throw std::runtime_error("unsupported Ergo embedding format");
+                d.sync(); // host token lives only until this function returns
+        }
+    }
+
+    void copy_embedding(int token) {
+        auto& d = *dev.front();
+        d.select();
+        embed(d,token,d.state);
+        ck(cudaMemcpyAsync(anchor_row.data(),d.state,anchor_row.size()*sizeof(float),cudaMemcpyDeviceToHost,d.stream),
+           "read shared Ergo embedding");
+        d.sync();
+    }
+
+    std::vector<Proposal> propose(int anchor, int pos, int count, float min_confidence) {
+        if (!draft || anchor < 0 || anchor >= p.vocab || pos < 1 || pos >= ctx || count < 1) return {};
+        count = std::min({count,draft->p.max_draft(),ctx-pos-int(!draft->p.sample_from_anchor)});
+        if (count < 1) return {};
+        copy_embedding(anchor);
+        dev.back()->select();
+        return draft->propose(*p.output,out,anchor_row.data(),anchor,pos,count,min_confidence);
+    }
+
+    template <bool Pending>
+    void layer_prefix(Dev& d, size_t l, int pos, float* state, float* x, float* branch, float* router,
+                      std::ostream* trace, int begin = 0) {
+        const int n = p.embd, qn = p.heads * p.head_dim, kv = p.kv_heads * p.head_dim;
+        const auto& t = p.layers[l];
+        const auto& z = w[l];
+        const auto s = d.stream;
+        float* q = d.qkv; float* k = q + qn; float* v = k + kv;
+        rms<<<1,256,0,s>>>(x,state,f32(z.an),n,p.epsilon,nullptr,nullptr,1,false);
+        if (t.qkv) mv(d,*t.qkv,z.qkv,x,q);
+        else { mv(d,*t.q,z.q,x,q); mv(d,*t.k,z.k,x,k); mv(d,*t.v,z.v,x,v); }
+        rms<<<p.heads,256,0,s>>>(q,q,f32(z.qn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
+        rms<<<p.kv_heads,256,0,s>>>(k,k,f32(z.kn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
+        if (t.swa) {
+            rope<<<p.heads,128,0,s>>>(q,p.head_dim,p.rope_dim,pos,p.rope_base);
+            rope<<<p.kv_heads,128,0,s>>>(k,p.head_dim,p.rope_dim,pos,p.rope_base);
+        }
+        if (trace) {
+            trace_row(d,*trace,pos,l,"q",q,qn);
+            trace_row(d,*trace,pos,l,"k",k,kv);
+        }
+        kv_write<<<(kv+255)/256,256,0,s>>>(Pending ? z.batch_keys : z.keys,Pending ? z.batch_vals : z.vals,
+                                           k,v,kv,Pending ? pos-begin : pos%z.cap);
+        const int count = std::min(pos + 1, z.cap), start = pos + 1 - count;
+        const int ratio = p.heads / p.kv_heads;
+        scores<Pending><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,q,z.keys,p.head_dim,p.kv_heads,
+                                                            ratio,z.cap,start,count,z.batch_keys,begin);
+        softmax<<<p.heads,256,0,s>>>(d.score,count);
+        mix_values<Pending><<<dim3((p.head_dim+127)/128,p.heads),128,0,s>>>(d.attn,d.score,z.vals,p.head_dim,p.kv_heads,
+                                                                        ratio,z.cap,start,count,z.batch_vals,begin);
+        mv(d,*t.attn_out,z.ao,d.attn,branch);
+        rms<<<1,256,0,s>>>(state,branch,f32(z.ap),n,p.epsilon,state,f32(z.ar),1,false);
+        rms<<<1,256,0,s>>>(x,state,f32(z.fn),n,p.epsilon,nullptr,nullptr,1,false);
+        const int ff = int(t.up->info->shape[1]);
+        mv(d,*t.up,z.up,x,d.hidden);
+        relu_sq<<<(ff+255)/256,256,0,s>>>(d.hidden,ff);
+        mv(d,*t.down,z.down,d.hidden,branch);
+        if (t.router) {
+            rms<<<1,256,0,s>>>(branch,branch,f32(z.sharedn),n,p.epsilon,nullptr,nullptr,1,false);
+            mv(d,*t.router,z.router,x,router);
+        } else {
+            rms<<<1,256,0,s>>>(state,branch,f32(z.fp),n,p.epsilon,state,f32(z.fr),1,false);
+        }
+    }
+
+    void run_layer(Dev& d, size_t l, int pos, std::ostream* trace) {
+        const int n = p.embd;
+        const auto& t = p.layers[l];
+        const auto& z = w[l];
+        const auto s = d.stream;
+        layer_prefix<false>(d,l,pos,d.state,d.x,d.branch,d.router,trace);
+        if (t.router) {
+            ck(cudaMemsetAsync(d.sum,0,size_t(n)*sizeof(float),s),"clear routed expert sum");
+            ck(cudaMemcpyAsync(logits_router.data(),d.router,size_t(p.experts)*sizeof(float),cudaMemcpyDeviceToHost,s),
+               "download Ergo routes");
+            d.sync();
+            route(d,t,z,l,trace,pos);
+            add<<<(n+255)/256,256,0,s>>>(d.sum,d.branch,n);
+            rms<<<1,256,0,s>>>(d.state,d.sum,f32(z.fp),n,p.epsilon,d.state,f32(z.fr),1,false);
+        }
+        if (trace) trace_row(d,*trace,pos,l,"out",d.state,n);
+    }
+
+    float select_experts(const Layer& t, float* router) {
+        const auto* bias = reinterpret_cast<const float*>(t.bias->data());
+        std::iota(selected.begin(),selected.end(),0);
+        for (int e = 0; e < p.experts; ++e) {
+            probabilities[e] = sigmoid(router[e]);
+            router[e] = probabilities[e] + bias[e];
+        }
+        std::partial_sort(selected.begin(), selected.begin()+p.top_k, selected.end(), [&](int a,int b) {
+            return router[a] > router[b] || (router[a] == router[b] && a < b);
+        });
+        float denom = 1;
+        if (p.expert_normalize) {
+            float sum = 0;
+            for (int j = 0; j < p.top_k; ++j) sum += probabilities[selected[j]];
+            denom = std::max(6.103515625e-5f, sum);
+        }
+        return denom;
+    }
+
+    const uint8_t* expert_weights(Dev& d, const Layer& t, const Weights& z, size_t l, int e, uint64_t rows) {
+        const int slot = resident_slot[l][e];
+        if (slot >= 0) {
+            stat.hit += rows;
+            return z.resident + size_t(slot)*t.expert_bytes;
+        }
+        const size_t up = t.up_exps->expert_bytes(), down = t.down_exps->expert_bytes();
+        ck(cudaMemcpyAsync(d.stage,t.up_exps->expert(e),up,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert up");
+        ck(cudaMemcpyAsync(d.stage+up,t.down_exps->expert(e),down,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert down");
+        stat.staged += rows;
+        ++stat.uploads;
+        stat.bytes += up + down;
+        return d.stage;
+    }
+
+    void expert_mlp(Dev& d, const Layer& t, const uint8_t* q, const float* x) {
+        mv(d,*t.up_exps,q,x,d.hidden);
+        relu_sq<<<(p.expert_ff+255)/256,256,0,d.stream>>>(d.hidden,p.expert_ff);
+        mv(d,*t.down_exps,q+t.up_exps->expert_bytes(),d.hidden,d.tmp);
+    }
+
+    void route(Dev& d, const Layer& t, const Weights& z, size_t l, std::ostream* trace, int pos) {
+        const float denom = select_experts(t,logits_router.data());
+        const int n = p.embd;
+        if (learning) profile->observe(l,std::span(selected).first(p.top_k),decode);
+        if (trace) *trace << "route " << pos << ' ' << l;
+        for (int j = 0; j < p.top_k; ++j) {
+            const int e = selected[j];
+            const auto* q = expert_weights(d,t,z,l,e,1);
+            const float weight = probabilities[e] / denom * p.expert_scale;
+            if (trace) *trace << ' ' << e << ':' << weight;
+            expert_mlp(d,t,q,d.x);
+            // The normalization weight belongs to the selected expert, not to the slot in top-k.
+            rms<<<1,256,0,d.stream>>>(d.sum,d.tmp,f32(z.expn)+size_t(e)*n,n,p.epsilon,nullptr,nullptr,weight,true);
+        }
+        if (trace) *trace << '\n';
+    }
+
+    void run_batch_layer(Dev& d, size_t l, int pos, int count, std::ostream* trace) {
+        const auto& t = p.layers[l];
+        const auto& z = w[l];
+        const auto s = d.stream;
+        const size_t n = p.embd;
+        for (int j = 0; j < count; ++j) {
+            const size_t off = size_t(j)*n;
+            auto* state = d.batch_state+off;
+            if (draft && capture_at[l] >= 0) {
+                const auto tap = (size_t(j)*draft->p.taps.size()+capture_at[l])*n;
+                ck(cudaMemcpyAsync(tap_rows.data()+tap,state,n*sizeof(float),cudaMemcpyDeviceToHost,s),
+                   "capture batch Ergo DSpark layer input");
+            }
+            layer_prefix<true>(d,l,pos+j,state,d.batch_x+off,d.batch_branch+off,
+                               t.router ? d.batch_router+size_t(j)*p.experts : nullptr,trace,pos);
+        }
+        if (t.router) {
+            ck(cudaMemcpyAsync(router_rows.data(),d.batch_router,size_t(count)*p.experts*sizeof(float),
+                               cudaMemcpyDeviceToHost,s),"download Ergo batch routes");
+            d.sync();
+            const int top = p.top_k, pairs = count*top;
+            for (int j = 0; j < count; ++j) {
+                const float denom = select_experts(t,router_rows.data()+size_t(j)*p.experts);
+                if (trace) *trace << "route " << pos+j << ' ' << l;
+                for (int k = 0; k < top; ++k) {
+                    const int e = selected[k], at = j*top+k;
+                    experts[at] = e;
+                    gains[at] = probabilities[e] / denom * p.expert_scale;
+                    if (trace) *trace << ' ' << e << ':' << gains[at];
+                }
+                if (trace) *trace << '\n';
+            }
+            if (learning) std::copy_n(experts.begin(),pairs,batch_routes.begin()+l*experts.size());
+            ck(cudaMemcpyAsync(d.batch_gains,gains.data(),size_t(pairs)*sizeof(float),cudaMemcpyHostToDevice,s),
+               "upload Ergo batch route weights");
+            std::iota(order.begin(),order.begin()+pairs,0);
+            std::sort(order.begin(),order.begin()+pairs,[&](int a, int b) { return experts[a]<experts[b]; });
+            for (int from = 0; from < pairs;) {
+                const int e = experts[order[from]];
+                int to = from+1;
+                while (to < pairs && experts[order[to]] == e) ++to;
+                const auto* q = expert_weights(d,t,z,l,e,to-from);
+                for (; from < to; ++from) {
+                    const int at = order[from];
+                    expert_mlp(d,t,q,d.batch_x+size_t(at/top)*n);
+                    // Store the per-expert normalized output in top-k order. Multiplication and
+                    // accumulation happen together, with the same FMA and order as token decode.
+                    rms<<<1,256,0,s>>>(d.batch_results+size_t(at)*n,d.tmp,f32(z.expn)+size_t(e)*n,
+                                       p.embd,p.epsilon,nullptr,nullptr,1,false);
+                }
+            }
+            sum_experts<<<dim3((n+255)/256,count),256,0,s>>>(d.batch_x,d.batch_results,d.batch_gains,p.embd,top);
+            for (int j = 0; j < count; ++j) {
+                const size_t off = size_t(j)*n;
+                auto* state = d.batch_state+off;
+                auto* sum = d.batch_x+off;
+                add<<<(n+255)/256,256,0,s>>>(sum,d.batch_branch+off,p.embd);
+                rms<<<1,256,0,s>>>(state,sum,f32(z.fp),p.embd,p.epsilon,state,f32(z.fr),1,false);
+            }
+        }
+        if (trace) for (int j = 0; j < count; ++j)
+            trace_row(d,*trace,pos+j,l,"out",d.batch_state+size_t(j)*n,p.embd);
+    }
+
+    static void trace_row(Dev& d, std::ostream& out, int pos, size_t layer, const char* name, const float* ptr, int n) {
+        std::vector<float> row(static_cast<size_t>(n));
+        ck(cudaMemcpyAsync(row.data(),ptr,row.size()*sizeof(float),cudaMemcpyDeviceToHost,d.stream),"trace Ergo row");
+        d.sync();
+        out << name << ' ' << pos << ' ' << layer;
+        for (float a : row) out << ' ' << a;
+        out << '\n';
+    }
+
+    void memory_report(std::ostream& out_stream) const {
+        for (size_t i = 0; i < dev.size(); ++i) {
+            const auto& d = *dev[i];
+            const auto& l = layout.devices[i];
+            d.select();
+            size_t free = 0, total = 0;
+            ck(cudaMemGetInfo(&free,&total),"query Ergo device memory");
+            char pci[32] = {};
+            ck(cudaDeviceGetPCIBusId(pci,sizeof pci,d.id),"query Ergo PCI identity");
+            const auto hot = std::accumulate(layout.residents.begin()+std::ptrdiff_t(l.begin),
+                                             layout.residents.begin()+std::ptrdiff_t(l.end),0);
+            out_stream << "VRAM dev=" << d.id << " pci=" << pci << " total=" << total << " free=" << free
+                       << " weights=" << l.fixed << " pool=" << l.resident << " kv=" << l.kv
+                       << " drafter=" << (draft && i+1 == dev.size() ? draft->bytes : 0)
+                       << " batch=" << l.batch
+                       << " act=" << d.allocated-l.fixed-l.resident-l.kv-(draft && i+1 == dev.size() ? draft->bytes : 0)
+                       << " slots=" << hot << " layers=" << l.begin << '-' << l.end-1 << '\n';
+        }
+    }
+
+    void step(int token, int pos, std::span<float> logits, std::ostream* trace) {
+        if (batch_size || token < 0 || token >= p.vocab || pos < 0 || pos >= ctx ||
+            (!logits.empty() && logits.size() != size_t(p.vocab)))
+            throw std::runtime_error("token, position or logits size outside Ergo model bounds");
+        for (size_t i = 0; i < dev.size(); ++i) {
+            auto& d = *dev[i];
+            d.select();
+            const auto bytes = size_t(p.embd)*sizeof(float);
+            if (!i) embed(d,token,d.state);
+            else if (peer[i]) {
+                ck(cudaMemcpyPeerAsync(d.state,d.id,dev[i-1]->state,dev[i-1]->id,bytes,d.stream),"transfer peer activations");
+            } else {
+                ck(cudaMemcpyAsync(d.state,transfer,bytes,cudaMemcpyHostToDevice,d.stream),"upload peer activations");
+            }
+            for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l) {
+                // DSpark names hidden-state indices (inputs to layers), not zero-based layer outputs.
+                if (draft && capture_at[l] >= 0)
+                    ck(cudaMemcpyAsync(tap_rows.data()+size_t(capture_at[l])*p.embd,d.state,bytes,
+                                       cudaMemcpyDeviceToHost,d.stream),"capture Ergo DSpark layer input");
+                run_layer(d,l,pos,trace);
+            }
+            if (i+1 < dev.size() && !peer[i+1])
+                ck(cudaMemcpyAsync(transfer,d.state,bytes,cudaMemcpyDeviceToHost,d.stream),"download peer activations");
+            if (i+1 == dev.size() && !logits.empty()) {
+                rms<<<1,256,0,d.stream>>>(d.x,d.state,f32(out_norm),p.embd,p.epsilon,nullptr,nullptr,1,false);
+                mv(d,*p.output,out,d.x,d.logits);
+                ck(cudaMemcpyAsync(logits.data(),d.logits,logits.size_bytes(),cudaMemcpyDeviceToHost,d.stream),"download Ergo logits");
+            }
+            ck(cudaPeekAtLastError(),"launch Ergo kernels");
+            d.sync();
+        }
+        if (draft) {
+            draft->inject(tap_rows.data(),pos);
+            ck(cudaPeekAtLastError(),"launch Ergo DSpark context projection");
+            dev.back()->sync();
+        }
+    }
+
+    void eval_batch(std::span<const int> tokens, int pos, std::span<float> logits,
+                    bool all_logits, std::ostream* trace) {
+        const int count = int(tokens.size());
+        if (batch_size || batch < 2 || count < 1 || count > batch || pos < 0 || count > ctx-pos ||
+            (!logits.empty() && logits.size() != size_t(p.vocab)*(all_logits ? count : 1)) ||
+            std::ranges::any_of(tokens,[&](int tok) { return tok < 0 || tok >= p.vocab; }))
+            throw std::runtime_error("invalid Ergo provisional batch");
+        const size_t bytes = size_t(p.embd)*count*sizeof(float);
+        for (size_t i = 0; i < dev.size(); ++i) {
+            auto& d = *dev[i];
+            d.select();
+            if (!i) {
+                for (int j = 0; j < count; ++j) embed(d,tokens[j],d.batch_state+size_t(j)*p.embd);
+            } else if (peer[i]) {
+                ck(cudaMemcpyPeerAsync(d.batch_state,d.id,dev[i-1]->batch_state,dev[i-1]->id,bytes,d.stream),
+                   "transfer Ergo batch peer activations");
+            } else {
+                ck(cudaMemcpyAsync(d.batch_state,transfer,bytes,cudaMemcpyHostToDevice,d.stream),"upload Ergo batch activations");
+            }
+            for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l)
+                run_batch_layer(d,l,pos,count,trace);
+            if (i+1 < dev.size() && !peer[i+1])
+                ck(cudaMemcpyAsync(transfer,d.batch_state,bytes,cudaMemcpyDeviceToHost,d.stream),"download Ergo batch activations");
+            if (i+1 == dev.size() && !logits.empty()) {
+                const int first = all_logits ? 0 : count-1;
+                for (int j = first; j < count; ++j) {
+                    const auto* state = d.batch_state+size_t(j)*p.embd;
+                    rms<<<1,256,0,d.stream>>>(d.x,state,f32(out_norm),p.embd,p.epsilon,nullptr,nullptr,1,false);
+                    mv(d,*p.output,out,d.x,d.logits);
+                    ck(cudaMemcpyAsync(logits.data()+size_t(j-first)*p.vocab,d.logits,
+                                       size_t(p.vocab)*sizeof(float),cudaMemcpyDeviceToHost,d.stream),"download batch Ergo logits");
+                }
+            }
+            ck(cudaPeekAtLastError(),"launch Ergo batch kernels");
+            d.sync();
+        }
+        batch_pos = pos;
+        batch_size = count;
+    }
+
+    void commit_batch(int prefix) {
+        if (!batch_size || prefix < 0 || prefix > batch_size)
+            throw std::runtime_error("invalid Ergo batch commit");
+        batch_size = 0;
+        if (!prefix) return;
+        const size_t kv = size_t(p.kv_heads)*p.head_dim;
+        for (size_t i = 0; i < dev.size(); ++i) {
+            auto& d = *dev[i];
+            d.select();
+            for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l) {
+                const auto& z = w[l];
+                // In a small SWA window an entire prefix may wrap. Keep only the
+                // newest cap rows, copying at most two non-overlapping spans.
+                for (int j = std::max(0,prefix-z.cap); j < prefix;) {
+                    const int slot = (batch_pos+j)%z.cap, take = std::min(z.cap-slot,prefix-j);
+                    const size_t n = size_t(take)*kv*sizeof(__half), src = size_t(j)*kv, dst = size_t(slot)*kv;
+                    ck(cudaMemcpyAsync(z.keys+dst,z.batch_keys+src,n,cudaMemcpyDeviceToDevice,d.stream),"commit Ergo K");
+                    ck(cudaMemcpyAsync(z.vals+dst,z.batch_vals+src,n,cudaMemcpyDeviceToDevice,d.stream),"commit Ergo V");
+                    j += take;
+                }
+                if (learning && p.layers[l].router)
+                    profile->observe(l,std::span(batch_routes).subspan(l*experts.size(),size_t(prefix)*p.top_k),decode);
+            }
+            if (i+1 == dev.size() && draft) {
+                const size_t stride = size_t(p.embd)*draft->p.taps.size();
+                for (int j = std::max(0,prefix-draft->ring); j < prefix; ++j)
+                    draft->inject(tap_rows.data()+size_t(j)*stride,batch_pos+j);
+            }
+            d.sync();
+        }
+    }
+};
+
+Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
+             ExpertProfile* profile)
+    : impl_(std::make_unique<Impl>(p, ctx, reserve, s, draft, batch, profile)) {}
+Model::~Model() = default;
+void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
+void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {
+    impl_->eval_batch(tok,pos,logits,all,trace);
+}
+void Model::commit_batch(int prefix) { impl_->commit_batch(prefix); }
+void Model::set_expert_phase(bool decode) { impl_->decode = decode; }
+std::vector<Proposal> Model::propose(int token, int pos, int count, float min_confidence) {
+    return impl_->propose(token,pos,count,min_confidence);
+}
+const Placement& Model::placement() const { return impl_->layout; }
+ExpertStats Model::stats() const { return impl_->stat; }
+void Model::memory_report(std::ostream& out) const { impl_->memory_report(out); }
+} // namespace ergo

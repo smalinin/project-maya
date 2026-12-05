@@ -1,0 +1,395 @@
+"""Small Ergo GGUF fixtures. Run from CTest or pass --gpu for the real CUDA graph."""
+import argparse
+from pathlib import Path
+import math
+import os
+import random
+import struct
+import subprocess
+import tempfile
+
+
+def fixture(parts, *, bad=None, constant_output=None):
+    rng = random.Random(871901)
+    width, hidden, expert_n, vocab = 8, 12, 4, 8
+    tensor_maps = [{}, {}]
+
+    def weight(name, shape, shard=0, kind=0, constant=None):
+        data = [constant if constant is not None else rng.uniform(-0.2,0.2)
+                for _ in range(math.prod(shape))]
+        tensor_maps[shard][name] = (shape, kind, struct.pack(f"<{len(data)}f", *data))
+
+    weight("token_embd.weight", [width,vocab])
+    weight("output_norm.weight", [width], constant=1)
+    weight("output.weight", [width,vocab], constant=constant_output)
+    for layer in range(2):
+        p = f"blk.{layer}."
+        for name in ("attn_norm","post_attention_norm","attn_resid_scale","ffn_norm",
+                     "post_ffw_norm","ffn_resid_scale"):
+            weight(p+name+".weight",[width],constant=1)
+        for name in ("attn_q_norm","attn_k_norm"):
+            weight(p+name+".weight",[4],constant=1)
+        weight(p+"attn_qkv.weight",[width,16])
+        weight(p+"attn_output.weight",[8,width])
+        if layer == 0:
+            weight(p+"ffn_up.weight",[width,hidden])
+            weight(p+"ffn_down.weight",[hidden,width])
+        else:
+            weight(p+"ffn_gate_inp.weight",[width,expert_n])
+            weight(p+"exp_probs_b.bias",[expert_n])
+            weight(p+"ffn_up_exps.weight",[width,hidden,expert_n])
+            weight(p+"ffn_down_exps.weight",[hidden,width,expert_n],shard=1)
+            weight(p+"ffn_post_exp_norm.weight",[width,expert_n],constant=1)
+            weight(p+"ffn_up_shexp.weight",[width,hidden])
+            weight(p+"ffn_down_shexp.weight",[hidden,width])
+            weight(p+"ffn_post_shexp_norm.weight",[width],constant=1)
+    total = sum(map(len,tensor_maps))
+    if bad == "duplicate":
+        tensor_maps[1]["output.weight"] = tensor_maps[0]["output.weight"]
+        total += 1
+    if bad == "unsupported":
+        # F16 is a known storage type, but cannot be used for RMS weights.
+        name = "output_norm.weight"
+        tensor_maps[0][name] = ([width],1,struct.pack("<8e",*[1]*width))
+    if bad == "shape":
+        tensor_maps[0]["output_norm.weight"] = ([4],0,struct.pack("<4f",*[1]*4))
+    if bad == "absent":
+        del tensor_maps[0]["blk.0.attn_output.weight"]
+        total -= 1
+
+    def text(x):
+        b = x.encode()
+        return struct.pack("<Q",len(b))+b
+
+    def entry(key, type_, payload):
+        return text(key)+struct.pack("<I",type_)+payload
+
+    vals = {"block_count":2,"context_length":64,"embedding_length":width,"feed_forward_length":hidden,
+            "attention.head_count":2,"attention.head_count_kv":1,"attention.key_length":4,
+            "attention.value_length":4,"attention.sliding_window":3,"leading_dense_block_count":1,
+            "expert_count":expert_n,"expert_used_count":2,"expert_gating_func":2,
+            "expert_shared_count":1,"expert_feed_forward_length":hidden,"expert_shared_feed_forward_length":hidden}
+    for i, (part, tensors) in enumerate(zip(parts,tensor_maps)):
+        meta = [entry("split."+name,4,struct.pack("<I",x)) for name,x in
+                (("no",i),("count",2),("tensors.count",total))]
+        if i == 0:
+            meta += [entry("general.architecture",8,text("ergo"))]
+            meta += [entry("ergo."+key,4,struct.pack("<I",v)) for key,v in vals.items()]
+            meta += [entry("ergo."+key,6,struct.pack("<f",v)) for key,v in
+                     (("attention.layer_norm_rms_epsilon",1e-12),("rope.freq_base",1e6),("expert_weights_scale",2**.5))]
+            meta += [entry("ergo.expert_weights_norm",7,b"\x01")]
+            meta += [entry("ergo.attention.sliding_window_pattern",9,struct.pack("<IQ",7,2)+b"\x01\x00")]
+            meta += [entry("tokenizer.ggml.tokens",9,struct.pack("<IQ",8,vocab)+b"".join(text("<mask>" if t==7 else str(t)) for t in range(vocab)))]
+        data, headers = bytearray(), bytearray()
+        for name, (shape, type_, values) in tensors.items():
+            headers += text(name)+struct.pack("<I"+"Q"*len(shape)+"IQ",len(shape),*shape,type_,len(data))
+            data += values
+            data += b"\0"*((-len(data))%32)
+        h = struct.pack("<4sIQQ",b"GGUF",3,len(tensors),len(meta))+b"".join(meta)+headers
+        part.write_bytes(h+b"\0"*((-len(h))%32)+data)
+    if bad == "truncated":
+        parts[1].write_bytes(parts[1].read_bytes()[:-64])
+    if bad == "missing":
+        parts[1].unlink()
+
+    return {name: (shape, struct.unpack(f"<{math.prod(shape)}f", values))
+            for tensors in tensor_maps for name, (shape, kind, values) in tensors.items() if kind == 0}
+
+
+def draft_fixture(path, preferred=1, *, wrong_vocab=False):
+    """Minimal F32 DSpark with a controlled Markov preference and a wrapping window."""
+    rng = random.Random(2315)
+    fmt = bytearray()
+
+    def text(x):
+        b = x.encode()
+        return struct.pack("<Q",len(b))+b
+
+    def entry(key,t,payload):
+        return text(key)+struct.pack("<I",t)+payload
+
+    scalar = {"embedding_length":8,"feed_forward_length":12,"attention.head_count":2,
+              "attention.head_count_kv":1,"attention.key_length":4,"attention.value_length":4,
+              "attention.sliding_window":3,"block_size":4,"block_count":1}
+    meta=[entry("general.architecture",8,text("dflash")),
+          entry("dflash.target_layers",9,struct.pack("<IQii",5,2,0,1)),
+          entry("dflash.attention.sliding_window_pattern",9,struct.pack("<IQB",7,1,1)),
+          entry("dflash.sample_from_anchor",7,b"\x01"),
+          entry("dflash.has_confidence_head",7,b"\x01"),
+          entry("tokenizer.ggml.mask_token_id",4,struct.pack("<I",7)),
+          entry("tokenizer.ggml.tokens",9,struct.pack("<IQ",8,8)+
+                b"".join(text("<mask>" if i==7 else "wrong" if wrong_vocab and i==1 else str(i)) for i in range(8)))]
+    meta += [entry("dflash."+k,4,struct.pack("<I",v)) for k,v in scalar.items()]
+    meta += [entry("dflash."+k,6,struct.pack("<f",v)) for k,v in
+             (("rope.freq_base",1e6),("attention.layer_norm_rms_epsilon",1e-12))]
+    values = {}
+    def put(name,shape,const=None):
+        values[name]=(shape,[rng.uniform(-0.2,0.2) if const is None else const for _ in range(math.prod(shape))])
+    put("fc.weight",[16,8])
+    put("enc.output_norm.weight",[8],1)
+    put("output_norm.weight",[8],1)
+    put("markov_w1.weight",[4,8])
+    put("markov_w2.weight",[4,8])
+    values["markov_w2.bias"]=([8],[100. if i==preferred else 0. for i in range(8)])
+    put("conf_proj.weight",[12],0.0)
+    put("conf_proj.bias",[1],4)
+    for k in ("attn_norm","ffn_norm"):
+        put("blk.0."+k+".weight",[8],1)
+    for k in ("attn_q_norm","attn_k_norm"):
+        put("blk.0."+k+".weight",[4],1)
+    for k, shape in (("attn_q",[8,8]),("attn_k",[8,4]),("attn_v",[8,4]),("attn_output",[8,8]),
+                     ("ffn_up",[8,12]),("ffn_down",[12,8]),("ffn_gate",[8,12])):
+        put("blk.0."+k+".weight",shape)
+    # Model the large, unnormalized V seen in real Ergo DSpark. Narrowing
+    # these projections to half produces Inf and the drafter stops proposing.
+    shape, data = values["blk.0.attn_v.weight"]
+    values["blk.0.attn_v.weight"] = (shape,[w * 1e8 for w in data])
+    vals=bytearray()
+    for name,(shape,data) in values.items():
+        fmt += text(name)+struct.pack("<I"+"Q"*len(shape)+"IQ",len(shape),*shape,0,len(vals))
+        vals += struct.pack(f"<{len(data)}f",*data)
+        vals += b"\0"*((-len(vals))%32)
+    h = struct.pack("<4sIQQ",b"GGUF",3,len(values),len(meta))+b"".join(meta)+fmt
+    path.write_bytes(h+b"\0"*((-len(h))%32)+vals)
+
+
+def reference(weights, ids):
+    """Independent scalar graph. Used only on this fixture, not as the production runtime."""
+    def vec(name):
+        return weights[name][1]
+
+    def product(name, x, expert=0):
+        shape, w = weights[name]
+        count = shape[1]
+        width = shape[0]
+        offset = expert*count*width
+        return [sum(a*b for a,b in zip(w[offset+r*width:offset+(r+1)*width],x))
+                for r in range(count)]
+
+    def norm(x, gain):
+        rate = 1/math.sqrt(sum(y*y for y in x)/len(x)+1e-12)
+        return [a*rate*b for a,b in zip(x,gain)]
+
+    def scaled_residual(branch, old, scope, which):
+        n = scope+("post_attention_norm.weight" if which == "attn" else "post_ffw_norm.weight")
+        g = scope+which+"_resid_scale.weight"
+        return [a+b*c for a,b,c in zip(norm(branch,vec(n)),old,vec(g))]
+
+    def f16(x):
+        return struct.unpack("<e",struct.pack("<e",x))[0]
+
+    def rotary(x, pos):
+        y = []
+        for i in range(0,len(x),2):
+            angle = pos*(1e6)**(-(i%4)/4)
+            c, s = math.cos(angle), math.sin(angle)
+            y.extend((x[i]*c-x[i+1]*s, x[i]*s+x[i+1]*c))
+        return y
+
+    memories = [[],[]]
+    for pos, token in enumerate(ids):
+        x = vec("token_embd.weight")[token*8:(token+1)*8]
+        for layer, cache in enumerate(memories):
+            p = f"blk.{layer}."
+            qkv = product(p+"attn_qkv.weight",norm(x,vec(p+"attn_norm.weight")))
+            q = norm(qkv[:4],vec(p+"attn_q_norm.weight"))+norm(qkv[4:8],vec(p+"attn_q_norm.weight"))
+            k = norm(qkv[8:12],vec(p+"attn_k_norm.weight"))
+            if layer == 0:
+                q,k = rotary(q,pos),rotary(k,pos)
+            cache.append(([f16(z) for z in k],[f16(z) for z in qkv[12:]]))
+            if layer == 0 and len(cache) > 3:
+                del cache[0]
+            attn = []
+            for h in range(2):
+                score = [sum(a*b for a,b in zip(q[4*h:4*h+4],cc))/2 for cc,_ in cache]
+                m = max(score)
+                w = [math.exp(z-m) for z in score]
+                attn += [sum(wi*cache[i][1][c] for i,wi in enumerate(w))/sum(w) for c in range(4)]
+            r = scaled_residual(product(p+"attn_output.weight",attn),x,p,"attn")
+            f = norm(r,vec(p+"ffn_norm.weight"))
+            def ffn(suffix="", expert=0):
+                return product(p+f"ffn_down{suffix}.weight",
+                               [max(0,y)**2 for y in product(p+f"ffn_up{suffix}.weight",f,expert)], expert)
+            if layer == 0:
+                branch = ffn()
+            else:
+                branch = norm(ffn("_shexp"),vec(p+"ffn_post_shexp_norm.weight"))
+                scores = [1/(1+math.exp(-z)) for z in product(p+"ffn_gate_inp.weight",f)]
+                bias = vec(p+"exp_probs_b.bias")
+                chosen = sorted(range(4),key=lambda j: (-(scores[j]+bias[j]),j))[:2]
+                for expert in chosen:
+                    a = scores[expert]*2**.5/sum(scores[j] for j in chosen)
+                    v = norm(ffn("_exps",expert),vec(p+"ffn_post_exp_norm.weight")[expert*8:(expert+1)*8])
+                    branch = [y+a*z for y,z in zip(branch,v)]
+            x = scaled_residual(branch,r,p,"ffn")
+    return product("output.weight",norm(x,vec("output_norm.weight")))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("engine")
+    parser.add_argument("--gpu", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="ergo-test-") as work:
+        parts = [Path(work)/f"test-{n:05}-of-00002.gguf" for n in (1,2)]
+
+        def run(*opts, **kwargs):
+            return subprocess.run([args.engine,"--gguf",str(parts[0]),*opts],capture_output=True,
+                                  text=True,timeout=60,**kwargs)
+        for bad, msg in (("missing","00002-of"),
+                         ("truncated","ffn_down_exps.weight"),
+                         ("duplicate","duplicate tensor"),
+                         ("unsupported","unsupported Ergo tensor type"),
+                         ("shape","unexpected Ergo tensor shape"),
+                         ("absent","missing Ergo tensor")):
+            fixture(parts,bad=bad)
+            r = run("--check")
+            assert r.returncode != 0 and msg in r.stderr, r
+        weights = fixture(parts)
+        r = run("--check")
+        assert r.returncode == 0 and "2 shards" in r.stdout and "(1 SWA)" in r.stdout, r
+        r = run("--plan","--gpu-budget-mib","2048,2048","--max-context","16")
+        assert r.returncode == 0 and "GPU 0 layers 0-0" in r.stdout and "GPU 1 layers 1-1" in r.stdout, r
+        r = run("--plan","--gpu-budget-mib","1","--max-context","16")
+        assert r.returncode and "budget does not cover reserve" in r.stderr, r
+        r = run("--plan","--gpu-budget-mib","2048","--max-context","65")
+        assert r.returncode and "context outside model limit" in r.stderr, r
+        for value in ("0","33"):
+            r = run("--check","--prefill-batch",value)
+            assert r.returncode and "--prefill-batch" in r.stderr,r
+        r = run("--check","--draft-verify","unknown")
+        assert r.returncode and "--draft-verify" in r.stderr,r
+        profile = Path(work)/"expert-hot.profile"
+        invalid = Path(work)/"keep-this.txt"
+        invalid.write_text("unrelated data\n")
+        r = run("--check","--expert-profile-save",str(invalid))
+        assert r.returncode and "invalid header" in r.stderr and invalid.read_text()=="unrelated data\n",r
+        r = run("--check","--expert-profile",str(profile))
+        assert r.returncode and "not a readable file" in r.stderr,r
+        r = run("--plan","--gpu-budget-mib","2048","--max-context","16","--expert-profile-save",str(profile))
+        assert r.returncode==0 and not profile.exists(),r
+        draft = Path(work)/"draft.gguf"
+        draft_fixture(draft,wrong_vocab=True)
+        r = run("--check","--dspark",str(draft))
+        assert r.returncode != 0 and "vocabulary does not match" in r.stderr, r
+        draft_fixture(draft)
+        r = run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--dspark",str(draft))
+        assert r.returncode == 0 and "DSpark GPU 1:" in r.stdout, r
+        if args.gpu:
+            trace = Path(work)/"trace.txt"
+            ids = "1,2,3,4,5,6,1,2"
+            commands = f"GEN 0 {ids}\nGEN 0 {ids},3\nWRAP\nGEN 0 {ids},3\nGEN 3 {ids}\n"
+            r = run("--serve","--trace",str(trace),"--max-context","16",input=commands,
+                    env={**os.environ,"CUDA_DEVICE_ORDER":"PCI_BUS_ID","CUDA_VISIBLE_DEVICES":"0,1"})
+            assert r.returncode == 0 and r.stdout.count("DONE ") == 4 and "ERR " not in r.stdout, r
+            assert sum(line.startswith("VRAM ") for line in r.stdout.splitlines()) == 2, r
+            done = [line.split() for line in r.stdout.splitlines() if line.startswith("DONE ")]
+            assert [int(t[8]) for t in done] == [0,8,0,0], done
+            assert int(done[-1][1]) == 3, done
+            rows = trace.read_text().splitlines()
+            assert any(line.startswith("route 8 1 ") for line in rows)
+            logits = [list(map(float,row.split()[1:])) for row in rows if row.startswith("logits ")]
+            assert len(logits) == 4 and all(map(math.isfinite,logits[0])) and logits[1] == logits[2], logits
+            expected = reference(weights,[1,2,3,4,5,6,1,2,3])
+            assert max(abs(a-b) for a,b in zip(logits[1],expected)) < 5e-5, (logits[1], expected)
+            bin_logits = Path(work)/"logits.bin"
+            args_gpu = dict(env={**os.environ,"CUDA_DEVICE_ORDER":"PCI_BUS_ID","CUDA_VISIBLE_DEVICES":"0,1"})
+            baseline = run("--serve","--max-context","16","--logits-out",str(bin_logits),
+                           input=f"GEN 6 {ids}\nWRAP\nGEN 6 {ids} temperature=0.85 seed=467\n",**args_gpu)
+            assert baseline.returncode == 0 and "ERR " not in baseline.stdout, baseline
+            assert bin_logits.stat().st_size == 2*8*4
+            tokens = [int(line[2:]) for line in baseline.stdout.splitlines() if line.startswith("T ")]
+            assert len(tokens)==12, baseline
+            draft_fixture(draft,preferred=tokens[1])
+            drafted_logits = Path(work)/"drafted-logits.bin"
+            tested = run("--serve","--max-context","16","--dspark",str(draft),"--draft-max","4",
+                         "--logits-out",str(drafted_logits),
+                         input=f"GEN 6 {ids}\nWRAP\nGEN 6 {ids} temperature=0.85 seed=467\n",**args_gpu)
+            assert tested.returncode == 0 and "ERR " not in tested.stdout, tested
+            assert tokens==[int(line[2:]) for line in tested.stdout.splitlines() if line.startswith("T ")],tested
+            assert drafted_logits.read_bytes() == bin_logits.read_bytes()
+            drafts = [line.split() for line in tested.stdout.splitlines() if line.startswith("DONE ")]
+            assert int(drafts[0][6])>=1 and int(drafts[0][7])>0,drafts
+            no_draft = run("--serve","--max-context","16","--dspark",str(draft),"--draft-min-confidence","1",
+                           input=f"GEN 6 {ids}\n",**args_gpu)
+            assert no_draft.returncode == 0 and "ERR " not in no_draft.stdout, no_draft
+            assert tokens[:6]==[int(line[2:]) for line in no_draft.stdout.splitlines() if line.startswith("T ")]
+            assert all(int(line.split()[7])==0 for line in no_draft.stdout.splitlines() if line.startswith("DONE "))
+
+            # Batch width 4 exceeds the toy SWA window 3. Check wrap, extended reuse, reset,
+            # and all logits across both SWA and global layers against token-by-token execution.
+            extra = f"GEN 0 {ids},3,4,5,6,2\nGEN 0 {ids},3,4,5,6,2,1,2\nWRAP\nGEN 0 {ids},3,4,5,6,2,1,2\n"
+            for input_ in (commands, extra):
+                t = run("--serve","--max-context","16","--logits-out",str(bin_logits), input=input_,**args_gpu)
+                b = run("--serve","--max-context","16","--logits-out",str(drafted_logits),"--prefill-batch","4",
+                        input=input_,**args_gpu)
+                assert t.returncode == b.returncode == 0 and "ERR " not in t.stdout+b.stdout,(t,b)
+                assert bin_logits.read_bytes() == drafted_logits.read_bytes(),(t,b)
+                assert ([int(row.split()[8]) for row in t.stdout.splitlines() if row.startswith("DONE ")] ==
+                        [int(row.split()[8]) for row in b.stdout.splitlines() if row.startswith("DONE ")]),(t,b)
+
+            # Seeded sampling must consume the same draws after speculative rejection.
+            verify_trace = Path(work)/"verify.trace"
+            cont_greedy = ids+","+",".join(map(str,tokens[:6]))+",6,3"
+            cont_sampled = ids+","+",".join(map(str,tokens[6:]))+",6,3"
+            verify_input = (f"GEN 6 {ids}\nGEN 0 {cont_greedy}\nWRAP\nGEN 6 {ids} temperature=0.85 seed=467\n"
+                            f"GEN 0 {cont_sampled}\nWRAP\nGEN 0 {cont_sampled}\n")
+            b = run("--serve","--max-context","16","--logits-out",str(drafted_logits),"--prefill-batch","4",
+                    "--dspark",str(draft),"--draft-verify","batch","--draft-max","4","--trace",str(verify_trace),
+                    input=verify_input,**args_gpu)
+            assert b.returncode == 0 and "ERR " not in b.stdout,b
+            assert tokens == [int(line[2:]) for line in b.stdout.splitlines() if line.startswith("T ")],b
+            generated = [list(map(float,row.split()[1:])) for row in verify_trace.read_text().splitlines() if row.startswith("logits ")]
+            replay = run("--serve","--max-context","16","--logits-out",str(bin_logits),
+                         input=verify_input,**args_gpu)
+            assert replay.returncode == 0 and "ERR " not in replay.stdout,replay
+            assert bin_logits.read_bytes() == drafted_logits.read_bytes(),generated
+            assert [int(row.split()[8]) for row in b.stdout.splitlines() if row.startswith("DONE ")] == [0,14,0,14,0],b
+            assert any(row.startswith("verify ") for row in verify_trace.read_text().splitlines()),b
+
+            train = f"GEN 6 {ids}\n"
+            b = run("--serve","--max-context","16","--prefill-batch","4","--expert-profile-save",str(profile),
+                    "--logits-out",str(bin_logits),input=train,**args_gpu)
+            assert b.returncode==0 and "ERR " not in b.stdout and "expert_profile=off expert_learning=1" in b.stdout,b
+            data = profile.read_bytes()
+            assert not list(Path(work).glob("expert-hot.profile.tmp-*"))
+            fields = data.split()
+            assert fields[0]==b"maya-ergo-experts-v1" and fields[2:4]==[b"2",b"4"],fields
+            assert sum(map(int,fields[4:12]))==16 and sum(map(int,fields[12:]))==12,fields
+            t = run("--serve","--max-context","16","--prefill-batch","4","--expert-profile",str(profile),
+                    "--logits-out",str(drafted_logits),input=train,**args_gpu)
+            assert t.returncode==0 and "ERR " not in t.stdout and "expert_profile=loaded expert_learning=0" in t.stdout,t
+            assert bin_logits.read_bytes()==drafted_logits.read_bytes() and profile.read_bytes()==data,t
+            b = run("--serve","--max-context","16","--prefill-batch","4","--expert-profile-save",str(profile),
+                    input=train,**args_gpu)
+            assert b.returncode==0 and "ERR " not in b.stdout and "expert_profile=loaded expert_learning=1" in b.stdout,b
+            assert list(map(int,profile.read_bytes().split()[4:]))==[2*int(f) for f in fields[4:]],b
+            r = run("--plan","--gpu-budget-mib","2048","--max-context","16","--expert-profile",str(profile))
+            assert r.returncode==0 and "prefill replay" in r.stdout and "decode replay" in r.stdout,r
+
+            # Force each verification outcome deterministically, right over a ring wrap.
+            fixture(parts,constant_output=0.)
+            r = run("--check","--expert-profile",str(profile))
+            assert r.returncode and "belongs to another model" in r.stderr,r
+            for kind,preferred,opts in (("accept",0,""),("reject",1,""),
+                                        ("partial",0," think_end=1 think_budget=2")):
+                draft_fixture(draft,preferred=preferred)
+                learned = Path(work)/f"verify-{kind}.profile"
+                b = run("--serve","--max-context","16","--prefill-batch","4","--dspark",str(draft),
+                        "--draft-verify","batch","--trace",str(verify_trace),"--expert-profile-save",str(learned),
+                        input=f"GEN 6 {ids}{opts}\n",**args_gpu)
+                assert b.returncode == 0 and "ERR " not in b.stdout,b
+                out = [int(line[2:]) for line in b.stdout.splitlines() if line.startswith("T ")]
+                assert out == ([0,0,1,0,0,0] if kind=="partial" else [0]*6),(kind,out)
+                verifies = [tuple(map(int,row.split()[2:])) for row in verify_trace.read_text().splitlines()
+                            if row.startswith("verify ")]
+                assert verifies,(kind,b)
+                n,k = verifies[0]
+                assert ((k==n) if kind=="accept" else (k==1) if kind=="reject" else (1<k<n)),(kind,verifies)
+                counts = learned.read_bytes().split()[4:]
+                assert sum(map(int,counts[:8]))==16 and sum(map(int,counts[8:]))==12,(kind,counts)
+    print("Ergo GGUF check, planner" + (" and two-GPU CUDA serve" if args.gpu else "") + " passed")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,29 @@
+#pragma once
+
+#include "ergo_pack.hpp"
+
+#include <iosfwd>
+#include <span>
+
+namespace ergo {
+
+class ExpertProfile {
+public:
+    ExpertProfile(const Pack&, const std::filesystem::path& input, const std::filesystem::path& output);
+
+    bool loaded() const { return loaded_; }
+    bool learning() const { return !output_.empty(); }
+    std::vector<int> ranked(size_t layer, int slots) const;
+    void observe(size_t layer, std::span<const int> ids, bool decode);
+    void save();
+    void report(std::ostream&, const Placement&) const;
+
+private:
+    const Pack& pack_;
+    uint64_t stamp_;
+    std::filesystem::path output_;
+    std::vector<uint64_t> prefill_, decode_;
+    bool loaded_{}, dirty_{};
+};
+
+} // namespace ergo

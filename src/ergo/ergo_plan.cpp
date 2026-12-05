@@ -1,0 +1,99 @@
+#include "ergo_pack.hpp"
+
+#include <numeric>
+
+namespace ergo {
+
+Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
+                uint64_t reserve, const std::vector<int>& fixed, int batch) {
+    const size_t n = p.layers.size(), g = budgets.size();
+    if (ctx <= 0 || ctx > p.max_context) throw std::runtime_error("context outside model limit");
+    if (batch < 1 || batch > max_batch) throw std::runtime_error("Ergo batch must be in [1,32]");
+    if (g == 0 || g > n) throw std::runtime_error("need 1..n_layers GPU budgets");
+    for (auto b : budgets) if (b <= reserve) throw std::runtime_error("GPU budget does not cover reserve");
+    std::vector<uint64_t> weights(n + 1), kv(n + 1), experts(n + 1);
+    for (size_t j = 0; j < n; ++j) {
+        weights[j+1] = weights[j] + p.layers[j].fixed_bytes;
+        kv[j+1] = kv[j] + p.layer_kv_bytes(j, ctx);
+        experts[j+1] = experts[j] + p.layers[j].expert_bytes * uint64_t(p.experts);
+    }
+    const auto segment = [&](size_t gpu, size_t a, size_t b) {
+        DevicePlan v;
+        v.begin = a; v.end = b;
+        v.budget = budgets[gpu] - reserve;
+        v.fixed = weights[b] - weights[a];
+        if (a == 0) v.fixed += p.embedding->bytes;
+        if (b == n) v.fixed += p.output_norm->bytes + p.output->bytes;
+        v.kv = kv[b] - kv[a];
+        for (size_t i = a; i < b; ++i) v.staging = std::max(v.staging, p.layers[i].expert_bytes);
+        if (batch > 1) {
+            // Activations, routers, per-expert results, and provisional K/V for each layer.
+            const uint64_t n = p.embd;
+            v.batch = sizeof(float)*batch*(3*n+p.experts+uint64_t(p.top_k)*(n+1)) +
+                      2*sizeof(uint16_t)*batch*uint64_t(p.kv_heads)*p.head_dim*(b-a);
+        }
+        return v;
+    };
+    std::vector<size_t> cut(g + 1, n);
+    cut[0] = 0;
+    if (!fixed.empty()) {
+        if (fixed.size() != g) throw std::runtime_error("one split count is required per GPU");
+        for (size_t i = 0; i < g; ++i) {
+            if (fixed[i] < 1 || size_t(fixed[i]) > n - cut[i]) throw std::runtime_error("invalid layer split");
+            cut[i+1] = cut[i] + size_t(fixed[i]);
+        }
+        if (cut[g] != n) throw std::runtime_error("layer split must sum to the layer count");
+    } else {
+        const double inf = std::numeric_limits<double>::infinity();
+        std::vector<std::vector<double>> score(g + 1, std::vector<double>(n + 1, inf));
+        std::vector<std::vector<size_t>> prev(g + 1, std::vector<size_t>(n + 1));
+        score[0][0] = 0;
+        for (size_t i = 0; i < g; ++i) {
+            for (size_t b = i + 1; b <= n - (g - i - 1); ++b) {
+                for (size_t a = i; a < b; ++a) {
+                    const auto v = segment(i, a, b);
+                    const auto minimum = v.fixed + v.kv + v.staging + v.batch;
+                    if (minimum > v.budget) continue;
+                    const double pressure = double(v.fixed + v.kv + v.batch + experts[b] - experts[a]) / double(v.budget);
+                    const double s = std::max(score[i][a], pressure);
+                    if (s < score[i+1][b]) {
+                        score[i+1][b] = s;
+                        prev[i+1][b] = a;
+                    }
+                }
+            }
+        }
+        if (score[g][n] == inf) throw std::runtime_error("no GPU split fits fixed weights, KV and expert staging");
+        for (size_t i = g; i > 0; --i) cut[i-1] = prev[i][cut[i]];
+    }
+
+    Placement out;
+    out.owner.resize(n);
+    out.residents.resize(n);
+    out.cold = p.routed_bytes;
+    for (size_t i = 0; i < g; ++i) {
+        auto v = segment(i, cut[i], cut[i+1]);
+        if (v.fixed + v.kv + v.staging + v.batch > v.budget)
+            throw std::runtime_error("fixed weights, KV and workspace exceed the budget for GPU " + std::to_string(i));
+        uint64_t left = v.budget - v.fixed - v.kv - v.staging - v.batch;
+        for (size_t j = v.begin; j < v.end; ++j) out.owner[j] = static_cast<int>(i);
+        // Distribute resident experts evenly until a measured profile can rank their value.
+        for (int pass = 0; pass < p.experts; ++pass) {
+            bool added = false;
+            for (size_t j = v.begin; j < v.end; ++j) {
+                const auto bytes = p.layers[j].expert_bytes;
+                if (bytes && bytes <= left) {
+                    left -= bytes;
+                    v.resident += bytes;
+                    out.cold -= bytes;
+                    ++out.residents[j];
+                    added = true;
+                }
+            }
+            if (!added) break;
+        }
+        out.devices.push_back(v);
+    }
+    return out;
+}
+} // namespace ergo

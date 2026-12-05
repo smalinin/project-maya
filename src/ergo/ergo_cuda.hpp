@@ -1,0 +1,41 @@
+#pragma once
+
+#include "ergo_draft.hpp"
+#include "ergo_profile.hpp"
+
+#include <iosfwd>
+#include <span>
+
+namespace ergo {
+
+struct ExpertStats {
+    uint64_t hit{}, staged{}, bytes{}, uploads{};
+};
+
+class Model {
+public:
+    Model(const Pack&, int context, uint64_t reserve, const std::vector<int>& split,
+          const DraftPack* draft = nullptr, int batch = 1, ExpertProfile* profile = nullptr);
+    ~Model();
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
+
+    void step(int token, int position, std::span<float> logits = {}, std::ostream* trace = nullptr);
+    // Evaluate a contiguous provisional block. An output span may hold only the final
+    // row (prefill), all rows (verification), or no rows. Commit one prefix before reuse.
+    void eval_batch(std::span<const int> tokens, int position, std::span<float> logits,
+                    bool all_logits, std::ostream* trace = nullptr);
+    void commit_batch(int prefix);
+    void set_expert_phase(bool decode);
+    std::vector<Proposal> propose(int anchor, int pos, int count, float min_confidence);
+    const Placement& placement() const;
+    ExpertStats stats() const;
+    void memory_report(std::ostream&) const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+std::vector<uint64_t> cuda_budgets();
+
+} // namespace ergo

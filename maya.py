@@ -943,7 +943,7 @@ LING_TOKENIZER_TOOLS = ("tools/strata_tokenizer.py", "tools/ling/chat_template.j
 LING_MANIFEST = ROOT / "tools" / "ling" / "download.json"
 LING_QUANTS = {k: Q.full_name("ling", k) for f, k, _, _ in Q.QUANTS if f == "ling"}   # "maya-s": "Ling-3.2-air-Maya-S" ...
 LING_LOCAL = LINGF.DEFAULT_QUANT                   # a GGUF of the user's own (--model-dir): no table entry
-FAMILIES = ("glm", "glm53", "deepseek", "minimax", "qwen", "hy4", "hy4_full", "ik2", "ik2_small", "step5", "ling")
+FAMILIES = ("glm", "glm53", "deepseek", "minimax", "qwen", "hy4", "hy4_full", "ik2", "ik2_small", "step5", "ergo", "ling")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf(?:_file)?$")
 
@@ -953,7 +953,7 @@ def exe_for_target(target: str) -> Path:
     fresh on every call since select_build_backend() reassigns EXE/DS4_EXE once the backend (cuda/hip) is known."""
     if target == "maya-glm-helper":                    # (GLM's AMD helper program for the two-GPU mode: mixed_builds)
         return BUILD / ("maya-glm-helper.exe" if WIN else "maya-glm-helper")
-    if target in ("maya-ling", "maya-step5"):
+    if target in ("maya-ling", "maya-step5", "maya-ergo"):
         return BUILD / (target + (".exe" if WIN else ""))
     return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, "maya-hy4": HY4_EXE, "maya-hy4-full": HY4_FULL_EXE, "maya-ik2": IK2_EXE}[target]
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
@@ -1876,7 +1876,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         fail("Project Maya runs on Linux and Windows (and on Apple Silicon: --backend metal)",
              "the engine needs an NVIDIA GPU and CUDA")
     min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
-              else QWEN_MIN_CC if family == "qwen" else 80 if family == "step5" else HY4_MIN_CC if hy4 else IK2_MIN_CC if ik2 else MIN_CC)
+              else QWEN_MIN_CC if family == "qwen" else 80 if family in ("step5", "ergo") else HY4_MIN_CC if hy4 else IK2_MIN_CC if ik2 else MIN_CC)
     if S.is_wsl():
         warn("this is WSL2, which Maya does not support: WSL2's driver pins only about 1 GB of "
              "RAM for the GPU, and Maya's RAM tier pins tens of GB. Use a native Linux install.")
@@ -2233,6 +2233,8 @@ def choose_family(a, prev: dict) -> str:
     if a.model:
         if a.model == "Step-5-Preview":
             return "step5"
+        if a.model == "Ergo":
+            return "ergo"
         if a.model == HY4_FULL:
             return "hy4_full"
         if a.model == IK2_SMALL:
@@ -2247,6 +2249,9 @@ def choose_family(a, prev: dict) -> str:
     if a.gguf_dir or a.draft or (metal and not a.model_dir):     # (Metal runs GLM only: no question)
         return "glm"
     if a.model_dir:                                    # (an EXL3 folder of GLM or MiniMax; else DeepSeek's files)
+        from ergo.setup_local import role as ergo_role
+        if any(ergo_role(p) == "model" for p in Path(a.model_dir).expanduser().glob("*.gguf")):
+            return "ergo"
         from step5.pack_gguf import role
         if any(role(p) == "model" for p in Path(a.model_dir).expanduser().glob("*.gguf")):
             return "step5"
@@ -2309,6 +2314,7 @@ def choose_family(a, prev: dict) -> str:
     rows.append((IK2, None, ik2_about() + " Add downloaded model accepts compatible Inkling-2-Mini GGUFs."))
     rows.append((IK2_SMALL, None, ik2_about(small=True) + " Add downloaded model accepts local GGUFs."))
     rows.append(("Step-5-Preview", None, "Local Step-5 GGUF on the native Maya CUDA runtime."))
+    rows.append(("Ergo", None, "Local Amazon Ergo GGUF on the native Maya CUDA runtime."))
     keys = FAMILIES[:-1]
     if default == "ling" or any(map(ling_published, LING_QUANTS)):
         rows.append((LING_SHOWN, None, ling_about()))
@@ -3404,7 +3410,7 @@ def compile_engine_metal(llama: Path, src: str, soft=False) -> dict | None:
     return meta
 
 
-ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-step5")
+ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-step5", "maya-ergo")
 
 
 def target_of_exe(exe) -> str | None:
@@ -4007,6 +4013,8 @@ def linked_model_type(path: Path) -> str | None:
     """Family from a model header/config only. No size or checksum is consulted."""
     if path.suffix.lower() in (".gguf", ".gguf_file"):
         arch = gguf_head(path)[0]
+        if arch == "ergo":
+            return "ergo"
         if arch == "step35":
             from step5.pack_gguf import role
             return "step5" if role(path) == "model" else None
@@ -4105,6 +4113,12 @@ def review_candidates(src: Path, family: str) -> dict[str, list[dict]]:
             shard = SHARD_RE.search(path.name)
             if (not shard or int(shard.group(1)) == 1) and gguf_head(path)[0] == "dflash":
                 role = "drafter"
+        if family == "ergo":
+            from ergo.setup_local import role as ergo_role
+            role = ergo_role(path)
+            if role:
+                found[role].append(review_candidate(path,role,files,family))
+            continue
         if family == "step5":
             from step5.pack_gguf import role as step5_role
             role = step5_role(path) if suffix == ".gguf" else None
@@ -4225,6 +4239,8 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
                 warn(f"broken symbolic link: {path.name} -> {path.resolve()}")
                 break
     chosen = {role: options[0] if options else None for role, options in found.items()}
+    if family == "ergo":  # Experimental draft must be selected explicitly.
+        chosen["drafter"] = None
     while True:
         model = chosen["model"]
         embedded = bool(model and family in ("hy4", "qwen") and embedded_mtp_file(
@@ -4250,8 +4266,11 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
             if model is None:
                 warn("select a model file before linking")
                 continue
-            if family == "step5":
-                from step5.setup_local import link
+            if family in ("step5", "ergo"):
+                if family == "ergo":
+                    from ergo.setup_local import link
+                else:
+                    from step5.setup_local import link
                 local = link(sys.modules[__name__], models, chosen)
                 if local is not None:
                     return local
@@ -6445,7 +6464,7 @@ def busy_gpus(cfg: dict) -> list:
 DISPLAY_MIB = 1536
 
 # Maya's engines as the GPU's process list names them (and the names they had before the rename)
-ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-step5", "maya-glm-helper", "strata", "strata-ds4")
+ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-step5", "maya-ergo", "maya-glm-helper", "strata", "strata-ds4")
 
 
 def maya_engines_on(cfg: dict) -> list:
@@ -7812,12 +7831,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     ds4 = config_family(cfg) == "deepseek"
     metal = cfg.get("backend") == "metal"
     ik2 = config_family(cfg) == "ik2"                  # (maya-ik2 reads its GGUF itself: --model, no pack)
-    ling = config_family(cfg) == "ling"                # (maya-ling too: --gguf, the file or its first shard)
+    own_gguf = config_family(cfg) in ("ling", "ergo")   # --gguf, the file or its first shard
     flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 else
-            "--gguf" if ling else "--pack")            # (maya-ds4 and maya-mm3: --pack)
+            "--gguf" if own_gguf else "--pack")            # (maya-ds4 and maya-mm3: --pack)
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling else "the pack"),
+                    (pack, "the model's GGUF file" if metal or ik2 or own_gguf else "the pack"),
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
@@ -8298,7 +8317,7 @@ def bench_exe(cfg: dict) -> Path:
     """Which engine binary a HIP config's --bench should relaunch - config_family(cfg)'s target, through the same
     exe_for_target every build step uses, so this can't drift out of sync with either."""
     return exe_for_target({"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4-full" if setup_family(cfg) == "hy4_full" else "maya-hy4",
-                           "ik2": "maya-ik2", "ling": "maya-ling", "step5": "maya-step5"}.get(config_family(cfg), "maya"))
+                           "ik2": "maya-ik2", "ling": "maya-ling", "step5": "maya-step5", "ergo": "maya-ergo"}.get(config_family(cfg), "maya"))
 
 
 
@@ -8769,6 +8788,9 @@ def _set_up(a, prev: dict) -> Path | None:
         return set_up_hy4(a, prev)
     if family == "hy4_full":
         return set_up_hy4_full(a, prev)
+    if family == "ergo":
+        from ergo.setup_local import setup as ergo_setup
+        return ergo_setup(sys.modules[__name__], a, prev)
     if family == "step5":
         from step5.setup_local import setup as step5_setup
         return step5_setup(sys.modules[__name__], a, prev)
@@ -14042,6 +14064,9 @@ def model_option(a) -> str | None:
     if getattr(a, "mm3_quant", None):
         a.mm3_quant = Q.MM3_QUANT_ALIASES.get(a.mm3_quant, a.mm3_quant)
     if not a.model:
+        return None
+    if a.model.casefold() == "ergo":
+        a.model = "Ergo"
         return None
     if a.model.casefold() in ("step5","step-5","step-5-preview"):
         a.model = "Step-5-Preview"
