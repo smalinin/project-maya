@@ -46,12 +46,12 @@ Benchmark it against `--draft-verify serial` and no drafter on your workload.
 
 ## Batched prefill
 
-`--prefill-batch 8` processes prompt tokens in groups of eight. Each routed
-expert needed by multiple rows of a layer is loaded from host memory once;
-its normalized results are still summed per token in the original route
-order. Use `1` for the serial reference (also the default), or select a
-group size up to 32. Existing Ergo setup profiles retain both explicit flags
-on reconfiguration. `--plan` reports the extra GPU workspace under `batch`.
+Setup uses `--prefill-batch 32` by default. Each routed expert needed by
+multiple rows in a microbatch is loaded from host memory once. Its normalized
+results are still summed per token in the original route order. The standalone
+engine defaults to `1`, the serial reference. Setup preserves an explicit
+batch size on reconfiguration. `--plan` reports the extra GPU workspace
+under `batch`.
 
 The engine reports cold expert references in `pp_staged`, actual uploads in
 `pp_uploads`, and uploaded MiB in `pp_expert_mib` after prefill. During a draft

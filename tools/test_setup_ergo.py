@@ -40,16 +40,23 @@ class ErgoSetup(unittest.TestCase):
             plan.assert_called_once()
             self.assertEqual(plan.call_args.args[0], [str(exe), *cfg["args"], "--plan"])
             self.assertEqual(cfg["args"].count("--expert-cache-slots"), 1)
+            self.assertEqual(cfg["args"].count("--prefill-batch"), 1)
             self.assertNotIn("--dspark", cfg["args"])
             return cfg["args"]
 
-    def test_new_config_uses_64_slots(self):
-        self.assertEqual(maya.flag_value(self.configure(), "--expert-cache-slots"), "64")
+    def test_setup_fills_in_defaults_for_new_and_legacy_profiles(self):
+        for old_args in (None, []):
+            with self.subTest(old_args=old_args):
+                args = self.configure(old_args)
+                self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "64")
+                self.assertEqual(maya.flag_value(args, "--prefill-batch"), "32")
 
-    def test_reconfiguration_adds_64_to_legacy_profile(self):
-        args = self.configure(["--prefill-batch", "8"])
-        self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "64")
-        self.assertEqual(maya.flag_value(args, "--prefill-batch"), "8")
+    def test_reconfiguration_preserves_explicit_prefill_batch(self):
+        for value in ("1", "8", "16"):
+            with self.subTest(value=value):
+                args = self.configure(["--prefill-batch", value])
+                self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "64")
+                self.assertEqual(maya.flag_value(args, "--prefill-batch"), value)
 
     def test_reconfiguration_preserves_explicit_cache_size(self):
         for value in ("0", "32", "128"):
