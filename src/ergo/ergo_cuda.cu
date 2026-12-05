@@ -112,8 +112,7 @@ __global__ void scores(float* dst, const float* q, const __half* k, int head_dim
     const float s = warp_sum(dist);
     if (!lane) dst[size_t(qh) * count + j] = s * rsqrtf(float(head_dim));
 }
-__global__ void softmax(float* dst, int count) {
-    float* row = dst + size_t(blockIdx.x) * count;
+__device__ __forceinline__ void softmax_row(float* row, int count) {
     float m = -CUDART_INF_F;
     for (int j = threadIdx.x; j < count; j += blockDim.x) m = fmaxf(m, row[j]);
     m = reduce256<true>(m);
@@ -125,6 +124,9 @@ __global__ void softmax(float* dst, int count) {
     }
     s = reduce256<false>(s);
     for (int j = threadIdx.x; j < count; j += blockDim.x) row[j] /= s;
+}
+__global__ void softmax(float* dst, int count) {
+    softmax_row(dst + size_t(blockIdx.x) * count,count);
 }
 template <bool Pending = false>
 __global__ void mix_values(float* dst, const float* attn, const __half* v, int width, int kv_heads,
@@ -141,6 +143,75 @@ __global__ void mix_values(float* dst, const float* attn, const __half* v, int w
     }
     dst[h*width + c] = sum;
 }
+
+// Borrow query tiling from Inkling 2, but retain the Ergo reference's F32
+// arithmetic. A warp reuses one F16 K cell across the queries in this tile.
+// Each query follows exactly the scalar loop and warp reduction of scores().
+__global__ void prefill_scores_group(float* dst, const float* q, const __half* k, const __half* pending,
+                                    int batch_start, int group_start, int rows, int heads,
+                                    int kv_heads, int dim) {
+    constexpr int G=prefill_attention_group;
+    const int h=blockIdx.y, kh=h/(heads/kv_heads), lane=threadIdx.x&31;
+    const int key=blockIdx.x*8+threadIdx.x/32, stride=group_start+rows;
+    if (key>=stride) return;
+    const auto* src=key>=batch_start ? pending : k;
+    const size_t slot=key>=batch_start ? key-batch_start : key;
+    const auto* row=src+(slot*kv_heads+kh)*dim;
+    const int first=max(0,key-group_start);
+    float sums[G]{};
+    for (int c=lane; c<dim; c+=32) {
+        const float k_value=__half2float(row[c]);
+        #pragma unroll
+        for (int r=0; r<G; ++r)
+            if (r>=first && r<rows) sums[r]+=q[(size_t(r)*heads+h)*dim+c]*k_value;
+    }
+    #pragma unroll
+    for (int r=0; r<G; ++r) if (r>=first && r<rows) {
+        const float v=warp_sum(sums[r]);
+        if (!lane) dst[(size_t(r)*heads+h)*stride+key]=v*rsqrtf(float(dim));
+    }
+}
+
+__global__ void prefill_softmax_group(float* scores, int group_start, int rows) {
+    const int head=blockIdx.x, r=blockIdx.y, stride=group_start+rows;
+    softmax_row(scores+(size_t(r)*gridDim.x+head)*stride,group_start+r+1);
+}
+
+__global__ void prefill_values_group(float* dst, const float* attn, const __half* v, const __half* pending,
+                                    int batch_start, int group_start, int rows, int heads,
+                                    int kv_heads, int dim) {
+    constexpr int G=prefill_attention_group;
+    const int h=blockIdx.y, kh=h/(heads/kv_heads), c=blockIdx.x*blockDim.x+threadIdx.x;
+    if (c>=dim) return;
+    const int stride=group_start+rows;
+    float sums[G]{};
+    for (int key=0; key<stride; ++key) {
+        const auto* src=key>=batch_start ? pending : v;
+        const size_t slot=key>=batch_start ? key-batch_start : key;
+        const float value=__half2float(src[(slot*kv_heads+kh)*dim+c]);
+        #pragma unroll
+        for (int r=0; r<G; ++r)
+            if (r<rows && key<=group_start+r) sums[r]+=attn[(size_t(r)*heads+h)*stride+key]*value;
+    }
+    #pragma unroll
+    for (int r=0; r<G; ++r)
+        if (r<rows) dst[(size_t(r)*heads+h)*dim+c]=sums[r];
+}
+
+void prefill_attention_grouped(const float* q, const __half* k, const __half* v,
+                               const __half* pending_k, const __half* pending_v, int begin, int count,
+                               int heads, int kv_heads, int dim, float* scores, float* out, cudaStream_t s) {
+    for (int i=0; i<count; i+=prefill_attention_group) {
+        const int rows=std::min(prefill_attention_group,count-i), pos=begin+i;
+        const size_t offset=size_t(i)*heads*dim;
+        prefill_scores_group<<<dim3((pos+rows+7)/8,heads),256,0,s>>>(scores,q+offset,k,pending_k,
+                                                                         begin,pos,rows,heads,kv_heads,dim);
+        prefill_softmax_group<<<dim3(heads,rows),256,0,s>>>(scores,pos,rows);
+        prefill_values_group<<<dim3((dim+127)/128,heads),128,0,s>>>(out+offset,scores,v,pending_v,
+                                                                       begin,pos,rows,heads,kv_heads,dim);
+    }
+}
+
 __global__ void sum_experts(float* dst, const float* results, const float* gains, int width, int top) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
@@ -293,6 +364,7 @@ struct Dev {
     std::vector<void*> allocations;
     float *state{}, *x{}, *qkv{}, *attn{}, *score{}, *branch{}, *hidden{}, *router{}, *sum{}, *tmp{}, *scale{}, *logits{};
     float *batch_state{}, *batch_x{}, *batch_branch{}, *batch_router{}, *batch_results{}, *batch_gains{};
+    float *prefill_q{}, *prefill_out{}, *prefill_scores{};
     int8_t* q8{};
     uint8_t* stage{};
     uint8_t *cached_weights{}, *prefill_weights{};
@@ -598,6 +670,7 @@ struct Model::Impl {
     std::vector<float> router_rows, gains;
     std::vector<int> experts, order;
     ExpertProfile* profile;
+    PrefillAttention prefill_attention;
     bool learning{}, decode{};
     std::vector<int> batch_routes;
     ExpertStats stat;
@@ -606,12 +679,14 @@ struct Model::Impl {
     std::vector<float> tap_rows, anchor_row;
 
     Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
-         int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots)
+         int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots,
+         PrefillAttention attention)
         : p(pack), ctx(context), batch(width_batch),
-          layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots)),
+          layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots,
+                       attention!=PrefillAttention::reference)),
           w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false), logits_router(size_t(p.experts)),
           probabilities(size_t(p.experts)), selected(size_t(p.experts)),
-          profile(expert_profile), learning(profile && profile->learning()) {
+          profile(expert_profile), prefill_attention(attention), learning(profile && profile->learning()) {
         const int q = p.heads * p.head_dim, kv = p.kv_heads * p.head_dim;
         const int wide = std::max({p.embd, p.dense_ff, p.expert_ff, p.shared_ff, q});
         if (batch > 1) {
@@ -625,8 +700,9 @@ struct Model::Impl {
         for (size_t i = 0; i < layout.devices.size(); ++i) {
             auto d = std::make_unique<Dev>(int(i));
             const auto& a = layout.devices[i];
-            int max_cap = std::min(p.window, ctx);
-            for (size_t l = a.begin; l < a.end; ++l) if (!p.layers[l].swa) max_cap = ctx;
+            bool global=false;
+            for (size_t l = a.begin; l < a.end; ++l) global |= !p.layers[l].swa;
+            const int max_cap=global ? ctx : std::min(p.window,ctx);
             d->state = d->alloc<float>(size_t(p.embd));
             d->x = d->alloc<float>(size_t(p.embd));
             d->qkv = d->alloc<float>(size_t(q + 2 * kv));
@@ -645,6 +721,11 @@ struct Model::Impl {
                 d->batch_router = d->alloc<float>(router_rows.size());
                 d->batch_results = d->alloc<float>(rows*p.top_k);
                 d->batch_gains = d->alloc<float>(gains.size());
+                if (global && attention!=PrefillAttention::reference) {
+                    d->prefill_q = d->alloc<float>(size_t(batch)*q);
+                    d->prefill_out = d->alloc<float>(size_t(batch)*q);
+                    d->prefill_scores = d->alloc<float>(prefill_attention_scores(batch,p.heads,ctx));
+                }
             }
             int quant_width = wide;
             if (draft_pack && i+1 == layout.devices.size())
@@ -777,36 +858,53 @@ struct Model::Impl {
     }
 
     template <bool Pending>
-    void layer_prefix(Dev& d, size_t l, int pos, float* state, float* x, float* branch, float* router,
-                      std::ostream* trace, int begin = 0) {
+    void layer_qkv(Dev& d, size_t l, int pos, const float* state, float* x,
+                   std::ostream* trace, int begin, float* batch_q = nullptr) {
         const int n = p.embd, qn = p.heads * p.head_dim, kv = p.kv_heads * p.head_dim;
         const auto& t = p.layers[l];
         const auto& z = w[l];
         const auto s = d.stream;
         float* q = d.qkv; float* k = q + qn; float* v = k + kv;
+        float* norm_q = batch_q ? batch_q : q;
         rms<<<1,256,0,s>>>(x,state,f32(z.an),n,p.epsilon,nullptr,nullptr,1,false);
         if (t.qkv) mv(d,*t.qkv,z.qkv,x,q);
         else { mv(d,*t.q,z.q,x,q); mv(d,*t.k,z.k,x,k); mv(d,*t.v,z.v,x,v); }
-        rms<<<p.heads,256,0,s>>>(q,q,f32(z.qn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
+        rms<<<p.heads,256,0,s>>>(norm_q,q,f32(z.qn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
         rms<<<p.kv_heads,256,0,s>>>(k,k,f32(z.kn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
         if (t.swa) {
-            rope<<<p.heads,128,0,s>>>(q,p.head_dim,p.rope_dim,pos,p.rope_base);
+            rope<<<p.heads,128,0,s>>>(norm_q,p.head_dim,p.rope_dim,pos,p.rope_base);
             rope<<<p.kv_heads,128,0,s>>>(k,p.head_dim,p.rope_dim,pos,p.rope_base);
         }
         if (trace) {
-            trace_row(d,*trace,pos,l,"q",q,qn);
+            trace_row(d,*trace,pos,l,"q",norm_q,qn);
             trace_row(d,*trace,pos,l,"k",k,kv);
         }
         kv_write<<<(kv+255)/256,256,0,s>>>(Pending ? z.batch_keys : z.keys,Pending ? z.batch_vals : z.vals,
                                            k,v,kv,Pending ? pos-begin : pos%z.cap);
+    }
+
+    template <bool Pending>
+    void layer_prefix(Dev& d, size_t l, int pos, float* state, float* x, float* branch, float* router,
+                      std::ostream* trace, int begin = 0) {
+        layer_qkv<Pending>(d,l,pos,state,x,trace,begin);
+        const auto& z = w[l];
+        const auto s = d.stream;
         const int count = std::min(pos + 1, z.cap), start = pos + 1 - count;
         const int ratio = p.heads / p.kv_heads;
-        scores<Pending><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,q,z.keys,p.head_dim,p.kv_heads,
+        scores<Pending><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,d.qkv,z.keys,p.head_dim,p.kv_heads,
                                                             ratio,z.cap,start,count,z.batch_keys,begin);
         softmax<<<p.heads,256,0,s>>>(d.score,count);
         mix_values<Pending><<<dim3((p.head_dim+127)/128,p.heads),128,0,s>>>(d.attn,d.score,z.vals,p.head_dim,p.kv_heads,
                                                                         ratio,z.cap,start,count,z.batch_vals,begin);
-        mv(d,*t.attn_out,z.ao,d.attn,branch);
+        layer_tail(d,l,d.attn,state,x,branch,router);
+    }
+
+    void layer_tail(Dev& d, size_t l, const float* attn, float* state, float* x, float* branch, float* router) {
+        const auto& t = p.layers[l];
+        const auto& z = w[l];
+        const auto s = d.stream;
+        const int n = p.embd;
+        mv(d,*t.attn_out,z.ao,attn,branch);
         rms<<<1,256,0,s>>>(state,branch,f32(z.ap),n,p.epsilon,state,f32(z.ar),1,false);
         rms<<<1,256,0,s>>>(x,state,f32(z.fn),n,p.epsilon,nullptr,nullptr,1,false);
         const int ff = int(t.up->info->shape[1]);
@@ -931,6 +1029,8 @@ struct Model::Impl {
         const auto& z = w[l];
         const auto s = d.stream;
         const size_t n = p.embd;
+        const bool batched = !decode && !t.swa && prefill_attention == PrefillAttention::batched;
+        const size_t qwidth = size_t(p.heads)*p.head_dim;
         for (int j = 0; j < count; ++j) {
             const size_t off = size_t(j)*n;
             auto* state = d.batch_state+off;
@@ -939,8 +1039,18 @@ struct Model::Impl {
                 ck(cudaMemcpyAsync(tap_rows.data()+tap,state,n*sizeof(float),cudaMemcpyDeviceToHost,s),
                    "capture batch Ergo DSpark layer input");
             }
-            layer_prefix<true>(d,l,pos+j,state,d.batch_x+off,d.batch_branch+off,
-                               t.router ? d.batch_router+size_t(j)*p.experts : nullptr,trace,pos);
+            if (batched) layer_qkv<true>(d,l,pos+j,state,d.batch_x+off,trace,pos,d.prefill_q+size_t(j)*qwidth);
+            else layer_prefix<true>(d,l,pos+j,state,d.batch_x+off,d.batch_branch+off,
+                                    t.router ? d.batch_router+size_t(j)*p.experts : nullptr,trace,pos);
+        }
+        if (batched) {
+            prefill_attention_grouped(d.prefill_q,z.keys,z.vals,z.batch_keys,z.batch_vals,pos,count,
+                                      p.heads,p.kv_heads,p.head_dim,d.prefill_scores,d.prefill_out,s);
+            for (int j = 0; j < count; ++j) {
+                const size_t off=size_t(j)*n;
+                layer_tail(d,l,d.prefill_out+size_t(j)*qwidth,d.batch_state+off,d.batch_x+off,d.batch_branch+off,
+                           t.router ? d.batch_router+size_t(j)*p.experts : nullptr);
+            }
         }
         if (t.router) {
             ck(cudaMemcpyAsync(router_rows.data(),d.batch_router,size_t(count)*p.experts*sizeof(float),
@@ -1135,8 +1245,8 @@ struct Model::Impl {
 };
 
 Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
-             ExpertProfile* profile, int cache_slots, int prefill_cache_slots)
-    : impl_(std::make_unique<Impl>(p, ctx, reserve, s, draft, batch, profile,cache_slots,prefill_cache_slots)) {}
+             ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention)
+    : impl_(std::make_unique<Impl>(p, ctx, reserve, s, draft, batch, profile,cache_slots,prefill_cache_slots,attention)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
 void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {
@@ -1144,6 +1254,7 @@ void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logit
 }
 void Model::commit_batch(int prefix) { impl_->commit_batch(prefix); }
 void Model::set_expert_phase(bool decode) { impl_->decode = decode; }
+void Model::set_prefill_attention(PrefillAttention mode) { impl_->prefill_attention = mode; }
 std::vector<Proposal> Model::propose(int token, int pos, int count, float min_confidence) {
     return impl_->propose(token,pos,count,min_confidence);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ergo_draft.hpp"
+#include "ergo_prefill_attention.hpp"
 #include "ergo_profile.hpp"
 
 #include <iosfwd>
@@ -16,7 +17,8 @@ class Model {
 public:
     Model(const Pack&, int context, uint64_t reserve, const std::vector<int>& split,
           const DraftPack* draft = nullptr, int batch = 1, ExpertProfile* profile = nullptr,
-          int cache_slots = 0, int prefill_cache_slots = 0);
+          int cache_slots = 0, int prefill_cache_slots = 0,
+          PrefillAttention attention = PrefillAttention::reference);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
@@ -28,6 +30,7 @@ public:
                     bool all_logits, std::ostream* trace = nullptr);
     void commit_batch(int prefix);
     void set_expert_phase(bool decode);
+    void set_prefill_attention(PrefillAttention mode);
     std::vector<Proposal> propose(int anchor, int pos, int count, float min_confidence);
     const Placement& placement() const;
     ExpertStats stats() const;

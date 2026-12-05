@@ -30,6 +30,7 @@ struct Request {
     int length{}, top_k{}, penalty_n{}, think_budget{-1}, think_end{-1};
     double temperature{}, top_p{1}, min_p{}, repeat{1}, freq{}, present{};
     std::optional<uint64_t> seed;
+    std::optional<PrefillAttention> attention;
     std::vector<int> tokens;
 
     static Request parse(const std::string& line, int vocab, int context) {
@@ -72,6 +73,7 @@ struct Request {
             else if (key == "penalty_present") r.present = real();
             else if (key == "think_budget") r.think_budget = integer<int>(v);
             else if (key == "think_end") r.think_end = integer<int>(v);
+            else if (key == "prefill_attention") r.attention = parse_prefill_attention(v);
         }
         if (r.tokens.empty() || r.length < 0 || r.length > context - int(r.tokens.size()))
             throw std::runtime_error("empty Ergo prompt or prompt plus generation exceeds context");
@@ -92,11 +94,20 @@ struct Session {
     int draft_max, prefill_batch;
     bool batch_verify;
     float min_confidence;
+    PrefillAttention attention_default, attention_active;
     std::vector<int> history;
     std::vector<float> logits;
 
     void run(const std::string& line, const std::atomic<bool>& cancel) {
         const auto r = Request::parse(line,pack.vocab,context);
+        const auto attention = r.attention.value_or(attention_default);
+        if (attention!=PrefillAttention::reference && attention_default==PrefillAttention::reference)
+            throw std::runtime_error("batched prefill attention needs workspace reserved at launch");
+        if (attention!=attention_active) {
+            history.clear();
+            attention_active=attention;
+            model.set_prefill_attention(attention);
+        }
         // Rewinding a ring cache can expose overwritten rows. Keep only a prefix which is
         // still the entire materialized state. Otherwise rebuild from the input.
         size_t reuse = history.size();
@@ -283,7 +294,8 @@ struct Session {
 
 int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace_path,
           std::string_view logits_path, const DraftPack* draft, int draft_max, float min_confidence,
-          int prefill_batch, bool batch_verify, ExpertProfile* profile, int cache_slots, int prefill_cache_slots) {
+          int prefill_batch, bool batch_verify, ExpertProfile* profile, int cache_slots, int prefill_cache_slots,
+          PrefillAttention attention) {
     std::ofstream trace, logits_out;
     if (!trace_path.empty()) {
         trace.open(std::string(trace_path));
@@ -295,9 +307,10 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
         if (!logits_out) throw std::runtime_error("cannot open Ergo logits output");
     }
     Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),
-                profile,cache_slots,prefill_cache_slots);
+                profile,cache_slots,prefill_cache_slots,attention);
     Session session{p,model,profile,context,trace.is_open() ? &trace : nullptr,logits_out.is_open() ? &logits_out : nullptr,
-                    draft ? draft_max : 0,prefill_batch,batch_verify,min_confidence,{},std::vector<float>(size_t(p.vocab))};
+                    draft ? draft_max : 0,prefill_batch,batch_verify,min_confidence,attention,attention,
+                    {},std::vector<float>(size_t(p.vocab))};
     const auto& placement = model.placement();
     std::cout << "INFO engine_kind=ergo kv=f16 drafting=" << (draft ? "dspark" : "off")
               << " dspark=" << int(draft != nullptr) << " experts=" << p.experts
@@ -306,6 +319,7 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
               << " expert_profile=" << (profile && profile->loaded() ? "loaded" : "off")
               << " expert_learning=" << int(profile && profile->learning())
               << " expert_cache_slots=" << cache_slots << " prefill_cache_slots=" << prefill_cache_slots;
+    std::cout << " prefill_attention=" << prefill_attention_name(attention);
     if (draft) std::cout << " draft_gpu=" << placement.devices.size()-1 << " draft_verify=" << (batch_verify ? "batch" : "serial");
     std::cout << '\n';
     model.memory_report(std::cout);

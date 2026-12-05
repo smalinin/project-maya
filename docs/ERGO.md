@@ -53,6 +53,17 @@ engine defaults to `1`, the serial reference. Setup preserves an explicit
 batch size on reconfiguration. `--plan` reports the extra GPU workspace
 under `batch`.
 
+`--prefill-attention batched` is an experimental path for the global
+layers with head dimension 128. It shares F16 K/V reads across up to four
+queries while retaining the reference per-query reduction order and F32
+arithmetic. SWA, single-token decode and speculative verification keep
+their current paths. The default is `reference`. `--plan` includes the
+additional workspace, and setup preserves an explicit mode.
+
+With the workspace provisioned at launch, native `GEN` requests can select
+`prefill_attention=reference|batched` at the same placement. A mode change
+rebuilds the prompt prefix.
+
 The engine reports cold expert references in `pp_staged`, actual uploads in
 `pp_uploads`, and uploaded MiB in `pp_expert_mib` after prefill. During a draft
 batch, tentative SWA and global K/V stay in separate buffers. `--trace` also

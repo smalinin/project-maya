@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 
-def fixture(parts, *, bad=None, constant_output=None):
+def fixture(parts, *, bad=None, constant_output=None, head_dim=4):
     rng = random.Random(871901)
     width, hidden, expert_n, vocab = 8, 12, 4, 8
     tensor_maps = [{}, {}]
@@ -28,9 +28,9 @@ def fixture(parts, *, bad=None, constant_output=None):
                      "post_ffw_norm","ffn_resid_scale"):
             weight(p+name+".weight",[width],constant=1)
         for name in ("attn_q_norm","attn_k_norm"):
-            weight(p+name+".weight",[4],constant=1)
-        weight(p+"attn_qkv.weight",[width,16])
-        weight(p+"attn_output.weight",[8,width])
+            weight(p+name+".weight",[head_dim],constant=1)
+        weight(p+"attn_qkv.weight",[width,4*head_dim])
+        weight(p+"attn_output.weight",[2*head_dim,width])
         if layer == 0:
             weight(p+"ffn_up.weight",[width,hidden])
             weight(p+"ffn_down.weight",[hidden,width])
@@ -65,8 +65,8 @@ def fixture(parts, *, bad=None, constant_output=None):
         return text(key)+struct.pack("<I",type_)+payload
 
     vals = {"block_count":2,"context_length":64,"embedding_length":width,"feed_forward_length":hidden,
-            "attention.head_count":2,"attention.head_count_kv":1,"attention.key_length":4,
-            "attention.value_length":4,"attention.sliding_window":3,"leading_dense_block_count":1,
+            "attention.head_count":2,"attention.head_count_kv":1,"attention.key_length":head_dim,
+            "attention.value_length":head_dim,"attention.sliding_window":3,"leading_dense_block_count":1,
             "expert_count":expert_n,"expert_used_count":2,"expert_gating_func":2,
             "expert_shared_count":1,"expert_feed_forward_length":hidden,"expert_shared_feed_forward_length":hidden}
     for i, (part, tensors) in enumerate(zip(parts,tensor_maps)):
@@ -259,6 +259,10 @@ def main():
             assert r.returncode and "--prefill-batch" in r.stderr,r
         r = run("--check","--draft-verify","unknown")
         assert r.returncode and "--draft-verify" in r.stderr,r
+        r = run("--check","--prefill-attention","unknown")
+        assert r.returncode and "--prefill-attention" in r.stderr,r
+        r = run("--check","--prefill-batch","4","--prefill-attention","batched")
+        assert r.returncode and "128-wide heads" in r.stderr,r
         r = run("--check","--expert-cache-slots","129")
         assert r.returncode and "--expert-cache-slots" in r.stderr,r
         r = run("--check","--prefill-batch","8","--expert-cache-slots","32","--prefill-expert-cache-slots","33")
@@ -399,6 +403,17 @@ def main():
                 assert ((k==n) if kind=="accept" else (k==1) if kind=="reject" else (1<k<n)),(kind,verifies)
                 counts = learned.read_bytes().split()[4:]
                 assert sum(map(int,counts[:8]))==16 and sum(map(int,counts[8:]))==12,(kind,counts)
+
+            fixture(parts,head_dim=128)
+            modes = ("reference","batched","batched","reference","reference")
+            b = run("--serve","--max-context","16","--prefill-batch","4","--prefill-attention","batched",
+                    "--logits-out",str(bin_logits),
+                    input="".join(f"GEN 0 {ids} prefill_attention={mode}\n" for mode in modes),**args_gpu)
+            assert b.returncode == 0 and "ERR " not in b.stdout,b
+            assert [int(r.split()[8]) for r in b.stdout.splitlines() if r.startswith("DONE ")] == [0,0,8,0,8],b
+            outputs = list(struct.iter_unpack("<8f",bin_logits.read_bytes()))
+            assert len(outputs)==5 and outputs[0]==outputs[-1] and outputs[1]==outputs[2],outputs
+            assert all(row==outputs[0] and all(map(math.isfinite,row)) for row in outputs),outputs
     print("Ergo GGUF check, planner" + (" and two-GPU CUDA serve" if args.gpu else "") + " passed")
 
 

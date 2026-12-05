@@ -134,7 +134,7 @@ def setup(api, a, prev):
                "--expert-cache-slots","64","--prefill-batch","32"]
     api.keep_args(args,command,("--reserve-mib","--layer-split","--prefill-batch","--draft-verify",
                                 "--draft-max","--draft-min-confidence","--expert-profile","--expert-profile-save",
-                                "--expert-cache-slots","--prefill-expert-cache-slots"))
+                                "--expert-cache-slots","--prefill-expert-cache-slots","--prefill-attention"))
     if active_draft:
         command += ["--dspark",str(drafter)]
     if getattr(a,"vram_reserve_mib",None) is not None:

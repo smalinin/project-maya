@@ -1,5 +1,6 @@
 #include "ergo_draft.hpp"
 #include "ergo_expert_cache.hpp"
+#include "ergo_prefill_attention.hpp"
 #include "ergo_profile.hpp"
 
 #include <charconv>
@@ -11,7 +12,7 @@ namespace ergo {
 #ifdef MAYA_ERGO_CUDA
 int serve(const Pack&, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace, std::string_view logits_out,
           const DraftPack* draft, int draft_max, float min_confidence, int prefill_batch, bool batch_verify,
-          ExpertProfile* profile, int cache_slots, int prefill_cache_slots);
+          ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention);
 std::vector<uint64_t> cuda_budgets();
 #endif
 namespace {
@@ -52,6 +53,7 @@ int main(int argc, char** argv) {
         uint64_t reserve = 1024 * MiB;
         std::filesystem::path model, drafter, profile_in, profile_out;
         int draft_max = 3, prefill_batch = 1, cache_slots = 0, prefill_cache_slots = 0;
+        PrefillAttention attention=PrefillAttention::reference;
         bool batch_verify = false;
         float min_confidence = 0.f;
         std::vector<uint64_t> budgets;
@@ -70,6 +72,7 @@ int main(int argc, char** argv) {
                              "  --reserve-mib <MiB>               per-GPU workspace/driver reserve (default 1024)\n"
                              "  --layer-split <auto|list>         contiguous layer counts\n"
                              "  --prefill-batch <1..32>           group expert uploads across prompt tokens (default 1)\n"
+                             "  --prefill-attention <reference|batched>  global attention (default reference)\n"
                              "  --expert-profile <file>          preload experts from a saved profile\n"
                              "  --expert-profile-save <file>     resume and save expert counts after each request\n"
                              "  --expert-cache-slots <0..128>    total dynamic slots per GPU from the existing weight budget\n"
@@ -92,6 +95,7 @@ int main(int argc, char** argv) {
             else if (a == "--trace") trace = arg();
             else if (a == "--logits-out") logits_out = arg();
             else if (a == "--prefill-batch") prefill_batch = int_option(arg());
+            else if (a == "--prefill-attention") attention = parse_prefill_attention(arg());
             else if (a == "--expert-profile") profile_in = arg();
             else if (a == "--expert-profile-save") profile_out = arg();
             else if (a == "--expert-cache-slots") cache_slots = int_option(arg());
@@ -125,6 +129,8 @@ int main(int argc, char** argv) {
         if (prefill_cache_slots && prefill_batch < 2)
             throw std::runtime_error("--prefill-expert-cache-slots requires --prefill-batch of at least 2");
         Pack p(model);
+        if (attention!=PrefillAttention::reference && (prefill_batch<2 || p.head_dim!=prefill_attention_head_dim))
+            throw std::runtime_error("batched --prefill-attention needs a prompt batch of at least two and 128-wide heads");
         auto profile = (profile_in.empty() && profile_out.empty()) ? nullptr :
             std::make_unique<ExpertProfile>(p,profile_in,profile_out);
         const auto draft = drafter.empty() ? nullptr : std::make_unique<DraftPack>(p,drafter);
@@ -134,7 +140,7 @@ int main(int argc, char** argv) {
         if (server) {
 #ifdef MAYA_ERGO_CUDA
             return serve(p,context,reserve,split,trace,logits_out,draft.get(),draft_max,min_confidence,prefill_batch,
-                         batch_verify,profile.get(),cache_slots,prefill_cache_slots);
+                         batch_verify,profile.get(),cache_slots,prefill_cache_slots,attention);
 #else
             throw std::runtime_error("serve requires the CUDA build of maya-ergo");
 #endif
@@ -144,7 +150,8 @@ int main(int argc, char** argv) {
             if (budgets.empty()) budgets = cuda_budgets();
 #endif
             const auto fit = place(p,context,budgets_for_draft(budgets,draft.get(),context),reserve,split,
-                                   std::max(prefill_batch,batch_verify ? draft_max+1 : 1),cache_slots);
+                                   std::max(prefill_batch,batch_verify ? draft_max+1 : 1),cache_slots,
+                                   attention!=PrefillAttention::reference);
             std::cout << std::fixed << std::setprecision(1);
             for (size_t i = 0; i < fit.devices.size(); ++i) {
                 const auto& d = fit.devices[i];
