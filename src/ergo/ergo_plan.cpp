@@ -1,13 +1,15 @@
 #include "ergo_pack.hpp"
 #include "ergo_expert_cache.hpp"
 #include "ergo_prefill_attention.hpp"
+#include "ergo_prefill_experts.hpp"
 
 #include <numeric>
 
 namespace ergo {
 
 Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
-                uint64_t reserve, const std::vector<int>& fixed, int batch, int cache_slots, bool prefill_attention) {
+                uint64_t reserve, const std::vector<int>& fixed, int batch, int cache_slots, bool prefill_attention,
+                bool grouped_experts) {
     const size_t n = p.layers.size(), g = budgets.size();
     if (ctx <= 0 || ctx > p.max_context) throw std::runtime_error("context outside model limit");
     if (batch < 1 || batch > max_batch) throw std::runtime_error("Ergo batch must be in [1,32]");
@@ -16,12 +18,13 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
     if (g == 0 || g > n) throw std::runtime_error("need 1..n_layers GPU budgets");
     for (auto b : budgets) if (b <= reserve) throw std::runtime_error("GPU budget does not cover reserve");
     std::vector<uint64_t> weights(n + 1), kv(n + 1), experts(n + 1);
-    std::vector<int> global(n + 1);
+    std::vector<int> global(n + 1), grouped(n + 1);
     for (size_t j = 0; j < n; ++j) {
         weights[j+1] = weights[j] + p.layers[j].fixed_bytes;
         kv[j+1] = kv[j] + p.layer_kv_bytes(j, ctx);
         experts[j+1] = experts[j] + p.layers[j].expert_bytes * uint64_t(p.experts);
         global[j+1] = global[j] + int(!p.layers[j].swa);
+        grouped[j+1] = grouped[j] + int(grouped_experts && grouped_experts_supported(p.layers[j]));
     }
     const auto segment = [&](size_t gpu, size_t a, size_t b) {
         DevicePlan v;
@@ -37,6 +40,10 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
             const uint64_t n = p.embd;
             v.batch = sizeof(float)*batch*(3*n+p.experts+uint64_t(p.top_k)*(n+1)) +
                       2*sizeof(uint16_t)*batch*uint64_t(p.kv_heads)*p.head_dim*(b-a);
+            if (grouped[a]!=grouped[b]) {
+                v.prefill_expert_rows = std::min(prefill_expert_tile,batch);
+                v.batch += prefill_expert_workspace(p,batch,v.prefill_expert_rows);
+            }
             if (prefill_attention && global[a]!=global[b])
                 v.batch += sizeof(float)*(2*uint64_t(batch)*p.heads*p.head_dim+
                                            prefill_attention_scores(batch,p.heads,ctx));

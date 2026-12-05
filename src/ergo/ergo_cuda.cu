@@ -53,16 +53,13 @@ __device__ float reduce256(float x) {
     return result;
 }
 
-// Out and input may alias. Optional residual, accumulation, and per-head shared weights.
-__global__ void rms(float* out, const float* in, const float* w, int width, float eps,
-                    const float* residual, const float* scale, float gain, bool accumulate) {
-    const int row = blockIdx.x;
-    const float* data = in + size_t(row) * width;
+__device__ __forceinline__ void rms_row(float* out, const float* data, const float* w, int width, float eps,
+                                        const float* residual, const float* scale, float gain, bool accumulate) {
     float s = 0;
     for (int i = threadIdx.x; i < width; i += blockDim.x) s += data[i] * data[i];
     const float inv = rsqrtf(reduce256<false>(s) / float(width) + eps);
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        float& dst = out[size_t(row) * width + i];
+        float& dst = out[i];
         const float base = data[i] * inv * w[i];
         if (accumulate) dst = fmaf(base,gain,dst);
         else {
@@ -71,6 +68,16 @@ __global__ void rms(float* out, const float* in, const float* w, int width, floa
             dst = y;
         }
     }
+}
+// Out and input may alias. Optional residual, accumulation, and per-head shared weights.
+__global__ void rms(float* out, const float* in, const float* w, int width, float eps,
+                    const float* residual, const float* scale, float gain, bool accumulate) {
+    const size_t off = size_t(blockIdx.x)*width;
+    rms_row(out+off,in+off,w,width,eps,residual,scale,gain,accumulate);
+}
+__global__ void rms_expert_tile(float* out, const float* in, const float* w, const int* order, int width, float eps) {
+    const int row = blockIdx.x;
+    rms_row(out+size_t(order[row])*width,in+size_t(row)*width,w,width,eps,nullptr,nullptr,1,false);
 }
 __global__ void rope(float* qk, int width, int rot, int pos, float base, bool neox = false) {
     float* row = qk + size_t(blockIdx.x) * width;
@@ -224,14 +231,22 @@ __global__ void sum_experts(float* dst, const float* results, const float* gains
         sum = fmaf(results[(row+j)*width+i],gains[row+j],sum);
     dst[size_t(blockIdx.y)*width+i] = sum;
 }
-__global__ void quantize(const float* x, int8_t* q, float* scale) {
-    const int b = blockIdx.x, i = threadIdx.x;
-    const float f = x[b*32+i];
+__device__ __forceinline__ void quantize_block(float f, int8_t* q, float* scale, int b, int i) {
     float a = fabsf(f);
     for (int j = 16; j; j >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, j));
     const float s = a / 127.f;
     if (i == 0) scale[b] = s;
     q[b*32+i] = s == 0.f ? 0 : int8_t(__float2int_rn(f / s));
+}
+__global__ void quantize(const float* x, int8_t* q, float* scale) {
+    const int b = blockIdx.x, i = threadIdx.x;
+    quantize_block(x[b*32+i],q,scale,b,i);
+}
+__global__ void quantize_expert_tile(const float* x, int8_t* q, float* scale, int width,
+                                    const int* order, int top) {
+    const int row = blockIdx.y, b = blockIdx.x, i = threadIdx.x;
+    const int source = order ? order[row]/top : row;
+    quantize_block(x[size_t(source)*width+b*32+i],q,scale,row*(width/32)+b,i);
 }
 template <typename T>
 __global__ void convert_mv(const T* w, const float* x, float* out, int k, int nr) {
@@ -403,6 +418,10 @@ struct Dev {
     float *state{}, *x{}, *qkv{}, *attn{}, *score{}, *branch{}, *hidden{}, *router{}, *sum{}, *tmp{}, *scale{}, *logits{};
     float *batch_state{}, *batch_x{}, *batch_branch{}, *batch_router{}, *batch_results{}, *batch_gains{};
     float *prefill_q{}, *prefill_out{}, *prefill_scores{};
+    float *group_hidden{}, *group_down{}, *group_scale{};
+    int8_t* group_q8{};
+    int* batch_order{};
+    int group_rows{};
     int8_t* q8{};
     uint8_t* stage{};
     uint8_t *cached_weights{}, *prefill_weights{};
@@ -710,6 +729,7 @@ struct Model::Impl {
     bool pipeline{};
     ExpertProfile* profile;
     PrefillAttention prefill_attention;
+    PrefillExperts prefill_experts;
     bool learning{}, decode{};
     std::vector<int> batch_routes;
     std::unique_ptr<DraftCuda> draft;
@@ -718,12 +738,13 @@ struct Model::Impl {
 
     Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
          int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots,
-         PrefillAttention attention, bool provision_pipeline)
+         PrefillAttention attention, bool provision_pipeline, PrefillExperts expert_mode)
         : p(pack), ctx(context), batch(width_batch),
           layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots,
-                       attention!=PrefillAttention::reference)),
+                       attention!=PrefillAttention::reference,expert_mode==PrefillExperts::grouped)),
           w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false),
-          profile(expert_profile), prefill_attention(attention), learning(profile && profile->learning()) {
+          profile(expert_profile), prefill_attention(attention), prefill_experts(expert_mode),
+          learning(profile && profile->learning()) {
         const int q = p.heads * p.head_dim, kv = p.kv_heads * p.head_dim;
         const int wide = std::max({p.embd, p.dense_ff, p.expert_ff, p.shared_ff, q});
         if (batch > 1 && learning) batch_routes.resize(w.size()*batch*p.top_k);
@@ -759,6 +780,15 @@ struct Model::Impl {
                 d->batch_router = d->alloc<float>(d->router_rows.size());
                 d->batch_results = d->alloc<float>(rows*p.top_k);
                 d->batch_gains = d->alloc<float>(d->gains.size());
+                d->group_rows = a.prefill_expert_rows;
+                if (d->group_rows) {
+                    const size_t nr = d->group_rows, quant = prefill_expert_quant_width(p);
+                    d->batch_order = d->alloc<int>(d->order.size());
+                    d->group_q8 = d->alloc<int8_t>(nr*quant);
+                    d->group_scale = d->alloc<float>(nr*(quant/32));
+                    d->group_hidden = d->alloc<float>(nr*p.expert_ff);
+                    d->group_down = d->alloc<float>(nr*p.embd);
+                }
                 if (global && attention!=PrefillAttention::reference) {
                     d->prefill_q = d->alloc<float>(size_t(batch)*q);
                     d->prefill_out = d->alloc<float>(size_t(batch)*q);
@@ -1057,6 +1087,26 @@ struct Model::Impl {
         mv(d,*t.down_exps,q+t.up_exps->expert_bytes(),d.hidden,d.tmp);
     }
 
+    void expert_mlp_group(Dev& d, const Layer& t, const uint8_t* q, const float* norm,
+                          const int* order, int count) {
+        static_assert(iq2_s_type==iq::kIQ2_S);
+        const int nx = p.embd, nh = p.expert_ff;
+        const auto s = d.stream;
+        quantize_expert_tile<<<dim3(nx/32,count),32,0,s>>>(d.batch_x,d.group_q8,d.group_scale,nx,order,p.top_k);
+        const iq::MvJob up{q,size_t(t.up_exps->row_bytes),iq::kIQ2_S,nx,nh,count,
+                           d.group_q8,d.group_scale,d.group_hidden,size_t(nh)};
+        if (!iq::mv(&up,1,s)) throw std::runtime_error("unsupported grouped Ergo up projection");
+        relu_sq<<<(count*nh+255)/256,256,0,s>>>(d.group_hidden,count*nh);
+        quantize_expert_tile<<<dim3(nh/32,count),32,0,s>>>(d.group_hidden,d.group_q8,d.group_scale,nh,nullptr,1);
+        const iq::MvJob down{q+t.up_exps->expert_bytes(),size_t(t.down_exps->row_bytes),iq::kIQ2_S,nh,nx,count,
+                             d.group_q8,d.group_scale,d.group_down,size_t(nx)};
+        if (!iq::mv(&down,1,s)) throw std::runtime_error("unsupported grouped Ergo down projection");
+        // Apply the original row RMS and scatter into the original top-k slots.
+        rms_expert_tile<<<count,256,0,s>>>(d.batch_results,d.group_down,norm,order,nx,p.epsilon);
+        ++d.stat.pp_group_calls;
+        d.stat.pp_group_rows += count;
+    }
+
     void route(Dev& d, const Layer& t, const Weights& z, size_t l, std::ostream* trace, int pos) {
         const auto& selected = d.selected;
         const auto& probabilities = d.probabilities;
@@ -1131,17 +1181,28 @@ struct Model::Impl {
                "upload Ergo batch route weights");
             std::iota(order.begin(),order.begin()+pairs,0);
             std::sort(order.begin(),order.begin()+pairs,[&](int a, int b) { return experts[a]<experts[b]; });
+            const bool grouped = !decode && prefill_experts==PrefillExperts::grouped &&
+                                 d.group_rows>1 && grouped_experts_supported(t);
+            if (grouped)
+                ck(cudaMemcpyAsync(d.batch_order,order.data(),size_t(pairs)*sizeof(int),cudaMemcpyHostToDevice,s),
+                   "upload Ergo grouped expert order");
             for (int from = 0; from < pairs;) {
                 const int e = experts[order[from]];
                 int to = from+1;
                 while (to < pairs && experts[order[to]] == e) ++to;
                 const auto* q = expert_weights(d,t,z,l,e,to-from,decode ? ExpertUse::transient : ExpertUse::prefill);
+                const auto* norm = f32(z.expn)+size_t(e)*n;
+                while (grouped && to-from>1) {
+                    const int take = std::min(d.group_rows,to-from);
+                    expert_mlp_group(d,t,q,norm,d.batch_order+from,take);
+                    from += take;
+                }
                 for (; from < to; ++from) {
                     const int at = order[from];
                     expert_mlp(d,t,q,d.batch_x+size_t(at/top)*n);
                     // Store the per-expert normalized output in top-k order. Multiplication and
                     // accumulation happen together, with the same FMA and order as token decode.
-                    rms<<<1,256,0,s>>>(d.batch_results+size_t(at)*n,d.tmp,f32(z.expn)+size_t(e)*n,
+                    rms<<<1,256,0,s>>>(d.batch_results+size_t(at)*n,d.tmp,norm,
                                        p.embd,p.epsilon,nullptr,nullptr,1,false);
                 }
             }
@@ -1400,15 +1461,18 @@ struct Model::Impl {
             total.uploads += d->stat.uploads;
             total.cache_hits += d->stat.cache_hits;
             total.pp_cache_hits += d->stat.pp_cache_hits;
+            total.pp_group_calls += d->stat.pp_group_calls;
+            total.pp_group_rows += d->stat.pp_group_rows;
         }
         return total;
     }
 };
 
 Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
-             ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, bool provision_pipeline)
+             ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, bool provision_pipeline,
+             PrefillExperts experts)
     : impl_(std::make_unique<Impl>(p,ctx,reserve,s,draft,batch,profile,cache_slots,prefill_cache_slots,attention,
-                                  provision_pipeline)) {}
+                                  provision_pipeline,experts)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
 void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {
@@ -1421,6 +1485,7 @@ void Model::prefill_pair(std::span<const int> tok, int pos, std::span<float> log
 void Model::commit_batch(int prefix) { impl_->commit_batch(prefix); }
 void Model::set_expert_phase(bool decode) { impl_->decode = decode; }
 void Model::set_prefill_attention(PrefillAttention mode) { impl_->prefill_attention = mode; }
+void Model::set_prefill_experts(PrefillExperts mode) { impl_->prefill_experts = mode; }
 std::vector<Proposal> Model::propose(int token, int pos, int count, float min_confidence) {
     return impl_->propose(token,pos,count,min_confidence);
 }

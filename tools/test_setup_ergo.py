@@ -15,18 +15,21 @@ from ergo import setup_local
 
 
 class ErgoSetup(unittest.TestCase):
-    def configure(self, old_args=None):
+    def configure(self, old_args=None, *, gpus=6, head_dim=128, drafting=None):
         with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
             root = Path(work)
             folder = root / "Ergo-local-IQ2_S"
             model = folder / "Ergo-IQ2_S-00001-of-00009.gguf"
+            drafter = folder / "Ergo-dspark-Q8_0.gguf"
             exe = root / "maya-ergo"
             exe.touch()
-            a = SimpleNamespace(yes=old_args is not None, model_dir=None, port=None, env=[], host=None, api_key=None)
+            a = SimpleNamespace(yes=old_args is not None, model_dir=None, port=None, env=[], host=None, api_key=None,
+                                drafting=drafting)
             prev = {} if old_args is None else {"args": old_args, "installer": {"model_dir": str(folder), "local_model": model.name}}
-            stubs = dict(ROOT=root, setup_models_dir=root, check_pc={"gpus": [{"index": 0}]},
+            stubs = dict(ROOT=root, setup_models_dir=root, check_pc={"gpus": [{"index": i} for i in range(gpus)]},
                          choose_context=8192, tools_step=None, build_step={}, exe_for_target=exe,
-                         choose_with_add={"folder": folder, "model": model}, write_run_script=root / "run-ergo.sh",
+                         choose_with_add={"folder": folder, "model": model, "drafter": drafter if drafting else None},
+                         write_run_script=root / "run-ergo.sh",
                          step=None, ok=None)
             for name, result in stubs.items():
                 if name == "ROOT":
@@ -34,6 +37,8 @@ class ErgoSetup(unittest.TestCase):
                 else:
                     stack.enter_context(patch.object(maya, name, return_value=result))
             stack.enter_context(patch.object(setup_local, "write"))
+            stack.enter_context(patch.object(setup_local, "GGUFFile",
+                                             return_value=SimpleNamespace(metadata={"ergo.attention.key_length": head_dim})))
             plan = stack.enter_context(patch.object(setup_local.subprocess, "run",
                                                      return_value=SimpleNamespace(returncode=0, stdout="")))
             cfg = json.loads(setup_local.setup(maya, a, prev).read_text())
@@ -41,7 +46,7 @@ class ErgoSetup(unittest.TestCase):
             self.assertEqual(plan.call_args.args[0], [str(exe), *cfg["args"], "--plan"])
             self.assertEqual(cfg["args"].count("--expert-cache-slots"), 1)
             self.assertEqual(cfg["args"].count("--prefill-batch"), 1)
-            self.assertNotIn("--dspark", cfg["args"])
+            self.assertEqual("--dspark" in cfg["args"], drafting == "on")
             return cfg["args"]
 
     def test_setup_fills_in_defaults_for_new_and_legacy_profiles(self):
@@ -51,6 +56,10 @@ class ErgoSetup(unittest.TestCase):
                 self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "64")
                 self.assertEqual(maya.flag_value(args, "--prefill-batch"), "32")
                 self.assertNotIn("--prefill-expert-cache-slots", args)
+                for flag, expected in (("--prefill-attention", "batched"), ("--prefill-pipeline", "2"),
+                                       ("--prefill-experts", "grouped")):
+                    self.assertEqual(args.count(flag), 1)
+                    self.assertEqual(maya.flag_value(args, flag), expected)
 
     def test_reconfiguration_preserves_explicit_prefill_batch(self):
         for value in ("1", "8", "16"):
@@ -59,12 +68,34 @@ class ErgoSetup(unittest.TestCase):
                 self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "64")
                 self.assertEqual(maya.flag_value(args, "--prefill-batch"), value)
 
-    def test_reconfiguration_preserves_explicit_prefill_attention(self):
-        args = self.configure(["--prefill-attention", "batched"])
-        self.assertEqual(maya.flag_value(args, "--prefill-attention"), "batched")
+    def test_reconfiguration_preserves_explicit_reference_modes(self):
+        old = ["--prefill-attention", "reference", "--prefill-pipeline", "1", "--prefill-experts", "reference"]
+        args = self.configure(old)
+        for flag, expected in zip(old[::2],old[1::2]):
+            self.assertEqual(args.count(flag), 1)
+            self.assertEqual(maya.flag_value(args, flag), expected)
 
-    def test_reconfiguration_preserves_explicit_prefill_pipeline(self):
-        args = self.configure(["--prefill-pipeline", "2"])
+    def test_batch_one_does_not_get_batched_modes(self):
+        args = self.configure(["--prefill-batch", "1"])
+        for flag in ("--prefill-attention", "--prefill-pipeline", "--prefill-experts"):
+            self.assertNotIn(flag, args)
+
+    def test_attention_default_requires_supported_head_width(self):
+        args = self.configure(head_dim=64)
+        self.assertNotIn("--prefill-attention", args)
+        self.assertEqual(maya.flag_value(args, "--prefill-pipeline"), "2")
+        self.assertEqual(maya.flag_value(args, "--prefill-experts"), "grouped")
+
+    def test_pipeline_default_requires_compatible_setup(self):
+        for options in ({"gpus": 1}, {"drafting": "on"},
+                        {"old_args": ["--expert-profile-save", "learn.profile"]}):
+            with self.subTest(**options):
+                args = self.configure(**options)
+                self.assertNotIn("--prefill-pipeline", args)
+                self.assertEqual(maya.flag_value(args, "--prefill-experts"), "grouped")
+
+    def test_frozen_profile_allows_pipeline(self):
+        args = self.configure(["--expert-profile", "frozen.profile"])
         self.assertEqual(maya.flag_value(args, "--prefill-pipeline"), "2")
 
     def test_reconfiguration_preserves_explicit_cache_size(self):

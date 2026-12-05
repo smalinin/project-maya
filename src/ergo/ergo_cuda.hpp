@@ -3,6 +3,7 @@
 #include "ergo_draft.hpp"
 #include "ergo_prefill_attention.hpp"
 #include "ergo_profile.hpp"
+#include "ergo_prefill_experts.hpp"
 
 #include <iosfwd>
 #include <span>
@@ -11,6 +12,7 @@ namespace ergo {
 
 struct ExpertStats {
     uint64_t hit{}, staged{}, bytes{}, uploads{}, cache_hits{}, pp_cache_hits{};
+    uint64_t pp_group_calls{}, pp_group_rows{};
 };
 
 class Model {
@@ -18,7 +20,8 @@ public:
     Model(const Pack&, int context, uint64_t reserve, const std::vector<int>& split,
           const DraftPack* draft = nullptr, int batch = 1, ExpertProfile* profile = nullptr,
           int cache_slots = 0, int prefill_cache_slots = 0,
-          PrefillAttention attention = PrefillAttention::reference, bool provision_pipeline = false);
+          PrefillAttention attention = PrefillAttention::reference, bool provision_pipeline = false,
+          PrefillExperts experts = PrefillExperts::reference);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
@@ -34,6 +37,7 @@ public:
     void prefill_pair(std::span<const int> tokens, int position, std::span<float> logits);
     void set_expert_phase(bool decode);
     void set_prefill_attention(PrefillAttention mode);
+    void set_prefill_experts(PrefillExperts mode);
     std::vector<Proposal> propose(int anchor, int pos, int count, float min_confidence);
     const Placement& placement() const;
     ExpertStats stats() const;

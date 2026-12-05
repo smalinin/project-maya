@@ -134,7 +134,8 @@ def setup(api, a, prev):
                "--expert-cache-slots","64","--prefill-batch","32"]
     api.keep_args(args,command,("--reserve-mib","--layer-split","--prefill-batch","--draft-verify",
                                 "--draft-max","--draft-min-confidence","--expert-profile","--expert-profile-save",
-                                "--expert-cache-slots","--prefill-expert-cache-slots","--prefill-attention","--prefill-pipeline"))
+                                "--expert-cache-slots","--prefill-expert-cache-slots","--prefill-attention","--prefill-pipeline",
+                                "--prefill-experts"))
     if active_draft:
         command += ["--dspark",str(drafter)]
     if getattr(a,"vram_reserve_mib",None) is not None:
@@ -142,6 +143,23 @@ def setup(api, a, prev):
     if getattr(a,"layer_split",None):
         api.set_arg(command,"--layer-split",a.layer_split)
     ids = [g["index"] for g in pc["gpus"]]
+    try:
+        batch = int(api.flag_value(command,"--prefill-batch"))
+    except (TypeError, ValueError):
+        batch = 0  # Let --plan report an invalid explicit batch size.
+    if batch > 1:
+        if api.flag_value(command,"--prefill-attention") is None:
+            try:
+                head_dim = GGUFFile(model).metadata.get("ergo.attention.key_length")
+            except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error):
+                head_dim = None  # Let --plan diagnose malformed GGUFs.
+            if head_dim == 128:
+                command += ["--prefill-attention","batched"]
+        if (len(ids) > 1 and not active_draft and not api.flag_value(command,"--expert-profile-save")
+                and api.flag_value(command,"--prefill-pipeline") is None):
+            command += ["--prefill-pipeline","2"]
+        if api.flag_value(command,"--prefill-experts") is None:
+            command += ["--prefill-experts","grouped"]
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(map(str,ids)))
     result = subprocess.run([str(exe),*command,"--plan"],env=env,capture_output=True,text=True)
     if result.returncode:

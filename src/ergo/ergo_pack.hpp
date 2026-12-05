@@ -57,7 +57,7 @@ struct Pack {
 struct DevicePlan {
     size_t begin{}, end{};
     uint64_t fixed{}, kv{}, staging{}, batch{}, resident{}, budget{}, expert_cache{};
-    int cache_slots{};
+    int cache_slots{}, prefill_expert_rows{};
 };
 
 struct Placement {
@@ -71,6 +71,6 @@ struct Placement {
 // The optional fixed split contains one positive layer count per device.
 Placement place(const Pack& pack, int context, const std::vector<uint64_t>& budgets,
                 uint64_t reserve, const std::vector<int>& fixed = {}, int batch = 1, int cache_slots = 0,
-                bool prefill_attention = false);
+                bool prefill_attention = false, bool grouped_experts = false);
 
 } // namespace ergo

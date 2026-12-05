@@ -46,30 +46,45 @@ Benchmark it against `--draft-verify serial` and no drafter on your workload.
 
 ## Batched prefill
 
-Setup uses `--prefill-batch 32` by default. Each routed expert needed by
-multiple rows in a microbatch is loaded from host memory once. Its normalized
-results are still summed per token in the original route order. The standalone
-engine defaults to `1`, the serial reference. Setup preserves an explicit
-batch size on reconfiguration. `--plan` reports the extra GPU workspace
-under `batch`.
+Setup uses `--prefill-batch 32` by default. For new profiles and missing
+options during reconfiguration, it also sets `--prefill-attention batched`
+on 128-wide heads, `--prefill-experts grouped`, and `--prefill-pipeline 2`
+on multiple GPUs without DSpark or expert profile learning. Setup leaves
+these options off if the batch size is explicitly `1`, and preserves explicit
+choices such as `reference` or pipeline depth `1`. Existing profiles are not
+rewritten until setup is run again.
 
-`--prefill-attention batched` is an experimental path for the global
-layers with head dimension 128. It shares F16 K/V reads across up to four
+Each routed expert needed by multiple rows in a microbatch is loaded from
+host memory once. Its normalized results are still summed per token in the
+original route order. A direct invocation of the standalone engine without
+these flags keeps the serial reference defaults. `--plan` reports GPU
+workspace under `batch`.
+
+`--prefill-attention batched` applies to global layers with a head
+dimension of 128. It shares F16 K/V reads across up to four
 queries while retaining the reference per-query reduction order and F32
 arithmetic. SWA, single-token decode and speculative verification keep
-their current paths. The default is `reference`. `--plan` includes the
-additional workspace, and setup preserves an explicit mode.
+their current paths. `--plan` includes the additional workspace.
 
 `--prefill-pipeline 2` optionally overlaps two full batches on a layer
 split spanning multiple GPUs. Each GPU commits its own KV rows before
 starting the next batch. Short prompts, leftovers, and decode keep the
-serial path. The default is `1`. No extra VRAM is reserved, but boundaries
+serial path. No extra VRAM is reserved, but boundaries
 without GPU peer access use one extra pinned host activation buffer each.
-DSpark, tracing, and expert profile learning fall back to serial
-prefill. A frozen profile and the prefill expert cache are compatible.
+DSpark, tracing, and expert profile learning disable overlap between GPUs. A frozen profile and the prefill expert cache are compatible.
 Setup preserves the flag. On an engine launched with the pipeline active,
 native `GEN` can set `prefill_pipeline=1` or `2` without invalidating the
 prefix. `PP_PIPELINE pairs=N` reports the number of overlapped pairs.
+
+`--prefill-experts grouped` shares IQ2_S expert weights across several
+prompt tokens in one projection. It retains the scalar path for single
+routed rows, other quant formats, decode and speculative verification.
+This mode requires `--prefill-batch` of at least 2. Affected
+GPUs reserve up to 16 rows of scratch counted in `--plan` (about 0.9 MiB
+per GPU for Ergo IQ2_S at batch 32). Expert cache and pipeline policies
+are unchanged. With grouped workspace reserved, native `GEN` may select either mode
+with `prefill_experts=reference|grouped` without rebuilding the prefix.
+`pp_group_rows` and `pp_group_calls` count grouped work.
 
 With the workspace provisioned at launch, native `GEN` requests can select
 `prefill_attention=reference|batched` at the same placement. A mode change

@@ -9,15 +9,25 @@ import subprocess
 import tempfile
 
 
-def fixture(parts, *, bad=None, constant_output=None, head_dim=4):
+def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False):
     rng = random.Random(871901)
-    width, hidden, expert_n, vocab = 8, 12, 4, 8
+    width, hidden = (256,256) if iq2 else (8,12)
+    expert_n, vocab = 4, 8
     tensor_maps = [{}, {}]
 
     def weight(name, shape, shard=0, kind=0, constant=None):
         data = [constant if constant is not None else rng.uniform(-0.2,0.2)
                 for _ in range(math.prod(shape))]
         tensor_maps[shard][name] = (shape, kind, struct.pack(f"<{len(data)}f", *data))
+
+    def expert_weight(name, shape, shard=0):
+        if not iq2:
+            weight(name,shape,shard=shard)
+            return
+        assert shape[0]%256==0
+        # A finite half scale and valid IQ2_S code and scale bytes.
+        data = (struct.pack("<e",rng.uniform(.001,.003))+rng.randbytes(80) for _ in range(math.prod(shape)//256))
+        tensor_maps[shard][name]=(shape,22,b"".join(data))
 
     weight("token_embd.weight", [width,vocab])
     weight("output_norm.weight", [width], constant=1)
@@ -37,8 +47,11 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4):
         else:
             weight(p+"ffn_gate_inp.weight",[width,expert_n])
             weight(p+"exp_probs_b.bias",[expert_n])
-            weight(p+"ffn_up_exps.weight",[width,hidden,expert_n])
-            weight(p+"ffn_down_exps.weight",[hidden,width,expert_n],shard=1)
+            if iq2:
+                # The same two experts get all rows, including a group larger than the tile.
+                tensor_maps[0][p+"exp_probs_b.bias"]=([expert_n],0,struct.pack("<4f",2.,4.,0.,0.))
+            expert_weight(p+"ffn_up_exps.weight",[width,hidden,expert_n])
+            expert_weight(p+"ffn_down_exps.weight",[hidden,width,expert_n],shard=1)
             weight(p+"ffn_post_exp_norm.weight",[width,expert_n],constant=1)
             weight(p+"ffn_up_shexp.weight",[width,hidden])
             weight(p+"ffn_down_shexp.weight",[hidden,width])
@@ -268,6 +281,10 @@ def main():
             assert r.returncode and "--prefill-pipeline" in r.stderr,r
         r = run("--check","--prefill-pipeline","2")
         assert r.returncode and "requires --prefill-batch" in r.stderr,r
+        r = run("--check","--prefill-batch","4","--prefill-experts","other")
+        assert r.returncode and "--prefill-experts" in r.stderr,r
+        r = run("--check","--prefill-experts","grouped")
+        assert r.returncode and "requires --prefill-batch" in r.stderr,r
         r = run("--check","--expert-cache-slots","129")
         assert r.returncode and "--expert-cache-slots" in r.stderr,r
         r = run("--check","--prefill-batch","8","--expert-cache-slots","32","--prefill-expert-cache-slots","33")
@@ -295,6 +312,11 @@ def main():
         draft_fixture(draft)
         r = run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--dspark",str(draft))
         assert r.returncode == 0 and "DSpark GPU 1:" in r.stdout, r
+        fixture(parts,iq2=True)
+        r = run("--plan","--gpu-budget-mib","2048,2048","--max-context","64","--prefill-batch","24",
+                "--prefill-experts","grouped")
+        assert r.returncode==0 and r.stdout.count("expert_group_rows=16")==1 and "expert_group_rows=0" in r.stdout,r
+        fixture(parts)
         if args.gpu:
             trace = Path(work)/"trace.txt"
             ids = "1,2,3,4,5,6,1,2"
@@ -453,6 +475,28 @@ def main():
             assert "PP_PIPELINE pairs=1" in b.stdout,b
             output = bin_logits.read_bytes()
             assert len(output)==3*8*4 and output[8*4:2*8*4]==output[2*8*4:],b
+            fixture(parts,head_dim=128,iq2=True)
+            in_ids = (ids+",")*5+ids
+            commands = (f"GEN 0 {in_ids} prefill_experts=reference\n"
+                        f"WRAP\nGEN 0 {in_ids} prefill_experts=grouped\n"
+                        f"GEN 0 {in_ids},3 prefill_experts=reference\n"
+                        f"WRAP\nGEN 0 {in_ids},3 prefill_experts=reference\n"
+                        f"WRAP\nGEN 3 {in_ids} prefill_experts=grouped\n"
+                        f"WRAP\nGEN 3 {in_ids} prefill_experts=reference\n")
+            b = run("--serve","--max-context","64","--prefill-batch","24","--prefill-attention","batched",
+                    "--prefill-experts","grouped","--prefill-pipeline","2","--logits-out",str(bin_logits),
+                    input=commands,**args_gpu)
+            assert b.returncode==0 and "ERR " not in b.stdout,b
+            rows=b.stdout.splitlines()
+            marks=[r.split()[-2:] for r in rows if r.startswith("STAT ")]
+            assert ["pp_group_calls=8","pp_group_rows=96"] in marks,b
+            assert [int(r.split()[8]) for r in rows if r.startswith("DONE ")]==[0,0,48,0,0,0],b
+            output=bin_logits.read_bytes()
+            assert len(output)==6*8*4,b
+            for i in range(0,len(output),2*8*4):
+                assert output[i:i+8*4]==output[i+8*4:i+16*4],b
+            emitted = [r for r in rows if r.startswith("T ")]
+            assert len(emitted)==6 and emitted[:3]==emitted[3:],b
     print("Ergo GGUF check, planner" + (" and two-GPU CUDA serve" if args.gpu else "") + " passed")
 
 
