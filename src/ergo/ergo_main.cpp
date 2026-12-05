@@ -12,7 +12,7 @@ namespace ergo {
 #ifdef MAYA_ERGO_CUDA
 int serve(const Pack&, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace, std::string_view logits_out,
           const DraftPack* draft, int draft_max, float min_confidence, int prefill_batch, bool batch_verify,
-          ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention);
+          ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, int pipeline);
 std::vector<uint64_t> cuda_budgets();
 #endif
 namespace {
@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
         int context = 8192;
         uint64_t reserve = 1024 * MiB;
         std::filesystem::path model, drafter, profile_in, profile_out;
-        int draft_max = 3, prefill_batch = 1, cache_slots = 0, prefill_cache_slots = 0;
+        int draft_max = 3, prefill_batch = 1, cache_slots = 0, prefill_cache_slots = 0, pipeline = 1;
         PrefillAttention attention=PrefillAttention::reference;
         bool batch_verify = false;
         float min_confidence = 0.f;
@@ -73,6 +73,7 @@ int main(int argc, char** argv) {
                              "  --layer-split <auto|list>         contiguous layer counts\n"
                              "  --prefill-batch <1..32>           group expert uploads across prompt tokens (default 1)\n"
                              "  --prefill-attention <reference|batched>  global attention (default reference)\n"
+                             "  --prefill-pipeline <1|2>         overlap two prompt batches on multiple GPUs (default 1)\n"
                              "  --expert-profile <file>          preload experts from a saved profile\n"
                              "  --expert-profile-save <file>     resume and save expert counts after each request\n"
                              "  --expert-cache-slots <0..128>    total dynamic slots per GPU from the existing weight budget\n"
@@ -96,6 +97,7 @@ int main(int argc, char** argv) {
             else if (a == "--logits-out") logits_out = arg();
             else if (a == "--prefill-batch") prefill_batch = int_option(arg());
             else if (a == "--prefill-attention") attention = parse_prefill_attention(arg());
+            else if (a == "--prefill-pipeline") pipeline = int_option(arg());
             else if (a == "--expert-profile") profile_in = arg();
             else if (a == "--expert-profile-save") profile_out = arg();
             else if (a == "--expert-cache-slots") cache_slots = int_option(arg());
@@ -123,6 +125,9 @@ int main(int argc, char** argv) {
             throw std::runtime_error("--trace and --logits-out require --serve");
         if (server && !budgets.empty()) throw std::runtime_error("--gpu-budget-mib is only for offline planning");
         if (prefill_batch < 1 || prefill_batch > max_batch) throw std::runtime_error("--prefill-batch must be in [1,32]");
+        if (pipeline!=1 && pipeline!=2) throw std::runtime_error("--prefill-pipeline must be 1 or 2");
+        if (pipeline==2 && prefill_batch<2)
+            throw std::runtime_error("--prefill-pipeline 2 requires --prefill-batch of at least 2");
         if (cache_slots > max_expert_cache_slots) throw std::runtime_error("--expert-cache-slots must be in [0,128]");
         if (prefill_cache_slots > cache_slots)
             throw std::runtime_error("--prefill-expert-cache-slots must not exceed --expert-cache-slots");
@@ -140,7 +145,7 @@ int main(int argc, char** argv) {
         if (server) {
 #ifdef MAYA_ERGO_CUDA
             return serve(p,context,reserve,split,trace,logits_out,draft.get(),draft_max,min_confidence,prefill_batch,
-                         batch_verify,profile.get(),cache_slots,prefill_cache_slots,attention);
+                         batch_verify,profile.get(),cache_slots,prefill_cache_slots,attention,pipeline);
 #else
             throw std::runtime_error("serve requires the CUDA build of maya-ergo");
 #endif

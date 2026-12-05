@@ -60,6 +60,17 @@ arithmetic. SWA, single-token decode and speculative verification keep
 their current paths. The default is `reference`. `--plan` includes the
 additional workspace, and setup preserves an explicit mode.
 
+`--prefill-pipeline 2` optionally overlaps two full batches on a layer
+split spanning multiple GPUs. Each GPU commits its own KV rows before
+starting the next batch. Short prompts, leftovers, and decode keep the
+serial path. The default is `1`. No extra VRAM is reserved, but boundaries
+without GPU peer access use one extra pinned host activation buffer each.
+DSpark, tracing, and expert profile learning fall back to serial
+prefill. A frozen profile and the prefill expert cache are compatible.
+Setup preserves the flag. On an engine launched with the pipeline active,
+native `GEN` can set `prefill_pipeline=1` or `2` without invalidating the
+prefix. `PP_PIPELINE pairs=N` reports the number of overlapped pairs.
+
 With the workspace provisioned at launch, native `GEN` requests can select
 `prefill_attention=reference|batched` at the same placement. A mode change
 rebuilds the prompt prefix.

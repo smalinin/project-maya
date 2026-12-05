@@ -18,7 +18,7 @@ public:
     Model(const Pack&, int context, uint64_t reserve, const std::vector<int>& split,
           const DraftPack* draft = nullptr, int batch = 1, ExpertProfile* profile = nullptr,
           int cache_slots = 0, int prefill_cache_slots = 0,
-          PrefillAttention attention = PrefillAttention::reference);
+          PrefillAttention attention = PrefillAttention::reference, bool provision_pipeline = false);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
@@ -29,6 +29,9 @@ public:
     void eval_batch(std::span<const int> tokens, int position, std::span<float> logits,
                     bool all_logits, std::ostream* trace = nullptr);
     void commit_batch(int prefix);
+    bool has_prefill_pipeline() const;
+    // Prefill exactly two full batches, committing KV in layer order on each GPU.
+    void prefill_pair(std::span<const int> tokens, int position, std::span<float> logits);
     void set_expert_phase(bool decode);
     void set_prefill_attention(PrefillAttention mode);
     std::vector<Proposal> propose(int anchor, int pos, int count, float min_confidence);

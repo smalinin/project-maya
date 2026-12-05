@@ -31,6 +31,7 @@ struct Request {
     double temperature{}, top_p{1}, min_p{}, repeat{1}, freq{}, present{};
     std::optional<uint64_t> seed;
     std::optional<PrefillAttention> attention;
+    std::optional<int> pipeline;
     std::vector<int> tokens;
 
     static Request parse(const std::string& line, int vocab, int context) {
@@ -74,6 +75,10 @@ struct Request {
             else if (key == "think_budget") r.think_budget = integer<int>(v);
             else if (key == "think_end") r.think_end = integer<int>(v);
             else if (key == "prefill_attention") r.attention = parse_prefill_attention(v);
+            else if (key == "prefill_pipeline") {
+                r.pipeline = integer<int>(v);
+                if (*r.pipeline!=1 && *r.pipeline!=2) throw std::runtime_error("prefill_pipeline must be 1 or 2");
+            }
         }
         if (r.tokens.empty() || r.length < 0 || r.length > context - int(r.tokens.size()))
             throw std::runtime_error("empty Ergo prompt or prompt plus generation exceeds context");
@@ -91,7 +96,7 @@ struct Session {
     int context;
     std::ostream* trace;
     std::ostream* logits_out;
-    int draft_max, prefill_batch;
+    int draft_max, prefill_batch, pipeline_default;
     bool batch_verify;
     float min_confidence;
     PrefillAttention attention_default, attention_active;
@@ -100,6 +105,9 @@ struct Session {
 
     void run(const std::string& line, const std::atomic<bool>& cancel) {
         const auto r = Request::parse(line,pack.vocab,context);
+        const int pipeline = r.pipeline.value_or(pipeline_default);
+        if (pipeline==2 && !model.has_prefill_pipeline())
+            throw std::runtime_error("prefill_pipeline=2 needs an active multi-GPU pipeline at launch");
         const auto attention = r.attention.value_or(attention_default);
         if (attention!=PrefillAttention::reference && attention_default==PrefillAttention::reference)
             throw std::runtime_error("batched prefill attention needs workspace reserved at launch");
@@ -119,11 +127,16 @@ struct Session {
         const auto start = Clock::now();
         const auto start_pp = model.stats();
         model.set_expert_phase(false);
+        int pairs = 0;
         for (int i = int(reuse); i < n && !cancel.load();) {
-            const int count = std::min(prefill_batch,n-i);
+            const bool pair = pipeline==2 && n-i>=2*prefill_batch;
+            const int count = pair ? 2*prefill_batch : std::min(prefill_batch,n-i);
             auto result = i+count == n ? std::span(logits) : std::span<float>{};
             const auto next = std::span(r.tokens).subspan(i,count);
-            if (count > 1) {
+            if (pair) {
+                model.prefill_pair(next,i,result);
+                ++pairs;
+            } else if (count > 1) {
                 model.eval_batch(next,i,result,false,trace);
                 model.commit_batch(count);
             } else model.step(next.front(),i,result,trace);
@@ -138,6 +151,7 @@ struct Session {
         if (history.size() < r.tokens.size()) history.clear(); // cancelled before final logits
         const auto before = model.stats();
         const double pp = elapsed(start);
+        if (pipeline==2) std::cout << "PP_PIPELINE pairs=" << pairs << std::endl;
         const auto begin = Clock::now();
         model.set_expert_phase(true);
         const uint64_t seed = r.seed ? *r.seed : (uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
@@ -295,7 +309,7 @@ struct Session {
 int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace_path,
           std::string_view logits_path, const DraftPack* draft, int draft_max, float min_confidence,
           int prefill_batch, bool batch_verify, ExpertProfile* profile, int cache_slots, int prefill_cache_slots,
-          PrefillAttention attention) {
+          PrefillAttention attention, int pipeline) {
     std::ofstream trace, logits_out;
     if (!trace_path.empty()) {
         trace.open(std::string(trace_path));
@@ -307,9 +321,12 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
         if (!logits_out) throw std::runtime_error("cannot open Ergo logits output");
     }
     Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),
-                profile,cache_slots,prefill_cache_slots,attention);
+                profile,cache_slots,prefill_cache_slots,attention,pipeline==2 && !trace.is_open());
+    const int active_pipeline = model.has_prefill_pipeline() ? 2 : 1;
+    if (pipeline!=active_pipeline)
+        std::cout << "NOTE Ergo prefill pipeline needs multiple GPUs and is disabled by DSpark, tracing or expert learning" << std::endl;
     Session session{p,model,profile,context,trace.is_open() ? &trace : nullptr,logits_out.is_open() ? &logits_out : nullptr,
-                    draft ? draft_max : 0,prefill_batch,batch_verify,min_confidence,attention,attention,
+                    draft ? draft_max : 0,prefill_batch,active_pipeline,batch_verify,min_confidence,attention,attention,
                     {},std::vector<float>(size_t(p.vocab))};
     const auto& placement = model.placement();
     std::cout << "INFO engine_kind=ergo kv=f16 drafting=" << (draft ? "dspark" : "off")
@@ -319,7 +336,7 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
               << " expert_profile=" << (profile && profile->loaded() ? "loaded" : "off")
               << " expert_learning=" << int(profile && profile->learning())
               << " expert_cache_slots=" << cache_slots << " prefill_cache_slots=" << prefill_cache_slots;
-    std::cout << " prefill_attention=" << prefill_attention_name(attention);
+    std::cout << " prefill_attention=" << prefill_attention_name(attention) << " prefill_pipeline=" << active_pipeline;
     if (draft) std::cout << " draft_gpu=" << placement.devices.size()-1 << " draft_verify=" << (batch_verify ? "batch" : "serial");
     std::cout << '\n';
     model.memory_report(std::cout);

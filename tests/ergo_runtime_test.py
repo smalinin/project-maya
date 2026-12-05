@@ -263,6 +263,11 @@ def main():
         assert r.returncode and "--prefill-attention" in r.stderr,r
         r = run("--check","--prefill-batch","4","--prefill-attention","batched")
         assert r.returncode and "128-wide heads" in r.stderr,r
+        for value in ("0","3"):
+            r = run("--check","--prefill-batch","4","--prefill-pipeline",value)
+            assert r.returncode and "--prefill-pipeline" in r.stderr,r
+        r = run("--check","--prefill-pipeline","2")
+        assert r.returncode and "requires --prefill-batch" in r.stderr,r
         r = run("--check","--expert-cache-slots","129")
         assert r.returncode and "--expert-cache-slots" in r.stderr,r
         r = run("--check","--prefill-batch","8","--expert-cache-slots","32","--prefill-expert-cache-slots","33")
@@ -414,6 +419,40 @@ def main():
             outputs = list(struct.iter_unpack("<8f",bin_logits.read_bytes()))
             assert len(outputs)==5 and outputs[0]==outputs[-1] and outputs[1]==outputs[2],outputs
             assert all(row==outputs[0] and all(map(math.isfinite,row)) for row in outputs),outputs
+
+            # Both global and wrapping SWA layers. Check a short prompt, a full pair,
+            # two consecutive pairs, a tail, mixed-mode prefix reuse and decode.
+            for mode in ("reference","batched"):
+                long_ids = (ids+","+ids+",3").split(",")
+                cases = ((7,True,0),(8,True,0),(16,True,0),(17,True,0),(8,True,0),(16,False,0),(17,False,3))
+                commands = "".join(("WRAP\n" if reset else "")+
+                    f"GEN {n} "+",".join(long_ids[:count])+f" prefill_pipeline={depth}\n"
+                    for depth in (1,2) for count,reset,n in cases)
+                b = run("--serve","--max-context","24","--prefill-batch","4","--prefill-attention",mode,
+                        "--prefill-pipeline","2","--logits-out",str(bin_logits),input=commands,**args_gpu)
+                rows = b.stdout.splitlines()
+                assert b.returncode == 0 and "ERR " not in b.stdout and "prefill_pipeline=2" in b.stdout,b
+                expected_reuse = [0,0,0,0,0,8,16]
+                assert [int(r.split()[8]) for r in rows if r.startswith("DONE ")] == expected_reuse*2,b
+                assert [r.split("=")[1] for r in rows if r.startswith("PP_PIPELINE ")] == ["0","1","2","2","1","1","0"],b
+                output = bin_logits.read_bytes()
+                half = len(cases)*8*4
+                assert len(output)==2*half and output[:half]==output[half:],b
+                emitted = [r for r in rows if r.startswith("T ")]
+                assert emitted[:3]==emitted[3:] and len(emitted)==6,b
+                b = run("--serve","--max-context","16","--prefill-batch","4","--prefill-pipeline","2",
+                        "--trace",str(trace),input=f"GEN 0 {ids}\n",**args_gpu)
+                assert b.returncode == 0 and "prefill_pipeline=1" in b.stdout and "PP_PIPELINE" not in b.stdout,b
+
+            commands = (f"GEN 0 {ids} prefill_pipeline=1\nGEN 0 {ids},{ids} prefill_pipeline=2\n"
+                        f"WRAP\nGEN 0 {ids},{ids} prefill_pipeline=1\n")
+            b = run("--serve","--max-context","16","--prefill-batch","4","--prefill-pipeline","2",
+                    "--logits-out",str(bin_logits),input=commands,**args_gpu)
+            assert b.returncode == 0 and "ERR " not in b.stdout,b
+            assert [int(r.split()[8]) for r in b.stdout.splitlines() if r.startswith("DONE ")] == [0,8,0],b
+            assert "PP_PIPELINE pairs=1" in b.stdout,b
+            output = bin_logits.read_bytes()
+            assert len(output)==3*8*4 and output[8*4:2*8*4]==output[2*8*4:],b
     print("Ergo GGUF check, planner" + (" and two-GPU CUDA serve" if args.gpu else "") + " passed")
 
 

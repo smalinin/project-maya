@@ -63,6 +63,10 @@ class ErgoSetup(unittest.TestCase):
         args = self.configure(["--prefill-attention", "batched"])
         self.assertEqual(maya.flag_value(args, "--prefill-attention"), "batched")
 
+    def test_reconfiguration_preserves_explicit_prefill_pipeline(self):
+        args = self.configure(["--prefill-pipeline", "2"])
+        self.assertEqual(maya.flag_value(args, "--prefill-pipeline"), "2")
+
     def test_reconfiguration_preserves_explicit_cache_size(self):
         for value in ("0", "32", "128"):
             with self.subTest(value=value):

@@ -7,6 +7,9 @@
 #include <cublas_v2.h>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
+#include <future>
+#include <mutex>
 #include <cstdlib>
 #include <iostream>
 #include <numeric>
@@ -328,6 +331,41 @@ private:
 
 enum class ExpertUse { transient, decode, prefill };
 
+struct PipelineLinks {
+    explicit PipelineLinks(size_t count) : ready(count,-1), taken(count,-1) {}
+
+    bool wait(size_t link, int chunk, bool published) {
+        std::unique_lock lock(mu);
+        const auto& marks = published ? ready : taken;
+        cv.wait(lock,[&] { return failed || marks[link] >= chunk; });
+        return !failed;
+    }
+    void mark(size_t link, int chunk, bool published) {
+        {
+            std::lock_guard lock(mu);
+            (published ? ready : taken)[link] = chunk;
+        }
+        cv.notify_all();
+    }
+    void abort() {
+        {
+            std::lock_guard lock(mu);
+            failed = true;
+        }
+        cv.notify_all();
+    }
+
+private:
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int> ready, taken;
+    bool failed{};
+};
+
+struct PinnedFree {
+    void operator()(float* p) const { (void)cudaFreeHost(p); }
+};
+
 struct Dev {
     explicit Dev(int index) : id(index) {
         ck(cudaSetDevice(id), "select CUDA device");
@@ -373,6 +411,11 @@ struct Dev {
     std::unique_ptr<ExpertCache> cache;
     std::unique_ptr<PrefillExpertCache> prefill_cache;
     int* token{};
+    // Each pipeline worker owns a GPU and all its routing scratch and counters.
+    ExpertStats stat;
+    std::vector<float> logits_router, probabilities, router_rows, gains;
+    std::vector<int> selected, experts, order;
+    std::unique_ptr<float,PinnedFree> outbound;
 };
 struct Weights {
     const uint8_t *an{}, *ap{}, *ar{}, *qkv{}, *q{}, *k{}, *v{}, *ao{}, *qn{}, *kn{};
@@ -664,41 +707,32 @@ struct Model::Impl {
     const uint8_t *emb{}, *out_norm{}, *out{};
     float* transfer{};
     std::vector<bool> peer;
-    std::vector<float> logits_router;
-    std::vector<float> probabilities;
-    std::vector<int> selected;
-    std::vector<float> router_rows, gains;
-    std::vector<int> experts, order;
+    bool pipeline{};
     ExpertProfile* profile;
     PrefillAttention prefill_attention;
     bool learning{}, decode{};
     std::vector<int> batch_routes;
-    ExpertStats stat;
     std::unique_ptr<DraftCuda> draft;
     std::vector<int> capture_at;
     std::vector<float> tap_rows, anchor_row;
 
     Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
          int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots,
-         PrefillAttention attention)
+         PrefillAttention attention, bool provision_pipeline)
         : p(pack), ctx(context), batch(width_batch),
           layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots,
                        attention!=PrefillAttention::reference)),
-          w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false), logits_router(size_t(p.experts)),
-          probabilities(size_t(p.experts)), selected(size_t(p.experts)),
+          w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false),
           profile(expert_profile), prefill_attention(attention), learning(profile && profile->learning()) {
         const int q = p.heads * p.head_dim, kv = p.kv_heads * p.head_dim;
         const int wide = std::max({p.embd, p.dense_ff, p.expert_ff, p.shared_ff, q});
-        if (batch > 1) {
-            router_rows.resize(size_t(batch)*p.experts);
-            experts.resize(size_t(batch)*p.top_k);
-            gains.resize(experts.size());
-            order.resize(experts.size());
-            if (learning) batch_routes.resize(w.size()*experts.size());
-        }
+        if (batch > 1 && learning) batch_routes.resize(w.size()*batch*p.top_k);
         StartupReader reader(p.paths);
         for (size_t i = 0; i < layout.devices.size(); ++i) {
             auto d = std::make_unique<Dev>(int(i));
+            d->logits_router.resize(size_t(p.experts));
+            d->probabilities.resize(size_t(p.experts));
+            d->selected.resize(size_t(p.experts));
             const auto& a = layout.devices[i];
             bool global=false;
             for (size_t l = a.begin; l < a.end; ++l) global |= !p.layers[l].swa;
@@ -718,9 +752,13 @@ struct Model::Impl {
                 d->batch_state = d->alloc<float>(rows);
                 d->batch_x = d->alloc<float>(rows);
                 d->batch_branch = d->alloc<float>(rows);
-                d->batch_router = d->alloc<float>(router_rows.size());
+                d->router_rows.resize(size_t(batch)*p.experts);
+                d->experts.resize(size_t(batch)*p.top_k);
+                d->gains.resize(d->experts.size());
+                d->order.resize(d->experts.size());
+                d->batch_router = d->alloc<float>(d->router_rows.size());
                 d->batch_results = d->alloc<float>(rows*p.top_k);
-                d->batch_gains = d->alloc<float>(gains.size());
+                d->batch_gains = d->alloc<float>(d->gains.size());
                 if (global && attention!=PrefillAttention::reference) {
                     d->prefill_q = d->alloc<float>(size_t(batch)*q);
                     d->prefill_out = d->alloc<float>(size_t(batch)*q);
@@ -819,8 +857,18 @@ struct Model::Impl {
             std::cout << "NOTE Ergo DSpark loaded on GPU " << d.id
                       << " (window " << draft->ring << ", block " << draft_pack->block << ")" << std::endl;
         }
+        const size_t bytes = sizeof(float)*size_t(p.embd)*batch;
+        pipeline = provision_pipeline && dev.size()>1 && !draft && !learning && batch>1;
+        if (pipeline) {
+            for (size_t i = 1; i < dev.size(); ++i) {
+                if (peer[i]) continue;
+                float* host = nullptr;
+                ck(cudaMallocHost(reinterpret_cast<void**>(&host),bytes),"allocate Ergo pipeline link");
+                dev[i-1]->outbound.reset(host);
+            }
+        }
         if (dev.size() > 1)
-            ck(cudaMallocHost(reinterpret_cast<void**>(&transfer), sizeof(float)*size_t(p.embd)*batch), "allocate pinned activation");
+            ck(cudaMallocHost(reinterpret_cast<void**>(&transfer),bytes),"allocate pinned activation");
     }
     ~Impl() { if (transfer) (void)cudaFreeHost(transfer); }
 
@@ -927,7 +975,7 @@ struct Model::Impl {
         layer_prefix<false>(d,l,pos,d.state,d.x,d.branch,d.router,trace);
         if (t.router) {
             ck(cudaMemsetAsync(d.sum,0,size_t(n)*sizeof(float),s),"clear routed expert sum");
-            ck(cudaMemcpyAsync(logits_router.data(),d.router,size_t(p.experts)*sizeof(float),cudaMemcpyDeviceToHost,s),
+            ck(cudaMemcpyAsync(d.logits_router.data(),d.router,size_t(p.experts)*sizeof(float),cudaMemcpyDeviceToHost,s),
                "download Ergo routes");
             d.sync();
             route(d,t,z,l,trace,pos);
@@ -937,7 +985,9 @@ struct Model::Impl {
         if (trace) trace_row(d,*trace,pos,l,"out",d.state,n);
     }
 
-    float select_experts(const Layer& t, float* router) {
+    float select_experts(Dev& d, const Layer& t, float* router) {
+        auto& selected = d.selected;
+        auto& probabilities = d.probabilities;
         const auto* bias = reinterpret_cast<const float*>(t.bias->data());
         std::iota(selected.begin(),selected.end(),0);
         for (int e = 0; e < p.experts; ++e) {
@@ -960,7 +1010,7 @@ struct Model::Impl {
                                   ExpertUse use) {
         const int slot = resident_slot[l][e];
         if (slot >= 0) {
-            stat.hit += rows;
+            d.stat.hit += rows;
             return z.resident + size_t(slot)*t.expert_bytes;
         }
         const size_t up = t.up_exps->expert_bytes(), down = t.down_exps->expert_bytes();
@@ -970,8 +1020,8 @@ struct Model::Impl {
         if (use == ExpertUse::decode && d.cache) {
             cached = d.cache->find(key);
             if (cached != ExpertCache::miss) {
-                stat.hit += rows;
-                stat.cache_hits += rows;
+                d.stat.hit += rows;
+                d.stat.cache_hits += rows;
                 return d.cached_weights + cached*d.cache_stride;
             }
             cached = d.cache->reserve();
@@ -980,8 +1030,8 @@ struct Model::Impl {
             d.prefill_cache->observe(key);
             cached = d.prefill_cache->find(key);
             if (cached != PrefillExpertCache::miss) {
-                stat.hit += rows;
-                ++stat.pp_cache_hits;
+                d.stat.hit += rows;
+                ++d.stat.pp_cache_hits;
                 return d.prefill_weights + cached*d.cache_stride;
             }
             cached = d.prefill_cache->reserve(key);
@@ -995,9 +1045,9 @@ struct Model::Impl {
             if (use == ExpertUse::decode) d.cache->publish(cached,key);
             else d.prefill_cache->publish(cached,key);
         }
-        stat.staged += rows;
-        ++stat.uploads;
-        stat.bytes += up + down;
+        d.stat.staged += rows;
+        ++d.stat.uploads;
+        d.stat.bytes += up + down;
         return dst;
     }
 
@@ -1008,7 +1058,9 @@ struct Model::Impl {
     }
 
     void route(Dev& d, const Layer& t, const Weights& z, size_t l, std::ostream* trace, int pos) {
-        const float denom = select_experts(t,logits_router.data());
+        const auto& selected = d.selected;
+        const auto& probabilities = d.probabilities;
+        const float denom = select_experts(d,t,d.logits_router.data());
         const int n = p.embd;
         if (learning) profile->observe(l,std::span(selected).first(p.top_k),decode);
         if (trace) *trace << "route " << pos << ' ' << l;
@@ -1053,12 +1105,18 @@ struct Model::Impl {
             }
         }
         if (t.router) {
+            auto& router_rows = d.router_rows;
+            auto& experts = d.experts;
+            auto& gains = d.gains;
+            auto& order = d.order;
+            const auto& selected = d.selected;
+            const auto& probabilities = d.probabilities;
             ck(cudaMemcpyAsync(router_rows.data(),d.batch_router,size_t(count)*p.experts*sizeof(float),
                                cudaMemcpyDeviceToHost,s),"download Ergo batch routes");
             d.sync();
             const int top = p.top_k, pairs = count*top;
             for (int j = 0; j < count; ++j) {
-                const float denom = select_experts(t,router_rows.data()+size_t(j)*p.experts);
+                const float denom = select_experts(d,t,router_rows.data()+size_t(j)*p.experts);
                 if (trace) *trace << "route " << pos+j << ' ' << l;
                 for (int k = 0; k < top; ++k) {
                     const int e = selected[k], at = j*top+k;
@@ -1169,6 +1227,40 @@ struct Model::Impl {
         }
     }
 
+    void batch_embed(Dev& d, std::span<const int> tokens) {
+        for (size_t j = 0; j < tokens.size(); ++j)
+            embed(d,tokens[j],d.batch_state+j*p.embd);
+    }
+
+    void batch_peer(Dev& d, const Dev& src, size_t bytes) {
+        ck(cudaMemcpyPeerAsync(d.batch_state,d.id,src.batch_state,src.id,bytes,d.stream),
+           "transfer Ergo batch peer activations");
+    }
+
+    void batch_layers(Dev& d, size_t i, int pos, int count, std::ostream* trace) {
+        if (!decode && d.prefill_cache) d.prefill_cache->begin_batch();
+        for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l)
+            run_batch_layer(d,l,pos,count,trace);
+    }
+
+    void batch_logits(Dev& d, int count, std::span<float> logits, bool all) {
+        if (logits.empty()) return;
+        const int first = all ? 0 : count-1;
+        for (int j = first; j < count; ++j) {
+            const auto* state = d.batch_state+size_t(j)*p.embd;
+            rms<<<1,256,0,d.stream>>>(d.x,state,f32(out_norm),p.embd,p.epsilon,nullptr,nullptr,1,false);
+            mv(d,*p.output,out,d.x,d.logits);
+            ck(cudaMemcpyAsync(logits.data()+size_t(j-first)*p.vocab,d.logits,
+                               size_t(p.vocab)*sizeof(float),cudaMemcpyDeviceToHost,d.stream),"download batch Ergo logits");
+        }
+    }
+
+    void finish_batch_layers(Dev& d) {
+        ck(cudaPeekAtLastError(),"launch Ergo batch kernels");
+        d.sync();
+        if (!decode && d.prefill_cache) d.prefill_cache->end_batch();
+    }
+
     void eval_batch(std::span<const int> tokens, int pos, std::span<float> logits,
                     bool all_logits, std::ostream* trace) {
         const int count = int(tokens.size());
@@ -1180,35 +1272,41 @@ struct Model::Impl {
         for (size_t i = 0; i < dev.size(); ++i) {
             auto& d = *dev[i];
             d.select();
-            if (!i) {
-                for (int j = 0; j < count; ++j) embed(d,tokens[j],d.batch_state+size_t(j)*p.embd);
-            } else if (peer[i]) {
-                ck(cudaMemcpyPeerAsync(d.batch_state,d.id,dev[i-1]->batch_state,dev[i-1]->id,bytes,d.stream),
-                   "transfer Ergo batch peer activations");
-            } else {
-                ck(cudaMemcpyAsync(d.batch_state,transfer,bytes,cudaMemcpyHostToDevice,d.stream),"upload Ergo batch activations");
-            }
-            if (!decode && d.prefill_cache) d.prefill_cache->begin_batch();
-            for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l)
-                run_batch_layer(d,l,pos,count,trace);
-            if (i+1 < dev.size() && !peer[i+1])
+            if (!i) batch_embed(d,tokens);
+            else if (peer[i]) batch_peer(d,*dev[i-1],bytes);
+            else ck(cudaMemcpyAsync(d.batch_state,transfer,bytes,cudaMemcpyHostToDevice,d.stream),
+                    "upload Ergo batch activations");
+            batch_layers(d,i,pos,count,trace);
+            if (i+1 == dev.size()) batch_logits(d,count,logits,all_logits);
+            else if (!peer[i+1])
                 ck(cudaMemcpyAsync(transfer,d.batch_state,bytes,cudaMemcpyDeviceToHost,d.stream),"download Ergo batch activations");
-            if (i+1 == dev.size() && !logits.empty()) {
-                const int first = all_logits ? 0 : count-1;
-                for (int j = first; j < count; ++j) {
-                    const auto* state = d.batch_state+size_t(j)*p.embd;
-                    rms<<<1,256,0,d.stream>>>(d.x,state,f32(out_norm),p.embd,p.epsilon,nullptr,nullptr,1,false);
-                    mv(d,*p.output,out,d.x,d.logits);
-                    ck(cudaMemcpyAsync(logits.data()+size_t(j-first)*p.vocab,d.logits,
-                                       size_t(p.vocab)*sizeof(float),cudaMemcpyDeviceToHost,d.stream),"download batch Ergo logits");
-                }
-            }
-            ck(cudaPeekAtLastError(),"launch Ergo batch kernels");
-            d.sync();
-            if (!decode && d.prefill_cache) d.prefill_cache->end_batch();
+            finish_batch_layers(d);
         }
         batch_pos = pos;
         batch_size = count;
+    }
+
+    void commit_device(Dev& d, size_t i, int pos, int prefix) {
+        const size_t kv = size_t(p.kv_heads)*p.head_dim;
+        for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l) {
+            const auto& z = w[l];
+            // In a small SWA window an entire prefix may wrap. Keep only the
+            // newest cap rows, copying at most two non-overlapping spans.
+            for (int j = std::max(0,prefix-z.cap); j < prefix;) {
+                const int slot = (pos+j)%z.cap, take = std::min(z.cap-slot,prefix-j);
+                const size_t n = size_t(take)*kv*sizeof(__half), src = size_t(j)*kv, dst = size_t(slot)*kv;
+                ck(cudaMemcpyAsync(z.keys+dst,z.batch_keys+src,n,cudaMemcpyDeviceToDevice,d.stream),"commit Ergo K");
+                ck(cudaMemcpyAsync(z.vals+dst,z.batch_vals+src,n,cudaMemcpyDeviceToDevice,d.stream),"commit Ergo V");
+                j += take;
+            }
+            if (learning && p.layers[l].router)
+                profile->observe(l,std::span(batch_routes).subspan(l*d.experts.size(),size_t(prefix)*p.top_k),decode);
+        }
+        if (i+1 == dev.size() && draft) {
+            const size_t stride = size_t(p.embd)*draft->p.taps.size();
+            for (int j = std::max(0,prefix-draft->ring); j < prefix; ++j)
+                draft->inject(tap_rows.data()+size_t(j)*stride,pos+j);
+        }
     }
 
     void commit_batch(int prefix) {
@@ -1216,41 +1314,109 @@ struct Model::Impl {
             throw std::runtime_error("invalid Ergo batch commit");
         batch_size = 0;
         if (!prefix) return;
-        const size_t kv = size_t(p.kv_heads)*p.head_dim;
         for (size_t i = 0; i < dev.size(); ++i) {
             auto& d = *dev[i];
             d.select();
-            for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l) {
-                const auto& z = w[l];
-                // In a small SWA window an entire prefix may wrap. Keep only the
-                // newest cap rows, copying at most two non-overlapping spans.
-                for (int j = std::max(0,prefix-z.cap); j < prefix;) {
-                    const int slot = (batch_pos+j)%z.cap, take = std::min(z.cap-slot,prefix-j);
-                    const size_t n = size_t(take)*kv*sizeof(__half), src = size_t(j)*kv, dst = size_t(slot)*kv;
-                    ck(cudaMemcpyAsync(z.keys+dst,z.batch_keys+src,n,cudaMemcpyDeviceToDevice,d.stream),"commit Ergo K");
-                    ck(cudaMemcpyAsync(z.vals+dst,z.batch_vals+src,n,cudaMemcpyDeviceToDevice,d.stream),"commit Ergo V");
-                    j += take;
-                }
-                if (learning && p.layers[l].router)
-                    profile->observe(l,std::span(batch_routes).subspan(l*experts.size(),size_t(prefix)*p.top_k),decode);
-            }
-            if (i+1 == dev.size() && draft) {
-                const size_t stride = size_t(p.embd)*draft->p.taps.size();
-                for (int j = std::max(0,prefix-draft->ring); j < prefix; ++j)
-                    draft->inject(tap_rows.data()+size_t(j)*stride,batch_pos+j);
-            }
+            commit_device(d,i,batch_pos,prefix);
             d.sync();
         }
+    }
+
+    void prefill_pair(std::span<const int> tokens, int pos, std::span<float> logits) {
+        if (!pipeline || decode || batch_size || tokens.size()!=size_t(2*batch) || pos<0 || 2*batch>ctx-pos ||
+            (!logits.empty() && logits.size()!=size_t(p.vocab)) ||
+            std::ranges::any_of(tokens,[&](int tok) { return tok<0 || tok>=p.vocab; }))
+            throw std::runtime_error("invalid Ergo prefill pair");
+        const size_t bytes = size_t(p.embd)*batch*sizeof(float);
+        PipelineLinks links(dev.size()-1);
+        std::vector<std::future<void>> workers;
+        workers.reserve(dev.size());
+        std::exception_ptr failure;
+        try {
+            for (size_t i = 0; i < dev.size(); ++i) {
+                workers.push_back(std::async(std::launch::async,[&,i] {
+                    auto& d = *dev[i];
+                    try {
+                        d.select();
+                        const bool last = i+1 == dev.size();
+                        for (int chunk = 0; chunk < 2; ++chunk) {
+                            // A peer transfer reads batch_state itself. A staged
+                            // transfer reads a separate pinned buffer per link.
+                            if (chunk && !last && peer[i+1] && !links.wait(i,chunk-1,false)) return;
+                            if (!i) batch_embed(d,tokens.subspan(size_t(chunk)*batch,batch));
+                            else {
+                                if (!links.wait(i-1,chunk,true)) return;
+                                const auto& src = *dev[i-1];
+                                if (peer[i]) batch_peer(d,src,bytes);
+                                else ck(cudaMemcpyAsync(d.batch_state,src.outbound.get(),bytes,cudaMemcpyHostToDevice,d.stream),
+                                        "upload Ergo pipeline activations");
+                                d.sync();
+                                links.mark(i-1,chunk,false);
+                            }
+                            const int at = pos+chunk*batch;
+                            batch_layers(d,i,at,batch,nullptr);
+                            if (last && chunk) batch_logits(d,batch,logits,false);
+                            if (!last && !peer[i+1]) {
+                                if (chunk && !links.wait(i,chunk-1,false)) return;
+                                ck(cudaMemcpyAsync(d.outbound.get(),d.batch_state,bytes,cudaMemcpyDeviceToHost,d.stream),
+                                   "download Ergo pipeline activations");
+                            }
+                            finish_batch_layers(d);
+                            if (!last) links.mark(i,chunk,true);
+                            // The activation handoff needs no KV from this GPU.
+                            // Commit locally before reusing provisional rows.
+                            commit_device(d,i,at,batch);
+                            d.sync();
+                        }
+                    } catch (...) {
+                        links.abort();
+                        throw;
+                    }
+                }));
+            }
+        } catch (...) {
+            failure = std::current_exception();
+            links.abort();
+        }
+        for (auto& worker : workers) {
+            try { worker.get(); }
+            catch (...) { if (!failure) failure = std::current_exception(); }
+        }
+        if (failure) {
+            // A worker can leave on a cancelled link with kernels still queued.
+            for (const auto& d : dev) {
+                if (cudaSetDevice(d->id)==cudaSuccess) (void)cudaStreamSynchronize(d->stream);
+            }
+            std::rethrow_exception(failure);
+        }
+    }
+
+    ExpertStats stats() const {
+        ExpertStats total;
+        for (const auto& d : dev) {
+            total.hit += d->stat.hit;
+            total.staged += d->stat.staged;
+            total.bytes += d->stat.bytes;
+            total.uploads += d->stat.uploads;
+            total.cache_hits += d->stat.cache_hits;
+            total.pp_cache_hits += d->stat.pp_cache_hits;
+        }
+        return total;
     }
 };
 
 Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
-             ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention)
-    : impl_(std::make_unique<Impl>(p, ctx, reserve, s, draft, batch, profile,cache_slots,prefill_cache_slots,attention)) {}
+             ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, bool provision_pipeline)
+    : impl_(std::make_unique<Impl>(p,ctx,reserve,s,draft,batch,profile,cache_slots,prefill_cache_slots,attention,
+                                  provision_pipeline)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
 void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {
     impl_->eval_batch(tok,pos,logits,all,trace);
+}
+bool Model::has_prefill_pipeline() const { return impl_->pipeline; }
+void Model::prefill_pair(std::span<const int> tok, int pos, std::span<float> logits) {
+    impl_->prefill_pair(tok,pos,logits);
 }
 void Model::commit_batch(int prefix) { impl_->commit_batch(prefix); }
 void Model::set_expert_phase(bool decode) { impl_->decode = decode; }
@@ -1259,6 +1425,6 @@ std::vector<Proposal> Model::propose(int token, int pos, int count, float min_co
     return impl_->propose(token,pos,count,min_confidence);
 }
 const Placement& Model::placement() const { return impl_->layout; }
-ExpertStats Model::stats() const { return impl_->stat; }
+ExpertStats Model::stats() const { return impl_->stats(); }
 void Model::memory_report(std::ostream& out) const { impl_->memory_report(out); }
 } // namespace ergo
