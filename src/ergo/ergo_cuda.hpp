@@ -9,13 +9,14 @@
 namespace ergo {
 
 struct ExpertStats {
-    uint64_t hit{}, staged{}, bytes{}, uploads{}, cache_hits{};
+    uint64_t hit{}, staged{}, bytes{}, uploads{}, cache_hits{}, pp_cache_hits{};
 };
 
 class Model {
 public:
     Model(const Pack&, int context, uint64_t reserve, const std::vector<int>& split,
-          const DraftPack* draft = nullptr, int batch = 1, ExpertProfile* profile = nullptr, int cache_slots = 0);
+          const DraftPack* draft = nullptr, int batch = 1, ExpertProfile* profile = nullptr,
+          int cache_slots = 0, int prefill_cache_slots = 0);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;

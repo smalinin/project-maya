@@ -271,7 +271,8 @@ struct Session {
                   << " expert_uploads=" << s.uploads-before.uploads
                   << " expert_static_hits=" << gpu-cache << " expert_cache_hits=" << cache
                   << " pp_staged=" << before.staged-start_pp.staged << " pp_uploads=" << before.uploads-start_pp.uploads
-                  << " pp_expert_mib=" << double(before.bytes-start_pp.bytes)/MiB;
+                  << " pp_expert_mib=" << double(before.bytes-start_pp.bytes)/MiB
+                  << " pp_cache_hits=" << before.pp_cache_hits-start_pp.pp_cache_hits;
         if (draft_max)
             std::cout << " ds_attempts=" << attempts << " ds_accepted=" << accepted << " ds_offered=" << offered;
         if (batch_verify) std::cout << " ds_batches=" << batches;
@@ -282,7 +283,7 @@ struct Session {
 
 int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace_path,
           std::string_view logits_path, const DraftPack* draft, int draft_max, float min_confidence,
-          int prefill_batch, bool batch_verify, ExpertProfile* profile, int cache_slots) {
+          int prefill_batch, bool batch_verify, ExpertProfile* profile, int cache_slots, int prefill_cache_slots) {
     std::ofstream trace, logits_out;
     if (!trace_path.empty()) {
         trace.open(std::string(trace_path));
@@ -293,7 +294,8 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
         logits_out.open(std::string(logits_path),std::ios::binary);
         if (!logits_out) throw std::runtime_error("cannot open Ergo logits output");
     }
-    Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),profile,cache_slots);
+    Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),
+                profile,cache_slots,prefill_cache_slots);
     Session session{p,model,profile,context,trace.is_open() ? &trace : nullptr,logits_out.is_open() ? &logits_out : nullptr,
                     draft ? draft_max : 0,prefill_batch,batch_verify,min_confidence,{},std::vector<float>(size_t(p.vocab))};
     const auto& placement = model.placement();
@@ -303,7 +305,7 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
               << " prefill_batch=" << prefill_batch
               << " expert_profile=" << (profile && profile->loaded() ? "loaded" : "off")
               << " expert_learning=" << int(profile && profile->learning())
-              << " expert_cache_slots=" << cache_slots;
+              << " expert_cache_slots=" << cache_slots << " prefill_cache_slots=" << prefill_cache_slots;
     if (draft) std::cout << " draft_gpu=" << placement.devices.size()-1 << " draft_verify=" << (batch_verify ? "batch" : "serial");
     std::cout << '\n';
     model.memory_report(std::cout);

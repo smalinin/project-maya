@@ -11,7 +11,7 @@ namespace ergo {
 #ifdef MAYA_ERGO_CUDA
 int serve(const Pack&, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace, std::string_view logits_out,
           const DraftPack* draft, int draft_max, float min_confidence, int prefill_batch, bool batch_verify,
-          ExpertProfile* profile, int cache_slots);
+          ExpertProfile* profile, int cache_slots, int prefill_cache_slots);
 std::vector<uint64_t> cuda_budgets();
 #endif
 namespace {
@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
         int context = 8192;
         uint64_t reserve = 1024 * MiB;
         std::filesystem::path model, drafter, profile_in, profile_out;
-        int draft_max = 3, prefill_batch = 1, cache_slots = 0;
+        int draft_max = 3, prefill_batch = 1, cache_slots = 0, prefill_cache_slots = 0;
         bool batch_verify = false;
         float min_confidence = 0.f;
         std::vector<uint64_t> budgets;
@@ -72,7 +72,8 @@ int main(int argc, char** argv) {
                              "  --prefill-batch <1..32>           group expert uploads across prompt tokens (default 1)\n"
                              "  --expert-profile <file>          preload experts from a saved profile\n"
                              "  --expert-profile-save <file>     resume and save expert counts after each request\n"
-                             "  --expert-cache-slots <0..128>    decode LRU slots per GPU from the existing weight budget\n"
+                             "  --expert-cache-slots <0..128>    total dynamic slots per GPU from the existing weight budget\n"
+                             "  --prefill-expert-cache-slots N  reserve N of those slots for prefill (default 0)\n"
                              "  --trace <path>                    write per-token diagnostics in serve mode\n"
                              "  --logits-out <path>               write a float32 logits row per successful request\n"
                              "  --dspark <path>                   optional Ergo DSpark GGUF (default off)\n"
@@ -94,6 +95,7 @@ int main(int argc, char** argv) {
             else if (a == "--expert-profile") profile_in = arg();
             else if (a == "--expert-profile-save") profile_out = arg();
             else if (a == "--expert-cache-slots") cache_slots = int_option(arg());
+            else if (a == "--prefill-expert-cache-slots") prefill_cache_slots = int_option(arg());
             else if (a == "--dspark") drafter = arg();
             else if (a == "--draft-verify") {
                 const auto mode = arg();
@@ -118,6 +120,10 @@ int main(int argc, char** argv) {
         if (server && !budgets.empty()) throw std::runtime_error("--gpu-budget-mib is only for offline planning");
         if (prefill_batch < 1 || prefill_batch > max_batch) throw std::runtime_error("--prefill-batch must be in [1,32]");
         if (cache_slots > max_expert_cache_slots) throw std::runtime_error("--expert-cache-slots must be in [0,128]");
+        if (prefill_cache_slots > cache_slots)
+            throw std::runtime_error("--prefill-expert-cache-slots must not exceed --expert-cache-slots");
+        if (prefill_cache_slots && prefill_batch < 2)
+            throw std::runtime_error("--prefill-expert-cache-slots requires --prefill-batch of at least 2");
         Pack p(model);
         auto profile = (profile_in.empty() && profile_out.empty()) ? nullptr :
             std::make_unique<ExpertProfile>(p,profile_in,profile_out);
@@ -128,7 +134,7 @@ int main(int argc, char** argv) {
         if (server) {
 #ifdef MAYA_ERGO_CUDA
             return serve(p,context,reserve,split,trace,logits_out,draft.get(),draft_max,min_confidence,prefill_batch,
-                         batch_verify,profile.get(),cache_slots);
+                         batch_verify,profile.get(),cache_slots,prefill_cache_slots);
 #else
             throw std::runtime_error("serve requires the CUDA build of maya-ergo");
 #endif
@@ -142,12 +148,14 @@ int main(int argc, char** argv) {
             std::cout << std::fixed << std::setprecision(1);
             for (size_t i = 0; i < fit.devices.size(); ++i) {
                 const auto& d = fit.devices[i];
+                const int pp_slots = prefill_cache_share(d.cache_slots,prefill_cache_slots);
                 const auto mb = [](uint64_t b) { return double(b) / MiB; };
                 std::cout << "GPU " << i << " layers " << d.begin << "-" << d.end - 1
                           << " fixed=" << mb(d.fixed) << " KV=" << mb(d.kv) << " staging=" << mb(d.staging)
                           << " batch=" << mb(d.batch)
                           << " resident=" << mb(d.resident) << " expert_cache=" << mb(d.expert_cache)
-                          << " cache_slots=" << d.cache_slots << " budget=" << mb(d.budget) << " MiB\n";
+                          << " cache_slots=" << d.cache_slots << " prefill_slots=" << pp_slots
+                          << " decode_slots=" << d.cache_slots-pp_slots << " budget=" << mb(d.budget) << " MiB\n";
             }
             if (draft)
                 std::cout << "DSpark GPU " << fit.devices.size()-1 << ": "

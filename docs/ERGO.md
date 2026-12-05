@@ -90,6 +90,17 @@ and `expert_cache_hits` distinguish fixed and dynamic VRAM hits, and
 disable the cache. Setup preserves an explicit size on reconfiguration.
 The standalone engine defaults to zero when the flag is omitted.
 
+`--prefill-expert-cache-slots 32` reserves 32 of those slots for batched
+prefill, leaving 32 for decode with a 64-slot pool. It is off by default
+and requires `--prefill-batch` of at least 2. Each GPU ranks its cold
+experts by how often they appeared in its last four completed prompt
+batches. Unselected weights use the usual staging buffer without evicting
+selected weights or the decode cache. Prefill history stays in the process
+and is not part of the hot expert profile. The split does not change the
+total VRAM budget. `--plan` reports `prefill_slots` and `decode_slots`, and
+`pp_cache_hits` counts avoided expert uploads. Setup keeps an explicit
+prefill share when reconfiguring the same model.
+
 For numerical comparisons, `--serve --logits-out path.bin` writes one row of
 float32 logits in vocabulary order at the end of each completed request.
 Use requests with zero output tokens to dump logits at prompt checkpoints.

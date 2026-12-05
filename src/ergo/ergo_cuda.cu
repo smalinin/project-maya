@@ -255,6 +255,8 @@ private:
 #endif
 };
 
+enum class ExpertUse { transient, decode, prefill };
+
 struct Dev {
     explicit Dev(int index) : id(index) {
         ck(cudaSetDevice(id), "select CUDA device");
@@ -293,9 +295,11 @@ struct Dev {
     float *batch_state{}, *batch_x{}, *batch_branch{}, *batch_router{}, *batch_results{}, *batch_gains{};
     int8_t* q8{};
     uint8_t* stage{};
-    uint8_t* cached_weights{};
+    uint8_t *cached_weights{}, *prefill_weights{};
     size_t cache_stride{}, cache_first{};
+    int prefill_slots{};
     std::unique_ptr<ExpertCache> cache;
+    std::unique_ptr<PrefillExpertCache> prefill_cache;
     int* token{};
 };
 struct Weights {
@@ -602,7 +606,7 @@ struct Model::Impl {
     std::vector<float> tap_rows, anchor_row;
 
     Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
-         int width_batch, ExpertProfile* expert_profile, int cache_slots)
+         int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots)
         : p(pack), ctx(context), batch(width_batch),
           layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots)),
           w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false), logits_router(size_t(p.experts)),
@@ -654,7 +658,14 @@ struct Model::Impl {
                 d->cache_first = a.begin;
                 d->cache_stride = a.staging;
                 d->cached_weights = d->alloc(a.expert_cache);
-                d->cache = std::make_unique<ExpertCache>(a.cache_slots,(a.end-a.begin)*p.experts);
+                d->prefill_slots = prefill_cache_share(a.cache_slots,prefill_cache_slots);
+                const int decode_slots = a.cache_slots-d->prefill_slots;
+                const size_t keys = (a.end-a.begin)*p.experts;
+                if (decode_slots) d->cache = std::make_unique<ExpertCache>(decode_slots,keys);
+                if (d->prefill_slots) {
+                    d->prefill_weights = d->cached_weights+size_t(decode_slots)*d->cache_stride;
+                    d->prefill_cache = std::make_unique<PrefillExpertCache>(d->prefill_slots,keys);
+                }
             }
             if (i == 0) { emb = d->weight(p.embedding,reader); d->token = d->alloc<int>(1); }
             if (i+1 == layout.devices.size()) {
@@ -848,7 +859,7 @@ struct Model::Impl {
     }
 
     const uint8_t* expert_weights(Dev& d, const Layer& t, const Weights& z, size_t l, int e, uint64_t rows,
-                                  bool allow_cache = false) {
+                                  ExpertUse use) {
         const int slot = resident_slot[l][e];
         if (slot >= 0) {
             stat.hit += rows;
@@ -856,9 +867,9 @@ struct Model::Impl {
         }
         const size_t up = t.up_exps->expert_bytes(), down = t.down_exps->expert_bytes();
         auto* dst = d.stage;
-        size_t key = 0, cached = ExpertCache::miss;
-        if (allow_cache && d.cache) {
-            key = (l-d.cache_first)*p.experts+e;
+        const size_t key = (l-d.cache_first)*p.experts+e;
+        size_t cached = ExpertCache::miss;
+        if (use == ExpertUse::decode && d.cache) {
             cached = d.cache->find(key);
             if (cached != ExpertCache::miss) {
                 stat.hit += rows;
@@ -867,12 +878,25 @@ struct Model::Impl {
             }
             cached = d.cache->reserve();
             dst = d.cached_weights + cached*d.cache_stride;
+        } else if (use == ExpertUse::prefill && d.prefill_cache) {
+            d.prefill_cache->observe(key);
+            cached = d.prefill_cache->find(key);
+            if (cached != PrefillExpertCache::miss) {
+                stat.hit += rows;
+                ++stat.pp_cache_hits;
+                return d.prefill_weights + cached*d.cache_stride;
+            }
+            cached = d.prefill_cache->reserve(key);
+            if (cached != PrefillExpertCache::miss) dst = d.prefill_weights + cached*d.cache_stride;
         }
         // An older expert's kernels on this stream finish before its slot is
         // overwritten. Do not publish a slot if only one of the copies queued.
         ck(cudaMemcpyAsync(dst,t.up_exps->expert(e),up,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert up");
         ck(cudaMemcpyAsync(dst+up,t.down_exps->expert(e),down,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert down");
-        if (cached != ExpertCache::miss) d.cache->publish(cached,key);
+        if (cached != ExpertCache::miss) {
+            if (use == ExpertUse::decode) d.cache->publish(cached,key);
+            else d.prefill_cache->publish(cached,key);
+        }
         stat.staged += rows;
         ++stat.uploads;
         stat.bytes += up + down;
@@ -892,7 +916,7 @@ struct Model::Impl {
         if (trace) *trace << "route " << pos << ' ' << l;
         for (int j = 0; j < p.top_k; ++j) {
             const int e = selected[j];
-            const auto* q = expert_weights(d,t,z,l,e,1,decode);
+            const auto* q = expert_weights(d,t,z,l,e,1,decode ? ExpertUse::decode : ExpertUse::transient);
             const float weight = probabilities[e] / denom * p.expert_scale;
             if (trace) *trace << ' ' << e << ':' << weight;
             expert_mlp(d,t,q,d.x);
@@ -943,7 +967,7 @@ struct Model::Impl {
                 const int e = experts[order[from]];
                 int to = from+1;
                 while (to < pairs && experts[order[to]] == e) ++to;
-                const auto* q = expert_weights(d,t,z,l,e,to-from);
+                const auto* q = expert_weights(d,t,z,l,e,to-from,decode ? ExpertUse::transient : ExpertUse::prefill);
                 for (; from < to; ++from) {
                     const int at = order[from];
                     expert_mlp(d,t,q,d.batch_x+size_t(at/top)*n);
@@ -991,6 +1015,7 @@ struct Model::Impl {
                        << " drafter=" << (draft && i+1 == dev.size() ? draft->bytes : 0)
                        << " batch=" << l.batch
                        << " expert_cache=" << l.expert_cache << " cache_slots=" << l.cache_slots
+                       << " prefill_slots=" << d.prefill_slots << " decode_slots=" << l.cache_slots-d.prefill_slots
                        << " act=" << d.allocated-l.fixed-l.resident-l.expert_cache-l.kv-(draft && i+1 == dev.size() ? draft->bytes : 0)
                        << " slots=" << hot << " layers=" << l.begin << '-' << l.end-1 << '\n';
         }
@@ -1053,6 +1078,7 @@ struct Model::Impl {
             } else {
                 ck(cudaMemcpyAsync(d.batch_state,transfer,bytes,cudaMemcpyHostToDevice,d.stream),"upload Ergo batch activations");
             }
+            if (!decode && d.prefill_cache) d.prefill_cache->begin_batch();
             for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l)
                 run_batch_layer(d,l,pos,count,trace);
             if (i+1 < dev.size() && !peer[i+1])
@@ -1069,6 +1095,7 @@ struct Model::Impl {
             }
             ck(cudaPeekAtLastError(),"launch Ergo batch kernels");
             d.sync();
+            if (!decode && d.prefill_cache) d.prefill_cache->end_batch();
         }
         batch_pos = pos;
         batch_size = count;
@@ -1108,8 +1135,8 @@ struct Model::Impl {
 };
 
 Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
-             ExpertProfile* profile, int cache_slots)
-    : impl_(std::make_unique<Impl>(p, ctx, reserve, s, draft, batch, profile,cache_slots)) {}
+             ExpertProfile* profile, int cache_slots, int prefill_cache_slots)
+    : impl_(std::make_unique<Impl>(p, ctx, reserve, s, draft, batch, profile,cache_slots,prefill_cache_slots)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
 void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {

@@ -50,6 +50,7 @@ class ErgoSetup(unittest.TestCase):
                 args = self.configure(old_args)
                 self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "64")
                 self.assertEqual(maya.flag_value(args, "--prefill-batch"), "32")
+                self.assertNotIn("--prefill-expert-cache-slots", args)
 
     def test_reconfiguration_preserves_explicit_prefill_batch(self):
         for value in ("1", "8", "16"):
@@ -63,6 +64,11 @@ class ErgoSetup(unittest.TestCase):
             with self.subTest(value=value):
                 args = self.configure(["--expert-cache-slots", value])
                 self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), value)
+
+    def test_reconfiguration_preserves_explicit_prefill_cache(self):
+        args = self.configure(["--prefill-expert-cache-slots", "32"])
+        self.assertEqual(maya.flag_value(args, "--prefill-expert-cache-slots"), "32")
+        self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "64")
 
 
 if __name__ == "__main__":
