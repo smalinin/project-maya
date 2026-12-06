@@ -35,6 +35,18 @@ metadata. Compact's mixed IQ2_XXS and Q2_K expert weights run directly from
 the GGUF. Setup creates a separate hot expert profile for Compact. Do not
 reuse expert counts or a TG split calibration from a different Ergo GGUF.
 
+During ordinary decode, fully resident layers with eight selected experts,
+IQ2_XXS up weights and IQ2_XXS or Q2_K down weights can route and run the
+experts on CUDA without a host synchronization at each layer. Expert results
+are normalized individually and accumulated in route order. Profile learning
+and split recording read those expert IDs back once per GPU. Layers with
+nonresident experts, RHT256, DSpark and tensor tracing use host routing.
+The resident route uses the same FP32 rounding boundaries on CUDA and in
+its host reference. `decode_expert_up=reference` selects that host path for
+a native request. `MAYA_ERGO_GPU_ROUTER=0` disables the new route at startup
+and uses the original host sigmoid. `gpu_routed_layers` counts layers run
+by the CUDA path.
+
 ## Magnitude IQ2_XXS GGUF
 
 Magnitude's Ergo GGUF uses the same text graph, but its dense tensors store
@@ -103,7 +115,13 @@ Benchmark it against `--draft-verify serial` and no drafter on your workload.
 
 ## Batched prefill
 
-Setup uses `--prefill-batch 32` by default. For new profiles and missing
+Setup uses `--prefill-batch 32` by default. It can be raised to 512 in
+a run profile. Larger batches reserve more VRAM for provisional KV and
+batched projections, which can displace resident experts. Check `--plan`
+for both workspace and non-resident weights. The setting controls prompt
+processing, not the number of draft tokens verified in decode.
+
+For new profiles and missing
 options during reconfiguration, it also sets `--prefill-attention batched`
 on 128-wide heads, `--prefill-experts grouped`, and `--prefill-pipeline 2`
 on multiple GPUs without DSpark. Magnitude profiles also default to
@@ -135,7 +153,7 @@ Setup preserves the flag. On an engine launched with the pipeline active,
 native `GEN` can set `prefill_pipeline=1` or `2` without invalidating the
 prefix. `PP_PIPELINE pairs=N` reports the number of overlapped pairs.
 
-`--prefill-experts grouped` shares IQ2_S or RHT256 IQ2_XXS expert weights across several
+`--prefill-experts grouped` shares IQ2_S or IQ2_XXS expert weights across several
 prompt tokens in one projection. It retains the scalar path for single
 routed rows, other quant formats, decode and speculative verification.
 This mode requires `--prefill-batch` of at least 2. Affected
@@ -144,7 +162,12 @@ per GPU for Ergo IQ2_S at batch 32). RHT256 additionally reserves rotation
 scratch. Expert cache and pipeline policies
 are unchanged. With grouped workspace reserved, native `GEN` may select either mode
 with `prefill_experts=reference|grouped` without rebuilding the prefix.
-`pp_group_rows` and `pp_group_calls` count grouped work. With MXFP8 workspace
+`pp_group_rows` and `pp_group_calls` count grouped work. This setting also
+batches Q8_0 attention projections with Q4_K or Q8_0 feed-forward
+projections, as used in Compact. The plan includes the extra workspace for
+eligible layers. `MAYA_ERGO_PREFILL_PROJECTIONS=0` selects row-wise projections
+at the same planned placement for comparisons. `pp_quant_batches` counts layers
+processed in this path. With MXFP8 workspace
 reserved, `prefill_mxfp8=reference|grouped` selects the MXFP8 projection path
 and rebuilds the prefix on a mode change. `pp_mxfp8_batches` counts layers
 and batches processed by that path.

@@ -10,7 +10,7 @@ import tempfile
 
 
 def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, magnitude=None, basis=None,
-            context=64, both_routed=False, compact=None, mixed_q2=False):
+            context=64, both_routed=False, compact=None, mixed_q2=False, top_k=2, quant_projections=False):
     rng = random.Random(871901)
     width, hidden = (256,256) if iq2 or magnitude else (8,12)
     vocab = 8
@@ -23,6 +23,15 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
         mx = ("token_embd.weight","output.weight","attn_qkv.weight","attn_q.weight","attn_k.weight",
               "attn_v.weight","attn_output.weight","ffn_up.weight","ffn_down.weight",
               "ffn_up_shexp.weight","ffn_down_shexp.weight")
+        role = name.split(".",2)[-1] if name.startswith("blk.") else name
+        if quant_projections and role in mx:
+            if "_shexp" in role:
+                blocks = (struct.pack("<ee",.002,.001)+rng.randbytes(140) for _ in range(math.prod(shape)//256))
+                tensor_maps[shard][name]=(shape,12,b"".join(blocks))
+            else:
+                blocks = (struct.pack("<e",.002)+rng.randbytes(32) for _ in range(math.prod(shape)//32))
+                tensor_maps[shard][name]=(shape,8,b"".join(blocks))
+            return
         if magnitude and len(shape)==2 and shape[0]%32==0 and name.split(".")[-2]+"."+name.split(".")[-1] in mx:
             k,n = shape
             exps = [rng.randrange(121,127) for _ in range(k*n//32)]
@@ -143,7 +152,7 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
     vals = {"block_count":len(expert_counts),"context_length":context,"embedding_length":width,"feed_forward_length":hidden,
             "attention.head_count":2,"attention.head_count_kv":1,"attention.key_length":head_dim,
             "attention.value_length":head_dim,"attention.sliding_window":3,"leading_dense_block_count":int(not expert_counts[0]),
-            "expert_count":max(expert_counts),"expert_used_count":2,"expert_gating_func":2,
+            "expert_count":max(expert_counts),"expert_used_count":top_k,"expert_gating_func":2,
             "expert_shared_count":1,"expert_feed_forward_length":hidden,"expert_shared_feed_forward_length":hidden}
     if compact is not None:
         del vals["expert_count"], vals["attention.value_length"]
@@ -191,7 +200,7 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
             for tensors in tensor_maps for name, (shape, kind, values) in tensors.items() if kind == 0}
 
 
-def draft_fixture(path, preferred=1, *, wrong_vocab=False):
+def draft_fixture(path, preferred=1, *, wrong_vocab=False, width=8, context_sensitive=False):
     """Minimal F32 DSpark with a controlled Markov preference and a wrapping window."""
     rng = random.Random(2315)
     fmt = bytearray()
@@ -203,7 +212,7 @@ def draft_fixture(path, preferred=1, *, wrong_vocab=False):
     def entry(key,t,payload):
         return text(key)+struct.pack("<I",t)+payload
 
-    scalar = {"embedding_length":8,"feed_forward_length":12,"attention.head_count":2,
+    scalar = {"embedding_length":width,"feed_forward_length":12,"attention.head_count":2,
               "attention.head_count_kv":1,"attention.key_length":4,"attention.value_length":4,
               "attention.sliding_window":3,"block_size":4,"block_count":1}
     meta=[entry("general.architecture",8,text("dflash")),
@@ -220,20 +229,20 @@ def draft_fixture(path, preferred=1, *, wrong_vocab=False):
     values = {}
     def put(name,shape,const=None):
         values[name]=(shape,[rng.uniform(-0.2,0.2) if const is None else const for _ in range(math.prod(shape))])
-    put("fc.weight",[16,8])
-    put("enc.output_norm.weight",[8],1)
-    put("output_norm.weight",[8],1)
+    put("fc.weight",[width*2,width])
+    put("enc.output_norm.weight",[width],1)
+    put("output_norm.weight",[width],1)
     put("markov_w1.weight",[4,8])
     put("markov_w2.weight",[4,8])
     values["markov_w2.bias"]=([8],[100. if i==preferred else 0. for i in range(8)])
-    put("conf_proj.weight",[12],0.0)
+    put("conf_proj.weight",[width+4],None if context_sensitive else 0.0)
     put("conf_proj.bias",[1],4)
     for k in ("attn_norm","ffn_norm"):
-        put("blk.0."+k+".weight",[8],1)
+        put("blk.0."+k+".weight",[width],1)
     for k in ("attn_q_norm","attn_k_norm"):
         put("blk.0."+k+".weight",[4],1)
-    for k, shape in (("attn_q",[8,8]),("attn_k",[8,4]),("attn_v",[8,4]),("attn_output",[8,8]),
-                     ("ffn_up",[8,12]),("ffn_down",[12,8]),("ffn_gate",[8,12])):
+    for k, shape in (("attn_q",[width,8]),("attn_k",[width,4]),("attn_v",[width,4]),("attn_output",[8,width]),
+                     ("ffn_up",[width,12]),("ffn_down",[12,width]),("ffn_gate",[width,12])):
         put("blk.0."+k+".weight",shape)
     # Model the large, unnormalized V seen in real Ergo DSpark. Narrowing
     # these projections to half produces Inf and the drafter stops proposing.
@@ -361,9 +370,15 @@ def main():
         r=run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--layer-split","2,1")
         assert r.returncode==0 and "non-resident routed weights=0" in r.stdout,r
         weights=fixture(parts)
-        for value in ("0","33"):
+        for value in ("0","513"):
             r = run("--check","--prefill-batch",value)
             assert r.returncode and "--prefill-batch" in r.stderr,r
+        for value in ("33","128","256","512"):
+            r = run("--check","--prefill-batch",value)
+            assert r.returncode==0,r
+        # A maximum width larger than the context must not allocate unreachable rows.
+        short=["--plan","--gpu-budget-mib","2048,2048","--max-context","16","--prefill-batch"]
+        assert run(*short,"512").stdout==run(*short,"16").stdout
         r = run("--check","--draft-verify","unknown")
         assert r.returncode and "--draft-verify" in r.stderr,r
         r = run("--check","--prefill-attention","unknown")
@@ -410,10 +425,11 @@ def main():
         draft_fixture(draft)
         r = run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--dspark",str(draft))
         assert r.returncode == 0 and "DSpark GPU 1:" in r.stdout, r
-        fixture(parts,iq2=True)
-        r = run("--plan","--gpu-budget-mib","2048,2048","--max-context","64","--prefill-batch","24",
-                "--prefill-experts","grouped")
-        assert r.returncode==0 and r.stdout.count("expert_group_rows=16")==1 and "expert_group_rows=0" in r.stdout,r
+        for iq2 in (22,16):
+            fixture(parts,iq2=iq2)
+            r = run("--plan","--gpu-budget-mib","2048,2048","--max-context","64","--prefill-batch","24",
+                    "--prefill-experts","grouped")
+            assert r.returncode==0 and r.stdout.count("expert_group_rows=16")==1 and "expert_group_rows=0" in r.stdout,r
         for kind,msg in (("magnitude-scales","UE8M0 scale"),("magnitude-recipe","operand recipe")):
             fixture(parts,magnitude="encoded",bad=kind)
             r=run("--check")
@@ -436,6 +452,15 @@ def main():
         basis.write_text(basis.read_text().replace(lines[1].split()[1],"0"*16))
         r=run("--check","--rht-basis",str(basis))
         assert r.returncode and "different weights" in r.stderr,r
+
+        fixture(parts,magnitude="encoded",head_dim=128,iq2=True,basis=basis,context=1056)
+        plan=["--plan","--gpu-budget-mib","2048,2048","--max-context","1056","--rht-basis",str(basis),
+              "--prefill-attention","batched","--prefill-experts","grouped","--prefill-mxfp8","grouped"]
+        taken=[run(*plan,"--prefill-batch",str(width)) for width in (32,512)]
+        assert all(r.returncode==0 for r in taken),taken
+        scratch=lambda r:[float(line.split(" batch=")[1].split()[0]) for line in r.stdout.splitlines()
+                          if line.startswith("GPU ")]
+        assert len(scratch(taken[0]))==2 and all(b>a for a,b in zip(*map(scratch,taken))),taken
 
         fixture(parts)
         if args.gpu:
@@ -597,7 +622,6 @@ def main():
             assert "PP_PIPELINE pairs=1" in b.stdout,b
             output = bin_logits.read_bytes()
             assert len(output)==3*8*4 and output[8*4:2*8*4]==output[2*8*4:],b
-            fixture(parts,head_dim=128,iq2=True)
             in_ids = (ids+",")*5+ids
             commands = (f"GEN 0 {in_ids} prefill_experts=reference\n"
                         f"WRAP\nGEN 0 {in_ids} prefill_experts=grouped\n"
@@ -605,23 +629,25 @@ def main():
                         f"WRAP\nGEN 0 {in_ids},3 prefill_experts=reference\n"
                         f"WRAP\nGEN 3 {in_ids} prefill_experts=grouped\n"
                         f"WRAP\nGEN 3 {in_ids} prefill_experts=reference decode_expert_up=reference\n")
-            b = run("--serve","--max-context","64","--prefill-batch","24","--prefill-attention","batched",
-                    "--prefill-experts","grouped","--prefill-pipeline","2","--logits-out",str(bin_logits),
-                    input=commands,**args_gpu)
-            assert b.returncode==0 and "ERR " not in b.stdout,b
-            rows=b.stdout.splitlines()
-            assert any("pp_group_rows=96" in row.split() for row in rows if row.startswith("STAT ")),b
-            assert "tg_gpu1_h2d_mib=" in b.stdout and "pp_gpu1_uploads=" in b.stdout,b
-            final = [dict(word.split("=") for word in rows[i-1].split()[1:])
-                     for i,line in enumerate(rows) if line.startswith("DONE ")]
-            assert [int(f["decode_up_reused"]) for f in final[-2:]] == [3,0],final
-            assert [int(r.split()[8]) for r in rows if r.startswith("DONE ")]==[0,0,48,0,0,0],b
-            output=bin_logits.read_bytes()
-            assert len(output)==6*8*4,b
-            for i in range(0,len(output),2*8*4):
-                assert output[i:i+8*4]==output[i+8*4:i+16*4],b
-            emitted = [r for r in rows if r.startswith("T ")]
-            assert len(emitted)==6 and emitted[:3]==emitted[3:],b
+            for iq2 in (22,16):
+                fixture(parts,head_dim=128,iq2=iq2)
+                b = run("--serve","--max-context","64","--prefill-batch","24","--prefill-attention","batched",
+                        "--prefill-experts","grouped","--prefill-pipeline","2","--logits-out",str(bin_logits),
+                        input=commands,**args_gpu)
+                assert b.returncode==0 and "ERR " not in b.stdout,b
+                rows=b.stdout.splitlines()
+                assert any("pp_group_rows=96" in row.split() for row in rows if row.startswith("STAT ")),b
+                assert "tg_gpu1_h2d_mib=" in b.stdout and "pp_gpu1_uploads=" in b.stdout,b
+                final = [dict(word.split("=") for word in rows[i-1].split()[1:])
+                         for i,line in enumerate(rows) if line.startswith("DONE ")]
+                assert [int(f["decode_up_reused"]) for f in final[-2:]] == [3,0],final
+                assert [int(r.split()[8]) for r in rows if r.startswith("DONE ")]==[0,0,48,0,0,0],b
+                output=bin_logits.read_bytes()
+                assert len(output)==6*8*4,b
+                for i in range(0,len(output),2*8*4):
+                    assert output[i:i+8*4]==output[i+8*4:i+16*4],b
+                emitted = [r for r in rows if r.startswith("T ")]
+                assert len(emitted)==6 and emitted[:3]==emitted[3:],b
             outputs=[]
             for kind in ("encoded","gold"):
                 fixture(parts,magnitude=kind)
@@ -694,13 +720,40 @@ def main():
                   "--tg-split-profile",str(split_trace.with_suffix(".missing")),input=f"GEN 1 {ids17}\n",**args_gpu)
             assert d.returncode==0 and "Ergo TG calibration skipped" in d.stdout and "ERR " not in d.stdout,d
 
+            # Two real 512-row chunks, followed by a tail. This covers both
+            # scratch and pipeline handoff, with a SWA ring much smaller than the batch.
             fixture(parts,magnitude="encoded",head_dim=128,iq2=True,basis=basis,context=1056)
             large=",".join(str((j*3+j//7)%7) for j in range(1027))
             modes=["--serve","--max-context","1056","--rht-basis",str(basis),
                    "--prefill-attention","batched","--prefill-experts","grouped","--prefill-mxfp8","grouped"]
+            r=run(*modes,"--prefill-batch","512","--prefill-pipeline","2","--logits-out",str(bin_logits),
+                  input=f"GEN 0 {large} prefill_pipeline=1\nWRAP\nGEN 0 {large}\n",**args_gpu)
+            assert r.returncode==0 and "ERR " not in r.stdout,r
+            assert "PP 512 1027" in r.stdout and "PP 1024 1027" in r.stdout and "PP_PIPELINE pairs=1" in r.stdout,r
+            a,b=list(struct.iter_unpack("<8f",bin_logits.read_bytes()))
+            assert a==b and all(map(math.isfinite,a)),(a,b)
+            r=run(*modes,"--prefill-batch","32","--prefill-pipeline","1","--logits-out",str(bin_logits),
+                  input=f"GEN 0 {large}\n",**args_gpu)
+            assert r.returncode==0 and "ERR " not in r.stdout,r
+            assert list(struct.iter_unpack("<8f",bin_logits.read_bytes()))==[a],r
+
+            # With DSpark, both projection paths must feed the same captured
+            # layer inputs into the draft ring, not only produce the same target logits.
+            draft_fixture(draft,width=256,context_sensitive=True)
+            half=",".join(large.split(",")[:512])
+            r=run(*modes,"--prefill-batch","512","--dspark",str(draft),"--draft-verify","batch",
+                  "--trace",str(verify_trace),"--logits-out",str(bin_logits),
+                  input=f"GEN 3 {half}\nWRAP\nGEN 3 {half} prefill_mxfp8=reference\n",**args_gpu)
+            assert r.returncode==0 and "ERR " not in r.stdout,r
+            rows=verify_trace.read_text().splitlines()
+            proposals=[line for line in rows if line.startswith("draft ")]
+            assert proposals and len(proposals)%2==0 and proposals[:len(proposals)//2]==proposals[len(proposals)//2:],proposals
+            a,b=list(struct.iter_unpack("<8f",bin_logits.read_bytes()))
+            assert a==b and all(map(math.isfinite,a)),r
+
             fused=[]
             for minimum in ("0","1024"):
-                r=run(*modes,"--prefill-batch","32","--layer-split","1,1","--logits-out",str(bin_logits),
+                r=run(*modes,"--prefill-batch","512","--layer-split","1,1","--logits-out",str(bin_logits),
                       input=f"GEN 3 {large}\n",env={**args_gpu["env"],"MAYA_ERGO_TG_KV_SPLIT_MIN":minimum})
                 assert r.returncode==0 and "ERR " not in r.stdout,r
                 rows=r.stdout.splitlines()
@@ -744,6 +797,32 @@ def main():
             split_compact.write_text("\n".join(f)+"\n")
             s=run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--tg-split-profile",str(split_compact))
             assert s.returncode and "invalid routed expert index" in s.stderr,s
+
+            fixture(parts,compact=(0,8,11),head_dim=128,iq2=16,mixed_q2=True,
+                    top_k=8,quant_projections=True)
+            compact_prompt=",".join(str(1+i%6) for i in range(23))
+            outputs=[]
+            profiles=[]
+            for enabled in ("0","1"):
+                env={**args_gpu["env"],"MAYA_ERGO_GPU_ROUTER":enabled,
+                     "MAYA_ERGO_PREFILL_PROJECTIONS":enabled}
+                hot=Path(work)/f"resident-{enabled}.hot"
+                routes=Path(work)/f"resident-{enabled}.routes"
+                r=run("--serve","--max-context","32","--layer-split","2,1","--prefill-batch","10",
+                      "--prefill-pipeline","2","--prefill-experts","grouped",
+                      "--expert-profile-save",str(hot),"--tg-split-record",str(routes),
+                      "--logits-out",str(bin_logits),input=f"GEN 3 {compact_prompt}\n",env=env)
+                assert r.returncode==0 and "ERR " not in r.stdout,r
+                rows=r.stdout.splitlines()
+                stat=dict(field.split("=") for field in [s for s in rows if s.startswith("STAT ")][-1].split()[1:])
+                assert int(stat["gpu_routed_layers"])==6*int(enabled),stat
+                assert int(stat["pp_quant_batches"])==9*int(enabled),stat
+                assert "PP_PIPELINE pairs=1" in r.stdout and int(stat["expert_uploads"])==0,r
+                outputs.append(([s for s in rows if s.startswith("T ")],struct.unpack("<8f",bin_logits.read_bytes())))
+                profiles.append((hot.read_bytes(),routes.read_text().splitlines()[6:]))
+            assert outputs[0][0]==outputs[1][0] and len(outputs[0][0])==3,outputs
+            assert all(math.isclose(a,b,abs_tol=1e-5,rel_tol=1e-5) for a,b in zip(outputs[0][1],outputs[1][1])),outputs
+            assert profiles[0]==profiles[1],profiles
 
             # A normalized IQ2 fixture with both routed layers on one device.
             # Saturate one layer's saved counts so the planner has a clear,

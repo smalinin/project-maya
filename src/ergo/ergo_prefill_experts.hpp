@@ -25,7 +25,7 @@ inline bool grouped_experts_supported(const Layer& layer) {
     if (!layer.up_exps || !layer.down_exps) return false;
     const auto& up=*layer.up_exps; const auto& down=*layer.down_exps;
     return (up.type()==iq2_s_type && down.type()==iq2_s_type && !up.rht256 && !down.rht256) ||
-           (up.type()==iq2_xxs_type && down.type()==iq2_xxs_type && up.rht256 && down.rht256);
+           (up.type()==iq2_xxs_type && down.type()==iq2_xxs_type);
 }
 
 inline int prefill_expert_quant_width(const Pack& p) {

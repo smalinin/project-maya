@@ -11,7 +11,7 @@ namespace ergo {
 
 constexpr uint64_t MiB = 1ull << 20;
 constexpr uint64_t GiB = 1ull << 30;
-constexpr int max_batch = 32;
+constexpr int max_prefill_batch = 512;
 // Private to this GGUF dialect: other GGUF implementations assign type 43 differently.
 constexpr int magnitude_fp8_type = 43;
 constexpr int magnitude_scale_type = 24;
@@ -69,7 +69,7 @@ struct Pack {
 struct DevicePlan {
     size_t begin{}, end{};
     uint64_t fixed{}, kv{}, staging{}, batch{}, resident{}, budget{}, expert_cache{};
-    int cache_slots{}, prefill_expert_rows{}, prefill_mxfp8_ffn{};
+    int cache_slots{}, prefill_expert_rows{}, prefill_mxfp8_ffn{}, prefill_quant_ffn{};
 };
 
 struct Placement {

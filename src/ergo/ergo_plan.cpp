@@ -13,7 +13,9 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
                 bool grouped_experts, bool grouped_mxfp8) {
     const size_t n = p.layers.size(), g = budgets.size();
     if (ctx <= 0 || ctx > p.max_context) throw std::runtime_error("context outside model limit");
-    if (batch < 1 || batch > max_batch) throw std::runtime_error("Ergo batch must be in [1,32]");
+    if (batch < 1 || batch > max_prefill_batch)
+        throw std::runtime_error("Ergo batch must be in [1,"+std::to_string(max_prefill_batch)+"]");
+    batch = std::min(batch,ctx);
     if (cache_slots < 0 || cache_slots > max_expert_cache_slots)
         throw std::runtime_error("Ergo expert cache must be in [0,128] slots per GPU");
     if (g == 0 || g > n) throw std::runtime_error("need 1..n_layers GPU budgets");
@@ -51,9 +53,17 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
                     if (grouped_mxfp8_supported(l))
                         v.prefill_mxfp8_ffn=std::max(v.prefill_mxfp8_ffn,int(l.up->info->shape[1]));
                 }
-                if (v.prefill_mxfp8_ffn)
-                    v.batch += prefill_mxfp8_workspace(p,batch,v.prefill_mxfp8_ffn);
             }
+            if (grouped_experts) {
+                for (size_t i=a; i<b; ++i) {
+                    const auto& l=p.layers[i];
+                    if (grouped_quant_projections_supported(l))
+                        v.prefill_quant_ffn=std::max(v.prefill_quant_ffn,int(l.up->info->shape[1]));
+                }
+            }
+            const int ffn = std::max(v.prefill_mxfp8_ffn,v.prefill_quant_ffn);
+            if (ffn) v.batch += prefill_mxfp8_workspace(p,batch,ffn);
+            if (v.prefill_quant_ffn) v.batch += prefill_quant_workspace(p,batch,v.prefill_quant_ffn);
             if (prefill_attention && global[a]!=global[b])
                 v.batch += sizeof(float)*(2*uint64_t(batch)*p.heads*p.head_dim+
                                            prefill_attention_scores(batch,p.heads,ctx));

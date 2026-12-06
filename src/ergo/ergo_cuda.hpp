@@ -21,8 +21,8 @@ static_assert(tg_phase_names.size()==size_t(TgPhase::count));
 
 struct ExpertStats {
     uint64_t hit{}, staged{}, bytes{}, uploads{}, cache_hits{}, pp_cache_hits{};
-    uint64_t pp_mxfp8_batches{}, pp_group_calls{}, pp_group_rows{};
-    uint64_t stage_host_ns{}, decode_device_ns{}, decode_up_reused{};
+    uint64_t pp_mxfp8_batches{}, pp_quant_batches{}, pp_group_calls{}, pp_group_rows{};
+    uint64_t stage_host_ns{}, decode_device_ns{}, decode_up_reused{}, gpu_routed_layers{};
     uint64_t tg_samples{}, tg_kv_split{};
     std::array<double,tg_phase_names.size()> tg_sample_ms{};
 };

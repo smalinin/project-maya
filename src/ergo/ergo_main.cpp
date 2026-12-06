@@ -80,10 +80,11 @@ int main(int argc, char** argv) {
                              "  --gpu-budget-mib <list>           free MiB per device for offline --plan\n"
                              "  --reserve-mib <MiB>               per-GPU workspace/driver reserve (default 1024)\n"
                              "  --layer-split <auto|list>         contiguous layer counts\n"
-                             "  --prefill-batch <1..32>           group expert uploads across prompt tokens (default 1)\n"
+                             "  --prefill-batch <1.." << max_prefill_batch
+                          << ">          group expert uploads across prompt tokens (default 1)\n"
                              "  --prefill-attention <reference|batched>  global attention (default reference)\n"
                              "  --prefill-pipeline <1|2>         overlap two prompt batches on multiple GPUs (default 1)\n"
-                             "  --prefill-experts <reference|grouped>    IQ2_S and RHT256 IQ2_XXS multi-token experts (default reference)\n"
+                             "  --prefill-experts <reference|grouped>    IQ2_S and IQ2_XXS multi-token experts (default reference)\n"
                              "  --prefill-mxfp8 <reference|grouped>   reuse MXFP8 weights across prompt rows (default reference)\n"
                              "  --rht-basis <file>                verified sign basis for Magnitude RHT256\n"
                              "  --expert-profile <file>          preload experts from a saved profile\n"
@@ -154,7 +155,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("--tg-split-profile needs --plan without DSpark or --serve");
         if (!split_record.empty() && (!server || !drafter.empty() || !trace.empty() || split_record==profile_out))
             throw std::runtime_error("--tg-split-record needs --serve without DSpark or --trace, and its own output file");
-        if (prefill_batch < 1 || prefill_batch > max_batch) throw std::runtime_error("--prefill-batch must be in [1,32]");
+        if (prefill_batch < 1 || prefill_batch > max_prefill_batch)
+            throw std::runtime_error("--prefill-batch must be in [1,"+std::to_string(max_prefill_batch)+"]");
         if (pipeline!=1 && pipeline!=2) throw std::runtime_error("--prefill-pipeline must be 1 or 2");
         if (pipeline==2 && prefill_batch<2)
             throw std::runtime_error("--prefill-pipeline 2 requires --prefill-batch of at least 2");
@@ -233,6 +235,7 @@ int main(int argc, char** argv) {
                           << " batch=" << mb(d.batch)
                           << " expert_group_rows=" << d.prefill_expert_rows
                           << " mxfp8_ffn=" << d.prefill_mxfp8_ffn
+                          << " quant_ffn=" << d.prefill_quant_ffn
                           << " resident=" << mb(d.resident) << " expert_cache=" << mb(d.expert_cache)
                           << " cache_slots=" << d.cache_slots << " prefill_slots=" << pp_slots
                           << " decode_slots=" << d.cache_slots-pp_slots << " budget=" << mb(d.budget) << " MiB\n";

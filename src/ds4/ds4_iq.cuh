@@ -173,6 +173,9 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s);
 /// xq + h xq_stride, xd + h xd_stride, y + h y_stride; each row's sums as mv's.  false: a type or size mv refuses.
 bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,
               cudaStream_t s);
+/// One activation per output, with matrix indices supplied by a device router.
+bool mv_selected(const MvJob& b, int count, const int* ids, size_t weight_stride,
+                 size_t xq_stride, size_t scale_stride, size_t out_stride, cudaStream_t s);
 /// (tests) mv_heads's short-row form (MAYA_IQ_MV_RW: rows of at most 16 sub-blocks packed 2 or 4 a warp, the same
 /// bits): 1 / 0 on / off whatever the environment, -1 back to MAYA_IQ_MV_RW (default: on with gfx1100)
 void set_mv_rows(int on);

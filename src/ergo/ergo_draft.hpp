@@ -4,6 +4,8 @@
 
 namespace ergo {
 
+inline constexpr int max_draft_block = 16;
+
 struct DraftLayer {
     const Tensor *attn_norm{}, *q{}, *k{}, *v{}, *q_norm{}, *k_norm{}, *out{};
     const Tensor *ffn_norm{}, *gate{}, *up{}, *down{};

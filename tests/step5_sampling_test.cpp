@@ -29,6 +29,17 @@ static int reference(std::vector<float> logits,double temp,int k,double p,double
 
 int main(){
     std::mt19937_64 rng(41);
+    // Exercise expansion beyond the first 64 tokens and a tie at the cutoff.
+    for (const int active : {90,600,3000,5000}) {
+        std::vector<float> logits(8192,-30.f);
+        for (int i=0;i<active;++i) logits[(i*859)%logits.size()]=0.f;
+        auto input=logits;
+        std::mt19937_64 fast(19),slow=fast;
+        if (step5::choose_token(input,1.,0,.95,0.,fast)!=reference(logits,1.,0,.95,0.,slow) || fast!=slow) {
+            std::cerr << "expanded nucleus mismatch with " << active << " active tokens\n";
+            return 1;
+        }
+    }
     std::uniform_real_distribution<float> dist(-25,0);
     for(int n:{33,65,191,1024,128896}){
         for(int row=0;row<8;++row){

@@ -126,9 +126,10 @@ commits and verifies one token at a time, retaining the drafter's proposals but 
 numerics. Batch stays the default. The `--bf16-boundaries` experiment does not make a quantized
 GGUF mathematically equivalent to a BF16 checkpoint.
 
-The `top_k=0` sampler tries a small sorted prefix against the full-vocabulary probability mass.
-When it cannot establish the legacy cutoff reliably it uses the original full sort. This retains
-the temperature, nucleus semantics, tie ordering and seed behavior.
+The `top_k=0` sampler starts with a small sorted prefix and expands it as needed
+against the full-vocabulary probability mass. It uses the original full sort if
+the cutoff is numerically ambiguous or the prefix grows too wide. Temperature,
+nucleus selection, tie ordering and seeded draws are preserved.
 
 ## MTP expert placement
 

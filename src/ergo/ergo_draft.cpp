@@ -48,7 +48,7 @@ DraftPack::DraftPack(const Pack& target, const std::filesystem::path& f)
     ff = integer(file,"dflash.feed_forward_length",1,1<<20);
     const int nl = integer(file,"dflash.block_count",1,64);
     window = integer(file,"dflash.attention.sliding_window",1,1<<20);
-    block = integer(file,"dflash.block_size",2,16);
+    block = integer(file,"dflash.block_size",2,max_draft_block);
     mask_token = integer(file,"tokenizer.ggml.mask_token_id",0,target.vocab-1);
     vocab = target.vocab;
     rope_base = real(file,"dflash.rope.freq_base");

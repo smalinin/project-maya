@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <math_constants.h>
 #include <cublas_v2.h>
+#include <cub/block/block_radix_sort.cuh>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -41,6 +42,11 @@ unsigned tg_sample_interval() {
     if (error!=std::errc{} || end!=s.data()+s.size())
         throw std::runtime_error("MAYA_ERGO_TG_PROFILE_EVERY needs a nonnegative integer (0 disables profiling)");
     return n;
+}
+
+bool enabled(const char* name) {
+    const auto* value = std::getenv(name);
+    return !value || std::string_view(value)!="0";
 }
 
 // Opt-in long-context decode. A value of zero keeps the reference kernels.
@@ -361,6 +367,64 @@ __global__ void sum_experts(float* dst, const float* results, const float* gains
         sum = fmaf(results[(row+j)*width+i],gains[row+j],sum);
     dst[size_t(blockIdx.y)*width+i] = sum;
 }
+constexpr int resident_route_experts = 256;
+constexpr int resident_route_top = 8;
+
+bool resident_gpu_supported(const Layer& l, int slots, int top) {
+    if (!l.router || l.experts!=slots || l.experts>resident_route_experts || top!=resident_route_top) return false;
+    return l.up_exps->type()==iq::kIQ2_XXS && !l.up_exps->rht256 && !l.down_exps->rht256 &&
+           (l.down_exps->type()==iq::kIQ2_XXS || l.down_exps->type()==iq::kQ2_K);
+}
+
+// Use the same FP32 rounding boundaries on both sides of the resident
+// route. A different expf can shift a gain by one ULP and later move an
+// activation across an INT8 rounding boundary.
+__host__ __device__ float resident_sigmoid(float x) {
+    const float denominator=1.f+float(exp(-double(x)));
+#ifdef __CUDA_ARCH__
+    return __fdiv_rn(1.f,denominator);
+#else
+    return 1.f/denominator;
+#endif
+}
+
+__global__ void select_resident_experts(const float* router, const float* bias, int count,
+                                        bool normalize, float scale, int* picks, float* gains) {
+    using Sort = cub::BlockRadixSort<float,resident_route_experts,1,int>;
+    __shared__ Sort::TempStorage storage;
+    __shared__ float probabilities[resident_route_experts];
+    __shared__ int selected[resident_route_top];
+    const int id=threadIdx.x;
+    float score=-CUDART_INF_F;
+    if (id<count) {
+        const float q=resident_sigmoid(router[id]);
+        probabilities[id]=q;
+        score=q+bias[id];
+        if (isnan(score)) score=-CUDART_INF_F;
+    }
+    // Radix sort is stable. Equivalent scores retain ascending expert ID.
+    float keys[1]={score};
+    int ids[1]={id};
+    Sort(storage).SortDescending(keys,ids);
+    if (id<resident_route_top) selected[id]=ids[0];
+    __syncthreads();
+    if (!id) {
+        float sum=0.f;
+        for (int e : selected) sum+=probabilities[e];
+        const float denom=normalize ? fmaxf(sum,0x1p-14f) : 1.f;
+        for (int j=0; j<resident_route_top; ++j) {
+            picks[j]=selected[j];
+            gains[j]=__fmul_rn(__fdiv_rn(probabilities[selected[j]],denom),scale);
+        }
+    }
+}
+
+__global__ void normalize_resident_experts(float* y, const float* in, const float* norm,
+                                          const int* picks, int width, float epsilon) {
+    const size_t row=blockIdx.x;
+    rms_row(y+row*width,in+row*width,norm+size_t(picks[row])*width,width,epsilon,nullptr,nullptr,1.f,false);
+}
+
 __device__ __forceinline__ void quantize_block(float f, int8_t* q, float* scale, int b, int i) {
     float a = fabsf(f);
     for (int j = 16; j; j >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, j));
@@ -378,6 +442,12 @@ __global__ void quantize_expert_tile(const float* x, int8_t* q, float* scale, in
     const int source = order ? order[row]/top : row;
     quantize_block(x[size_t(source)*width+b*32+i],q,scale,row*(width/32)+b,i);
 }
+__global__ void quantize_relu_sq(const float* x, int8_t* q, float* scale) {
+    const int b=blockIdx.x, i=threadIdx.x;
+    const float v=fmaxf(0.f,x[b*32+i]);
+    quantize_block(v*v,q,scale,b,i);
+}
+
 __device__ __forceinline__ float e4m3fn(uint8_t q) {
     const unsigned exponent = (q >> 3) & 15, mantissa = q & 7;
     if ((q & 127)==127) return __uint_as_float(0x7fc00000);
@@ -639,7 +709,12 @@ struct Dev {
     float *state{}, *x{}, *qkv{}, *attn{}, *score{}, *branch{}, *hidden{}, *router{}, *sum{}, *tmp{}, *scale{}, *logits{};
     float *batch_state{}, *batch_x{}, *batch_branch{}, *batch_router{}, *batch_results{}, *batch_gains{};
     float *prefill_q{}, *prefill_out{}, *prefill_scores{};
-    float *mx_qkv{}, *mx_attn{}, *mx_ffn{};
+    float *projection_qkv{}, *projection_attn{}, *projection_ffn{}, *projection_scale{};
+    int8_t* projection_q8{};
+    float *resident_hidden{}, *resident_down{}, *resident_norm{}, *resident_scale{}, *resident_gain{};
+    int8_t* resident_q8{};
+    int* resident_picks{};
+    std::vector<int> resident_readback;
     float *group_hidden{}, *group_down{}, *group_scale{}, *rotated{}, *rht_batch_up{}, *rht_group_down{};
     int8_t* group_q8{};
     int* batch_order{};
@@ -663,7 +738,7 @@ struct Dev {
 };
 struct Weights {
     const uint8_t *an{}, *ap{}, *ar{}, *qkv{}, *q{}, *k{}, *v{}, *ao{}, *qn{}, *kn{};
-    const uint8_t *fn{}, *fp{}, *fr{}, *up{}, *down{}, *router{}, *expn{}, *sharedn{};
+    const uint8_t *fn{}, *fp{}, *fr{}, *up{}, *down{}, *router{}, *expn{}, *sharedn{}, *route_bias{};
     uint8_t* resident{};
     const uint8_t *rht_up{}, *rht_down{};
     __half *keys{}, *vals{};
@@ -715,6 +790,26 @@ void mv_mxfp8_batch(Dev& d, const Tensor& t, const uint8_t* w, const float* x, f
         case 1: mxfp8_mv<1><<<blocks,256,0,d.stream>>>(w,w+t.bytes,tail_x,tail_out,k,n,x_stride,out_stride); break;
         default: break;
     }
+}
+
+void mv_quant_batch(Dev& d, const Tensor& t, const uint8_t* w, const float* x, float* out,
+                    int count, int x_stride, int out_stride) {
+    constexpr int tile = prefill_projection_tile;
+    const int k=int(t.info->shape[0]), n=int(t.info->shape[1]);
+    // The Q, K, and V projections have the same input but can have different output strides.
+    if (x_stride!=k) throw std::runtime_error("invalid Ergo projection input stride");
+    const auto s=d.stream;
+    quantize_expert_tile<<<dim3(k/32,count),32,0,s>>>(x,d.projection_q8,d.projection_scale,k,nullptr,1);
+    const int bulk=count/tile, done=bulk*tile;
+    iq::MvJob j{w,size_t(t.row_bytes),t.type(),k,n,tile,d.projection_q8,d.projection_scale,out,size_t(out_stride)};
+    if (bulk && !iq::mv_heads(j,bulk,0,size_t(tile)*k,size_t(tile)*(k/32),size_t(tile)*out_stride,s))
+        throw std::runtime_error(t.info->name + ": unsupported grouped CUDA projection");
+    if (done==count) return;
+    j.ncol=count-done;
+    j.xq+=size_t(done)*k;
+    j.xd+=size_t(done)*(k/32);
+    j.y+=size_t(done)*out_stride;
+    if (!iq::mv(&j,1,s)) throw std::runtime_error(t.info->name + ": unsupported CUDA projection tail");
 }
 
 __global__ void ds_swiglu(float* up, const float* gate, int width) {
@@ -1007,6 +1102,8 @@ struct Model::Impl {
     const unsigned tg_profile_every;
     uint64_t tg_steps{};
     const int kv_split_min{tg_kv_split_min()};
+    const bool gpu_router{enabled("MAYA_ERGO_GPU_ROUTER")};
+    const bool quant_projections{enabled("MAYA_ERGO_PREFILL_PROJECTIONS")};
     static constexpr size_t split_limit=256;
     TgSplitTrace split_trace;
     bool capture_token{};
@@ -1019,7 +1116,7 @@ struct Model::Impl {
          int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots,
          PrefillAttention attention, bool provision_pipeline, PrefillExperts expert_mode, PrefillMxfp8 mx_mode,
          bool profile_residency, bool record_split)
-        : p(pack), ctx(context), batch(width_batch),
+        : p(pack), ctx(context), batch(std::min(context,width_batch)),
           layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots,
                        attention!=PrefillAttention::reference,expert_mode==PrefillExperts::grouped,mx_mode==PrefillMxfp8::grouped)),
           w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false),
@@ -1085,10 +1182,17 @@ struct Model::Impl {
                         d->rht_group_down = d->alloc<float>(nr*p.expert_ff);
                     }
                 }
-                if (a.prefill_mxfp8_ffn) {
-                    d->mx_qkv = d->alloc<float>(size_t(batch)*(q+2*kv));
-                    d->mx_attn = d->alloc<float>(size_t(batch)*q);
-                    d->mx_ffn = d->alloc<float>(size_t(batch)*a.prefill_mxfp8_ffn);
+                const int quant_ffn = quant_projections ? a.prefill_quant_ffn : 0;
+                const int ffn = std::max(a.prefill_mxfp8_ffn,quant_ffn);
+                if (ffn) {
+                    d->projection_qkv = d->alloc<float>(size_t(batch)*(q+2*kv));
+                    d->projection_attn = d->alloc<float>(size_t(batch)*q);
+                    d->projection_ffn = d->alloc<float>(size_t(batch)*ffn);
+                }
+                if (quant_ffn) {
+                    const int width=std::max({p.embd,q,quant_ffn});
+                    d->projection_q8=d->alloc<int8_t>(size_t(batch)*width);
+                    d->projection_scale=d->alloc<float>(size_t(batch)*(width/32));
                 }
                 if (global && attention!=PrefillAttention::reference) {
                     d->prefill_q = d->alloc<float>(size_t(batch)*q);
@@ -1159,6 +1263,20 @@ struct Model::Impl {
                 const auto slots = layout.residents[l];
                 z.resident = d->alloc(size_t(slots) * t.expert_bytes);
                 if (!t.router) continue;
+                if (gpu_router && !draft_pack && resident_gpu_supported(t,slots,p.top_k)) {
+                    z.route_bias=d->weight(t.bias,reader);
+                    if (!d->resident_picks) {
+                        const size_t top=p.top_k;
+                        d->resident_picks=d->alloc<int>((a.end-a.begin)*top);
+                        if (learning || record_split) d->resident_readback.resize((a.end-a.begin)*top);
+                        d->resident_gain=d->alloc<float>(top);
+                        d->resident_hidden=d->alloc<float>(top*p.expert_ff);
+                        d->resident_down=d->alloc<float>(top*p.embd);
+                        d->resident_norm=d->alloc<float>(top*p.embd);
+                        d->resident_q8=d->alloc<int8_t>(top*p.expert_ff);
+                        d->resident_scale=d->alloc<float>(top*(p.expert_ff/32));
+                    }
+                }
                 const auto upload_signs = [&](const Tensor* t) -> const uint8_t* {
                     if (t->basis_signs.empty()) return nullptr;
                     auto* signs = d->alloc(t->basis_signs.size());
@@ -1346,6 +1464,34 @@ struct Model::Impl {
         }
     }
 
+    bool can_route_on_gpu(const Weights& z, std::ostream* trace) const {
+        return z.route_bias && decode && decode_up_reuse && !trace;
+    }
+
+    void route_resident(Dev& d, const Layer& t, const Weights& z, size_t l) {
+        const int n=p.embd, ff=p.expert_ff, top=p.top_k;
+        const auto s=d.stream;
+        auto* picks=d.resident_picks+(l-layout.devices[d.id].begin)*top;
+        select_resident_experts<<<1,resident_route_experts,0,s>>>(d.router,f32(z.route_bias),t.experts,
+                                                               p.expert_normalize,p.expert_scale,picks,d.resident_gain);
+        d.timeline.mark(TgPhase::experts,s);
+        quantize<<<n/32,32,0,s>>>(d.x,d.decode_up_q8,d.decode_up_scale);
+        const iq::MvJob up{z.resident,size_t(t.up_exps->row_bytes),t.up_exps->type(),n,ff,1,
+                           d.decode_up_q8,d.decode_up_scale,d.resident_hidden,size_t(ff)};
+        if (!iq::mv_selected(up,top,picks,t.expert_bytes,0,0,ff,s))
+            throw std::runtime_error("unsupported Ergo resident up projection");
+        quantize_relu_sq<<<top*(ff/32),32,0,s>>>(d.resident_hidden,d.resident_q8,d.resident_scale);
+        const iq::MvJob down{z.resident+t.up_exps->expert_bytes(),size_t(t.down_exps->row_bytes),
+                             t.down_exps->type(),ff,n,1,d.resident_q8,d.resident_scale,d.resident_down,size_t(n)};
+        if (!iq::mv_selected(down,top,picks,t.expert_bytes,ff,ff/32,n,s))
+            throw std::runtime_error("unsupported Ergo resident down projection");
+        normalize_resident_experts<<<top,256,0,s>>>(d.resident_norm,d.resident_down,f32(z.expn),picks,n,p.epsilon);
+        sum_experts<<<(n+255)/256,256,0,s>>>(d.sum,d.resident_norm,d.resident_gain,n,top);
+        d.stat.hit+=top;
+        ++d.stat.decode_up_reused;
+        ++d.stat.gpu_routed_layers;
+    }
+
     void run_layer(Dev& d, size_t l, int pos, std::ostream* trace) {
         const int n = p.embd;
         const auto& t = p.layers[l];
@@ -1354,26 +1500,29 @@ struct Model::Impl {
         d.timeline.enter(l,s);
         layer_prefix<false>(d,l,pos,d.state,d.x,d.branch,d.router,trace);
         if (t.router) {
-            ck(cudaMemsetAsync(d.sum,0,size_t(n)*sizeof(float),s),"clear routed expert sum");
             d.timeline.mark(TgPhase::routing,s);
-            ck(cudaMemcpyAsync(d.logits_router.data(),d.router,size_t(t.experts)*sizeof(float),cudaMemcpyDeviceToHost,s),
-               "download Ergo routes");
-            d.sync();
-            route(d,t,z,l,trace,pos);
+            if (can_route_on_gpu(z,trace)) route_resident(d,t,z,l);
+            else {
+                ck(cudaMemsetAsync(d.sum,0,size_t(n)*sizeof(float),s),"clear routed expert sum");
+                ck(cudaMemcpyAsync(d.logits_router.data(),d.router,size_t(t.experts)*sizeof(float),cudaMemcpyDeviceToHost,s),
+                   "download Ergo routes");
+                d.sync();
+                route(d,t,z,l,trace,pos);
+            }
             add<<<(n+255)/256,256,0,s>>>(d.sum,d.branch,n);
             rms<<<1,256,0,s>>>(d.state,d.sum,f32(z.fp),n,p.epsilon,d.state,f32(z.fr),1,false);
         }
         if (trace) trace_row(d,*trace,pos,l,"out",d.state,n);
     }
 
-    float select_experts(Dev& d, const Layer& t, float* router) {
+    float select_experts(Dev& d, const Layer& t, float* router, bool resident_rounding = false) {
         auto& selected = d.selected;
         auto& probabilities = d.probabilities;
         const auto* bias = reinterpret_cast<const float*>(t.bias->data());
         const auto end = selected.begin()+t.experts;
         std::iota(selected.begin(),end,0);
         for (int e = 0; e < t.experts; ++e) {
-            probabilities[e] = sigmoid(router[e]);
+            probabilities[e] = resident_rounding ? resident_sigmoid(router[e]) : sigmoid(router[e]);
             router[e] = probabilities[e] + bias[e];
         }
         std::partial_sort(selected.begin(), selected.begin()+p.top_k, end, [&](int a,int b) {
@@ -1485,7 +1634,7 @@ struct Model::Impl {
     void route(Dev& d, const Layer& t, const Weights& z, size_t l, std::ostream* trace, int pos) {
         const auto& selected = d.selected;
         const auto& probabilities = d.probabilities;
-        const float denom = select_experts(d,t,d.logits_router.data());
+        const float denom = select_experts(d,t,d.logits_router.data(),decode && z.route_bias);
         const int n = p.embd;
         if (learning) profile->observe(l,std::span(selected).first(p.top_k),decode);
         if (capture_token)
@@ -1519,9 +1668,9 @@ struct Model::Impl {
         if (trace) *trace << '\n';
     }
 
-    // Batch the six MXFP8 projections without materializing dense BF16 weights.
-    // The usual attention path, residuals, and BF16 router remain unchanged.
-    void batch_mxfp8_prefix(Dev& d, size_t l, int pos, int count, bool batched, std::ostream* trace) {
+    // Reuse each weight tile for multiple tokens, with the original dot-products.
+    template <auto project>
+    void batch_projection_prefix(Dev& d, size_t l, int pos, int count, bool batched, std::ostream* trace) {
         const auto& t = p.layers[l];
         const auto& z = w[l];
         const auto s = d.stream;
@@ -1531,31 +1680,31 @@ struct Model::Impl {
             const size_t off=size_t(j)*n;
             rms<<<1,256,0,s>>>(d.batch_x+off,d.batch_state+off,f32(z.an),n,p.epsilon,nullptr,nullptr,1,false);
         }
-        if (t.qkv) mv_mxfp8_batch(d,*t.qkv,z.qkv,d.batch_x,d.mx_qkv,count,n,stride);
+        if (t.qkv) project(d,*t.qkv,z.qkv,d.batch_x,d.projection_qkv,count,n,stride);
         else {
-            mv_mxfp8_batch(d,*t.q,z.q,d.batch_x,d.mx_qkv,count,n,stride);
-            mv_mxfp8_batch(d,*t.k,z.k,d.batch_x,d.mx_qkv+qw,count,n,stride);
-            mv_mxfp8_batch(d,*t.v,z.v,d.batch_x,d.mx_qkv+qw+kv,count,n,stride);
+            project(d,*t.q,z.q,d.batch_x,d.projection_qkv,count,n,stride);
+            project(d,*t.k,z.k,d.batch_x,d.projection_qkv+qw,count,n,stride);
+            project(d,*t.v,z.v,d.batch_x,d.projection_qkv+qw+kv,count,n,stride);
         }
         for (int j=0; j<count; ++j) {
-            auto* q=d.mx_qkv+size_t(j)*stride;
+            auto* q=d.projection_qkv+size_t(j)*stride;
             auto* nq=batched ? d.prefill_q+size_t(j)*qw : q;
             finish_qkv<true>(d,l,pos+j,q,q+qw,q+qw+kv,nq,trace,pos);
-            if (!batched) layer_mix<true>(d,l,pos+j,nq,d.mx_attn+size_t(j)*qw,pos);
+            if (!batched) layer_mix<true>(d,l,pos+j,nq,d.projection_attn+size_t(j)*qw,pos);
         }
         if (batched)
             prefill_attention_grouped(d.prefill_q,z.keys,z.vals,z.batch_keys,z.batch_vals,pos,count,
                                       p.heads,p.kv_heads,p.head_dim,d.prefill_scores,d.prefill_out,s);
-        mv_mxfp8_batch(d,*t.attn_out,z.ao,batched ? d.prefill_out : d.mx_attn,d.batch_branch,count,qw,n);
+        project(d,*t.attn_out,z.ao,batched ? d.prefill_out : d.projection_attn,d.batch_branch,count,qw,n);
         for (int j=0; j<count; ++j) {
             const size_t off=size_t(j)*n;
             auto* state=d.batch_state+off;
             rms<<<1,256,0,s>>>(state,d.batch_branch+off,f32(z.ap),n,p.epsilon,state,f32(z.ar),1,false);
             rms<<<1,256,0,s>>>(d.batch_x+off,state,f32(z.fn),n,p.epsilon,nullptr,nullptr,1,false);
         }
-        mv_mxfp8_batch(d,*t.up,z.up,d.batch_x,d.mx_ffn,count,n,ff);
-        relu_sq<<<(count*ff+255)/256,256,0,s>>>(d.mx_ffn,count*ff);
-        mv_mxfp8_batch(d,*t.down,z.down,d.mx_ffn,d.batch_branch,count,ff,n);
+        project(d,*t.up,z.up,d.batch_x,d.projection_ffn,count,n,ff);
+        relu_sq<<<(count*ff+255)/256,256,0,s>>>(d.projection_ffn,count*ff);
+        project(d,*t.down,z.down,d.projection_ffn,d.batch_branch,count,ff,n);
         for (int j=0; j<count; ++j) {
             const size_t off=size_t(j)*n;
             auto* branch=d.batch_branch+off;
@@ -1567,7 +1716,6 @@ struct Model::Impl {
                 rms<<<1,256,0,s>>>(state,branch,f32(z.fp),n,p.epsilon,state,f32(z.fr),1,false);
             }
         }
-        ++d.stat.pp_mxfp8_batches;
     }
 
     void run_batch_layer(Dev& d, size_t l, int pos, int count, std::ostream* trace) {
@@ -1575,19 +1723,28 @@ struct Model::Impl {
         const auto& z = w[l];
         const auto s = d.stream;
         const size_t n = p.embd;
+        // DSpark taps are layer inputs, regardless of which projection path
+        // executes the rows. Capture them before either path mutates the state.
+        if (draft && capture_at[l] >= 0) {
+            for (int j=0; j<count; ++j) {
+                const auto tap=(size_t(j)*draft->p.taps.size()+capture_at[l])*n;
+                ck(cudaMemcpyAsync(tap_rows.data()+tap,d.batch_state+size_t(j)*n,n*sizeof(float),
+                                   cudaMemcpyDeviceToHost,s),"capture batch Ergo DSpark layer input");
+            }
+        }
         const bool batched = !decode && !t.swa && prefill_attention == PrefillAttention::batched;
-        if (!decode && count>1 && prefill_mxfp8==PrefillMxfp8::grouped && d.mx_qkv && grouped_mxfp8_supported(t)) {
-            batch_mxfp8_prefix(d,l,pos,count,batched,trace);
+        if (!decode && count>1 && prefill_mxfp8==PrefillMxfp8::grouped && grouped_mxfp8_supported(t)) {
+            batch_projection_prefix<mv_mxfp8_batch>(d,l,pos,count,batched,trace);
+            ++d.stat.pp_mxfp8_batches;
+        } else if (!decode && count>1 && prefill_experts==PrefillExperts::grouped &&
+                   d.projection_q8 && grouped_quant_projections_supported(t)) {
+            batch_projection_prefix<mv_quant_batch>(d,l,pos,count,batched,trace);
+            ++d.stat.pp_quant_batches;
         } else {
             const size_t qwidth = size_t(p.heads)*p.head_dim;
             for (int j = 0; j < count; ++j) {
                 const size_t off = size_t(j)*n;
                 auto* state = d.batch_state+off;
-                if (draft && capture_at[l] >= 0) {
-                    const auto tap = (size_t(j)*draft->p.taps.size()+capture_at[l])*n;
-                    ck(cudaMemcpyAsync(tap_rows.data()+tap,state,n*sizeof(float),cudaMemcpyDeviceToHost,s),
-                       "capture batch Ergo DSpark layer input");
-                }
                 if (batched) layer_qkv<true>(d,l,pos+j,state,d.batch_x+off,trace,pos,d.prefill_q+size_t(j)*qwidth);
                 else layer_prefix<true>(d,l,pos+j,state,d.batch_x+off,d.batch_branch+off,
                                         t.router ? d.batch_router+size_t(j)*t.experts : nullptr,trace,pos);
@@ -1750,9 +1907,25 @@ struct Model::Impl {
                 d.timeline.mark(TgPhase::edge,d.stream);
                 ck(cudaMemcpyAsync(logits.data(),d.logits,logits.size_bytes(),cudaMemcpyDeviceToHost,d.stream),"download Ergo logits");
             }
+            const bool read_routes=decode && !trace && decode_up_reuse && d.resident_picks &&
+                                   (learning || capture_token);
+            if (read_routes)
+                ck(cudaMemcpyAsync(d.resident_readback.data(),d.resident_picks,
+                                   d.resident_readback.size()*sizeof(int),cudaMemcpyDeviceToHost,d.stream),
+                   "read resident Ergo routes");
             ck(cudaPeekAtLastError(),"launch Ergo kernels");
             d.timeline.mark(TgPhase::count,d.stream);
             d.sync();
+            if (read_routes) {
+                const size_t first=layout.devices[i].begin;
+                for (size_t l=first; l<layout.devices[i].end; ++l) {
+                    if (!w[l].route_bias) continue;
+                    const auto ids=std::span(d.resident_readback).subspan((l-first)*p.top_k,p.top_k);
+                    if (learning) profile->observe(l,ids,true);
+                    if (capture_token)
+                        std::ranges::copy(ids,split_trace.routes.begin()+(split_trace.steps*w.size()+l)*size_t(p.top_k));
+                }
+            }
             if (decode) d.stat.decode_device_ns += ns_since(card_start);
             d.timeline.read(d.stat,capture_timing ? &split_trace : nullptr,i);
         }
@@ -1939,6 +2112,8 @@ struct Model::Impl {
             total.cache_hits += d->stat.cache_hits;
             total.pp_cache_hits += d->stat.pp_cache_hits;
             total.pp_mxfp8_batches += d->stat.pp_mxfp8_batches;
+            total.pp_quant_batches += d->stat.pp_quant_batches;
+            total.gpu_routed_layers += d->stat.gpu_routed_layers;
             total.pp_group_calls += d->stat.pp_group_calls;
             total.pp_group_rows += d->stat.pp_group_rows;
         }

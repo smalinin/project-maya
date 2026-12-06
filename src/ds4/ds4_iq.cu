@@ -1580,14 +1580,14 @@ static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
 // mv_kernel's, line for line: the same bits.
 template <int T, int NC, bool WIDE = false>
 __global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size_t w_st, size_t xq_st, size_t xd_st,
-                                                            size_t y_st) {
+                                                            size_t y_st, const int* ids) {
     pdl_wait();
     pdl_trigger();
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
     load_tab<T>(tab);
     __syncthreads();
     MvJob b = b0;
-    b.w += (size_t) blockIdx.y * w_st;
+    b.w += (size_t) (ids ? ids[blockIdx.y] : blockIdx.y) * w_st;
     b.xq += (size_t) blockIdx.y * xq_st;
     b.xd += (size_t) blockIdx.y * xd_st;
     b.y += (size_t) blockIdx.y * y_st;
@@ -2609,20 +2609,20 @@ void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t 
 #endif
     if constexpr (T == kQ8_0)
         if (wide && mv56()) {
-            if (b.ncol <= 1) pdl_launch(mv_heads_kernel<T, 1, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-            else if (b.ncol <= 4) pdl_launch(mv_heads_kernel<T, 4, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-            else if (b.ncol <= 5) pdl_launch(mv_heads_kernel<T, 5, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-            else if (b.ncol <= 6) pdl_launch(mv_heads_kernel<T, 6, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-            else if (b.ncol <= 8) pdl_launch(mv_heads_kernel<T, 8, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-            else pdl_launch(mv_heads_kernel<T, 16, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            if (b.ncol <= 1) pdl_launch(mv_heads_kernel<T, 1, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+            else if (b.ncol <= 4) pdl_launch(mv_heads_kernel<T, 4, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+            else if (b.ncol <= 5) pdl_launch(mv_heads_kernel<T, 5, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+            else if (b.ncol <= 6) pdl_launch(mv_heads_kernel<T, 6, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+            else if (b.ncol <= 8) pdl_launch(mv_heads_kernel<T, 8, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+            else pdl_launch(mv_heads_kernel<T, 16, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
             return;
         }
-    if (b.ncol <= 1) pdl_launch(mv_heads_kernel<T, 1>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-    else if (b.ncol <= 4) pdl_launch(mv_heads_kernel<T, 4>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-    else if (b.ncol <= 5 && mv56()) pdl_launch(mv_heads_kernel<T, 5>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-    else if (b.ncol <= 6 && mv56()) pdl_launch(mv_heads_kernel<T, 6>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-    else if (b.ncol <= 8 && mv56()) pdl_launch(mv_heads_kernel<T, 8>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-    else pdl_launch(mv_heads_kernel<T, 16>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    if (b.ncol <= 1) pdl_launch(mv_heads_kernel<T, 1>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+    else if (b.ncol <= 4) pdl_launch(mv_heads_kernel<T, 4>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+    else if (b.ncol <= 5 && mv56()) pdl_launch(mv_heads_kernel<T, 5>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+    else if (b.ncol <= 6 && mv56()) pdl_launch(mv_heads_kernel<T, 6>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+    else if (b.ncol <= 8 && mv56()) pdl_launch(mv_heads_kernel<T, 8>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
+    else pdl_launch(mv_heads_kernel<T, 16>, grid, kThreads, 0, s, b, ws, xs, ds, ys, static_cast<const int*>(nullptr));
 }
 
 }  // namespace
@@ -3281,6 +3281,20 @@ bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t x
 #define MVH_(T) mv_heads_nc<T>(b, H, w_stride, xq_stride, xd_stride, y_stride, s, wide)
     DS4_IQ_SWITCH_MV(b.type, MVH_)
 #undef MVH_
+    return true;
+}
+
+bool mv_selected(const MvJob& b, int count, const int* ids, size_t weight_stride,
+                 size_t xq_stride, size_t scale_stride, size_t out_stride, cudaStream_t s) {
+    if (count < 1 || b.n < 1 || b.k < 1 || b.k % 256 || b.ncol != 1 || !ids) return false;
+    const dim3 grid((b.n+kWarps-1)/kWarps,count);
+#define MVS_(T) pdl_launch(mv_heads_kernel<T,1>, grid, kThreads, 0, s, b, weight_stride, xq_stride, scale_stride, out_stride, ids)
+    switch (b.type) {
+        case kIQ2_XXS: MVS_(kIQ2_XXS); break;
+        case kQ2_K: MVS_(kQ2_K); break;
+        default: return false;
+    }
+#undef MVS_
     return true;
 }
 

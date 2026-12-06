@@ -237,7 +237,7 @@ struct Session {
                     history.push_back(tok);
                 } else {
                     const int count = 1+int(pending.size());
-                    std::array<int,max_batch> block{};
+                    std::array<int,max_draft_block+1> block{};
                     block[0] = tok;
                     for (int j = 1; j < count; ++j) block[j] = pending[j-1].token;
                     verify_logits.resize(size_t(pack.vocab)*count);
@@ -342,6 +342,7 @@ struct Session {
                   << " pp_expert_mib=" << double(before.bytes-start_pp.bytes)/MiB
                   << " pp_cache_hits=" << before.pp_cache_hits-start_pp.pp_cache_hits
                   << " pp_mxfp8_batches=" << before.pp_mxfp8_batches-start_pp.pp_mxfp8_batches
+                  << " pp_quant_batches=" << before.pp_quant_batches-start_pp.pp_quant_batches
                   << " pp_group_calls=" << before.pp_group_calls-start_pp.pp_group_calls
                   << " pp_group_rows=" << before.pp_group_rows-start_pp.pp_group_rows;
         if (draft_max)
@@ -371,7 +372,8 @@ struct Session {
             }
             reused_up += g.decode_up_reused-tg.decode_up_reused;
         }
-        std::cout << " decode_up_reused=" << reused_up;
+        std::cout << " decode_up_reused=" << reused_up
+                  << " gpu_routed_layers=" << s.gpu_routed_layers-before.gpu_routed_layers;
         std::cout << std::endl;
     }
 };
@@ -392,6 +394,7 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
         logits_out.open(std::string(logits_path),std::ios::binary);
         if (!logits_out) throw std::runtime_error("cannot open Ergo logits output");
     }
+    prefill_batch = std::min(prefill_batch,context);
     Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),
                 profile,cache_slots,prefill_cache_slots,attention,pipeline==2 && !trace.is_open(),experts,mxfp8,
                 profile_residency,!split_record.empty());
