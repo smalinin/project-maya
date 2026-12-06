@@ -2,6 +2,7 @@
 #include "ergo_expert_cache.hpp"
 #include "ergo_prefill_attention.hpp"
 #include "ergo_prefill_experts.hpp"
+#include "ergo_prefill_mxfp8.hpp"
 
 #include <numeric>
 
@@ -9,7 +10,7 @@ namespace ergo {
 
 Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
                 uint64_t reserve, const std::vector<int>& fixed, int batch, int cache_slots, bool prefill_attention,
-                bool grouped_experts) {
+                bool grouped_experts, bool grouped_mxfp8) {
     const size_t n = p.layers.size(), g = budgets.size();
     if (ctx <= 0 || ctx > p.max_context) throw std::runtime_error("context outside model limit");
     if (batch < 1 || batch > max_batch) throw std::runtime_error("Ergo batch must be in [1,32]");
@@ -31,8 +32,8 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
         v.begin = a; v.end = b;
         v.budget = budgets[gpu] - reserve;
         v.fixed = weights[b] - weights[a];
-        if (a == 0) v.fixed += p.embedding->bytes;
-        if (b == n) v.fixed += p.output_norm->bytes + p.output->bytes;
+        if (a == 0) v.fixed += p.embedding->stored_bytes();
+        if (b == n) v.fixed += p.output_norm->bytes + p.output->stored_bytes();
         v.kv = kv[b] - kv[a];
         for (size_t i = a; i < b; ++i) v.staging = std::max(v.staging, p.layers[i].expert_bytes);
         if (batch > 1) {
@@ -43,6 +44,15 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
             if (grouped[a]!=grouped[b]) {
                 v.prefill_expert_rows = std::min(prefill_expert_tile,batch);
                 v.batch += prefill_expert_workspace(p,batch,v.prefill_expert_rows);
+            }
+            if (grouped_mxfp8 && p.uses_mxfp8) {
+                for (size_t i=a; i<b; ++i) {
+                    const auto& l=p.layers[i];
+                    if (grouped_mxfp8_supported(l))
+                        v.prefill_mxfp8_ffn=std::max(v.prefill_mxfp8_ffn,int(l.up->info->shape[1]));
+                }
+                if (v.prefill_mxfp8_ffn)
+                    v.batch += prefill_mxfp8_workspace(p,batch,v.prefill_mxfp8_ffn);
             }
             if (prefill_attention && global[a]!=global[b])
                 v.batch += sizeof(float)*(2*uint64_t(batch)*p.heads*p.head_dim+

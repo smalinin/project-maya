@@ -25,7 +25,9 @@ class ErgoSetup(unittest.TestCase):
             exe.touch()
             a = SimpleNamespace(yes=old_args is not None, model_dir=None, port=None, env=[], host=None, api_key=None,
                                 drafting=drafting)
-            prev = {} if old_args is None else {"args": old_args, "installer": {"model_dir": str(folder), "local_model": model.name}}
+            old_tokenizer = root / "exported-spm"
+            prev = {} if old_args is None else {"args": old_args, "tokenizer": str(old_tokenizer),
+                                               "installer": {"model_dir": str(folder), "local_model": model.name}}
             stubs = dict(ROOT=root, setup_models_dir=root, check_pc={"gpus": [{"index": i} for i in range(gpus)]},
                          choose_context=8192, tools_step=None, build_step={}, exe_for_target=exe,
                          choose_with_add={"folder": folder, "model": model, "drafter": drafter if drafting else None},
@@ -36,7 +38,8 @@ class ErgoSetup(unittest.TestCase):
                     stack.enter_context(patch.object(maya, name, result))
                 else:
                     stack.enter_context(patch.object(maya, name, return_value=result))
-            stack.enter_context(patch.object(setup_local, "write"))
+            write = stack.enter_context(patch.object(setup_local, "write"))
+            check_export = stack.enter_context(patch.object(setup_local, "check_export"))
             stack.enter_context(patch.object(setup_local, "GGUFFile",
                                              return_value=SimpleNamespace(metadata={"ergo.attention.key_length": head_dim})))
             plan = stack.enter_context(patch.object(setup_local.subprocess, "run",
@@ -47,6 +50,10 @@ class ErgoSetup(unittest.TestCase):
             self.assertEqual(cfg["args"].count("--expert-cache-slots"), 1)
             self.assertEqual(cfg["args"].count("--prefill-batch"), 1)
             self.assertEqual("--dspark" in cfg["args"], drafting == "on")
+            if old_args and "--rht-basis" in old_args:
+                self.assertEqual(cfg["tokenizer"], str(old_tokenizer))
+                check_export.assert_called_once_with(model, old_tokenizer)
+                write.assert_not_called()
             return cfg["args"]
 
     def test_setup_fills_in_defaults_for_new_and_legacy_profiles(self):
@@ -87,12 +94,31 @@ class ErgoSetup(unittest.TestCase):
         self.assertEqual(maya.flag_value(args, "--prefill-experts"), "grouped")
 
     def test_pipeline_default_requires_compatible_setup(self):
-        for options in ({"gpus": 1}, {"drafting": "on"},
-                        {"old_args": ["--expert-profile-save", "learn.profile"]}):
+        for options in ({"gpus": 1}, {"drafting": "on"}):
             with self.subTest(**options):
                 args = self.configure(**options)
                 self.assertNotIn("--prefill-pipeline", args)
                 self.assertEqual(maya.flag_value(args, "--prefill-experts"), "grouped")
+
+    def test_learning_profile_allows_pipeline(self):
+        args = self.configure(["--expert-profile-save", "learn.profile"])
+        self.assertEqual(maya.flag_value(args, "--prefill-pipeline"), "2")
+        self.assertEqual(maya.flag_value(args, "--expert-profile-save"), "learn.profile")
+
+    def test_magnitude_reconfiguration_enables_learning_and_both_grouped_paths(self):
+        args = self.configure(["--rht-basis", "basis.txt"])
+        self.assertEqual(maya.flag_value(args, "--rht-basis"), "basis.txt")
+        self.assertEqual(maya.flag_value(args, "--prefill-mxfp8"), "grouped")
+        self.assertEqual(maya.flag_value(args, "--prefill-experts"), "grouped")
+        self.assertEqual(maya.flag_value(args, "--prefill-pipeline"), "2")
+        self.assertEqual(Path(maya.flag_value(args, "--expert-profile-save")).name, "ergo-expert-hot.txt")
+
+    def test_magnitude_reconfiguration_preserves_explicit_options(self):
+        args = self.configure(["--rht-basis", "basis.txt", "--expert-profile", "frozen.profile",
+                               "--prefill-mxfp8", "reference"])
+        self.assertEqual(maya.flag_value(args, "--expert-profile"), "frozen.profile")
+        self.assertNotIn("--expert-profile-save", args)
+        self.assertEqual(maya.flag_value(args, "--prefill-mxfp8"), "reference")
 
     def test_frozen_profile_allows_pipeline(self):
         args = self.configure(["--expert-profile", "frozen.profile"])

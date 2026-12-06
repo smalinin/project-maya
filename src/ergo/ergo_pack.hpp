@@ -12,6 +12,10 @@ namespace ergo {
 constexpr uint64_t MiB = 1ull << 20;
 constexpr uint64_t GiB = 1ull << 30;
 constexpr int max_batch = 32;
+// Private to this GGUF dialect: other GGUF implementations assign type 43 differently.
+constexpr int magnitude_fp8_type = 43;
+constexpr int magnitude_scale_type = 24;
+constexpr int magnitude_scale_block = 32;
 
 struct Tensor {
     const maya::TensorInfo* info = nullptr;
@@ -19,6 +23,11 @@ struct Tensor {
     size_t shard = 0;
     uint64_t row_bytes = 0;
     uint64_t bytes = 0;
+    const Tensor* scales = nullptr;
+    bool rht256 = false;
+    std::vector<uint8_t> basis_signs{};
+
+    uint64_t stored_bytes() const { return bytes + (scales ? scales->bytes : 0); }
 
     const uint8_t* data() const { return file->tensor_data(*info); }
     int type() const { return static_cast<int>(info->type); }
@@ -30,18 +39,19 @@ struct Layer {
     const Tensor *attn_norm{}, *attn_post{}, *attn_resid{}, *qkv{}, *q{}, *k{}, *v{}, *attn_out{};
     const Tensor *q_norm{}, *k_norm{}, *ffn_norm{}, *ffn_post{}, *ffn_resid{};
     const Tensor *up{}, *down{}, *router{}, *bias{}, *exp_norm{}, *up_exps{}, *down_exps{}, *shared_norm{};
-    bool swa{};
+    bool swa{}, raw_attn_gate{}, raw_ffn_gate{};
     uint64_t fixed_bytes{}, expert_bytes{};
 };
 
 struct Pack {
-    explicit Pack(const std::filesystem::path& first);
+    explicit Pack(const std::filesystem::path& first, const std::filesystem::path& basis_path = {});
     Pack(const Pack&) = delete;
     Pack& operator=(const Pack&) = delete;
     int max_context{}, embd{}, heads{}, kv_heads{}, head_dim{}, rope_dim{}, vocab{}, window{};
     int experts{}, top_k{}, dense_lead{}, dense_ff{}, expert_ff{}, shared_ff{};
     float epsilon{}, rope_base{}, expert_scale{};
-    bool expert_normalize{};
+    bool expert_normalize{}, uses_mxfp8{}, uses_rht256{};
+    uint64_t rht_seed{};
     uint64_t bytes{}, routed_bytes{};
     std::vector<std::filesystem::path> paths;
     std::vector<std::unique_ptr<maya::GgufFile>> shards;
@@ -57,7 +67,7 @@ struct Pack {
 struct DevicePlan {
     size_t begin{}, end{};
     uint64_t fixed{}, kv{}, staging{}, batch{}, resident{}, budget{}, expert_cache{};
-    int cache_slots{}, prefill_expert_rows{};
+    int cache_slots{}, prefill_expert_rows{}, prefill_mxfp8_ffn{};
 };
 
 struct Placement {
@@ -71,6 +81,6 @@ struct Placement {
 // The optional fixed split contains one positive layer count per device.
 Placement place(const Pack& pack, int context, const std::vector<uint64_t>& budgets,
                 uint64_t reserve, const std::vector<int>& fixed = {}, int batch = 1, int cache_slots = 0,
-                bool prefill_attention = false, bool grouped_experts = false);
+                bool prefill_attention = false, bool grouped_experts = false, bool grouped_mxfp8 = false);
 
 } // namespace ergo

@@ -26,6 +26,54 @@ build/maya-ergo --gguf /path/to/Ergo-IQ2_S-00001-of-00009.gguf --check
 build/maya-ergo --gguf /path/to/Ergo-IQ2_S-00001-of-00009.gguf --max-context 32768 --plan
 ```
 
+## Magnitude IQ2_XXS GGUF
+
+Magnitude's Ergo GGUF uses the same text graph, but its dense tensors store
+raw E4M3FN codes and separate UE8M0 scales. The Ergo loader identifies this
+dialect by its versioned operand metadata, checks the scale tensor for each
+matrix (even across files), and counts both in GPU placement. Magnitude leaves the
+residual gate logits unmerged. Maya folds them into the post norm and residual
+multiplier at upload time, as the ordinary Ergo GGUF converter does. The weights
+stay in the original GGUF and are not expanded to BF16 at startup.
+
+Routed tensors named `*.rht256.weight` need a matching sign mask for each
+matrix. Supply `--rht-basis <file>` in both `--check` and the run profile.
+The sidecar stores negative-sign bits low-bit first, one per input
+coordinate. For each matrix the runtime checks its shape and a fingerprint
+of the first 4096 weight bytes. Do not substitute a generic Hadamard mask or
+reuse a sidecar from a different quant. The runtime applies the signed
+Hadamard on up and down inputs separately, before quantizing the activation.
+With `--prefill-experts grouped`, IQ2_XXS reuses the up rotation for a prompt
+row across its selected experts, and batches each expert's up/down GEMVs
+while preserving route order. The ordinary IQ2_S path is unchanged.
+
+`--prefill-mxfp8 grouped` shares each decoded E4M3FN weight and its UE8M0 scale
+over up to four input rows in the Q/K/V, attention output, and MLP projections.
+It retains independent F32 accumulators and the reference single-row
+arithmetic. It neither expands the weights nor requantizes activations.
+Both grouped paths need `--prefill-batch` of at least two.
+
+Use `--expert-profile-save /writable/path/ergo-expert-hot.txt` to learn and
+reload the model-specific expert counts on subsequent starts. The runtime
+can learn during multi-GPU prefill, with one writer per layer and an atomic
+save after each completed request. A profile changes which experts are
+preloaded, not the routing or the result. To prepare
+the sidecar offline, use the corresponding unrotated Ergo checkpoint in
+GGUF. The optional helper reads samples from both files and rejects sign
+masks that disagree across independent expert samples. It requires the
+`numpy` and `gguf` Python packages.
+
+```bash
+PYTHONPATH=tools python -m ergo.recover_rht /path/to/rotated-first.gguf \
+  /path/to/matching-unrotated-first.gguf /path/to/ergo.rht256
+```
+
+The Magnitude distribution may label its tokenizer as `ergo` and omit SPM
+scores. A Maya profile can point to the tokenizer exported from a matching
+Ergo SPM GGUF after verifying the token list, special IDs and chat template.
+An existing profile's explicit `--rht-basis` is preserved on
+reconfiguration. The format does not supply vision.
+
 ## Optional DSpark
 
 Ergo DSpark Q8_0 and Q4_K_M are separate GGUFs. Select one as **Drafter** when
@@ -49,7 +97,8 @@ Benchmark it against `--draft-verify serial` and no drafter on your workload.
 Setup uses `--prefill-batch 32` by default. For new profiles and missing
 options during reconfiguration, it also sets `--prefill-attention batched`
 on 128-wide heads, `--prefill-experts grouped`, and `--prefill-pipeline 2`
-on multiple GPUs without DSpark or expert profile learning. Setup leaves
+on multiple GPUs without DSpark. Magnitude profiles also default to
+`--prefill-mxfp8 grouped`. Setup leaves
 these options off if the batch size is explicitly `1`, and preserves explicit
 choices such as `reference` or pipeline depth `1`. Existing profiles are not
 rewritten until setup is run again.
@@ -71,20 +120,25 @@ split spanning multiple GPUs. Each GPU commits its own KV rows before
 starting the next batch. Short prompts, leftovers, and decode keep the
 serial path. No extra VRAM is reserved, but boundaries
 without GPU peer access use one extra pinned host activation buffer each.
-DSpark, tracing, and expert profile learning disable overlap between GPUs. A frozen profile and the prefill expert cache are compatible.
+DSpark and tracing disable overlap between GPUs. Learning or loading an
+expert profile and using the prefill expert cache are compatible.
 Setup preserves the flag. On an engine launched with the pipeline active,
 native `GEN` can set `prefill_pipeline=1` or `2` without invalidating the
 prefix. `PP_PIPELINE pairs=N` reports the number of overlapped pairs.
 
-`--prefill-experts grouped` shares IQ2_S expert weights across several
+`--prefill-experts grouped` shares IQ2_S or RHT256 IQ2_XXS expert weights across several
 prompt tokens in one projection. It retains the scalar path for single
 routed rows, other quant formats, decode and speculative verification.
 This mode requires `--prefill-batch` of at least 2. Affected
 GPUs reserve up to 16 rows of scratch counted in `--plan` (about 0.9 MiB
-per GPU for Ergo IQ2_S at batch 32). Expert cache and pipeline policies
+per GPU for Ergo IQ2_S at batch 32). RHT256 additionally reserves rotation
+scratch. Expert cache and pipeline policies
 are unchanged. With grouped workspace reserved, native `GEN` may select either mode
 with `prefill_experts=reference|grouped` without rebuilding the prefix.
-`pp_group_rows` and `pp_group_calls` count grouped work.
+`pp_group_rows` and `pp_group_calls` count grouped work. With MXFP8 workspace
+reserved, `prefill_mxfp8=reference|grouped` selects the MXFP8 projection path
+and rebuilds the prefix on a mode change. `pp_mxfp8_batches` counts layers
+and batches processed by that path.
 
 With the workspace provisioned at launch, native `GEN` requests can select
 `prefill_attention=reference|batched` at the same placement. A mode change

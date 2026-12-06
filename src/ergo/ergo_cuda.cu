@@ -248,6 +248,65 @@ __global__ void quantize_expert_tile(const float* x, int8_t* q, float* scale, in
     const int source = order ? order[row]/top : row;
     quantize_block(x[size_t(source)*width+b*32+i],q,scale,row*(width/32)+b,i);
 }
+__device__ __forceinline__ float e4m3fn(uint8_t q) {
+    const unsigned exponent = (q >> 3) & 15, mantissa = q & 7;
+    if ((q & 127)==127) return __uint_as_float(0x7fc00000);
+    const float v = exponent ? __uint_as_float(((exponent+120)<<23)|(mantissa<<20))
+                             : float(mantissa)*0x1p-9f;
+    return (q & 128) ? -v : v;
+}
+__device__ __forceinline__ float ue8m0(uint8_t x) {
+    return x==255 ? __uint_as_float(0x7fc00000) :
+           x ? __uint_as_float(unsigned(x)<<23) : __uint_as_float(0x00400000u);
+}
+__global__ void mxfp8_row(const uint8_t* w, const uint8_t* scales, float* out, int k) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i<k) out[i] = e4m3fn(w[i])*ue8m0(scales[i/32]);
+}
+// One warp per output channel. For multiple input rows the same decoded
+// weight serves independent F32 accumulators with the same per-row sum order.
+template <int Tile>
+__global__ void mxfp8_mv(const uint8_t* w, const uint8_t* scales, const float* x, float* out,
+                         int k, int n, int x_stride, int out_stride) {
+    __shared__ float table[256];
+    const int t=threadIdx.x, row=blockIdx.x*8+t/32, lane=t%32;
+    table[t]=e4m3fn(uint8_t(t));
+    __syncthreads();
+    if (row>=n) return;
+    const auto* values = w+size_t(row)*k;
+    const auto* exponents = scales+size_t(row)*(k/32);
+    const auto* inputs = x+size_t(blockIdx.y)*Tile*x_stride;
+    auto* results = out+size_t(blockIdx.y)*Tile*out_stride;
+    float acc[Tile]{};
+    for (int i=lane;i<k;i+=32) {
+        const float weight = table[values[i]]*ue8m0(exponents[i/32]);
+        #pragma unroll
+        for (int t=0;t<Tile;++t) acc[t]=fmaf(weight,inputs[size_t(t)*x_stride+i],acc[t]);
+    }
+    #pragma unroll
+    for (int t=0;t<Tile;++t) {
+        const float y=warp_sum(acc[t]);
+        if (!lane) results[size_t(t)*out_stride+row]=y;
+    }
+}
+
+// Magnitude stores W D H / 16; the input needs the matching H D x / 16.
+// The sidecar holds D for every input coordinate, not merely one block.
+__global__ void ergo_rht256(const float* in, float* out, const uint8_t* signs, int width) {
+    __shared__ float block[256];
+    const int lane=threadIdx.x, i=blockIdx.x*256+lane;
+    const size_t j = size_t(blockIdx.y)*width+i;
+    block[lane]=(signs[i/8] & (1u << (i%8))) ? -in[j] : in[j];
+    __syncthreads();
+    for (int bit=1;bit<256;bit*=2) {
+        const float left=block[lane & ~bit], right=block[lane | bit];
+        __syncthreads();
+        block[lane]=(lane & bit) ? left-right : left+right;
+        __syncthreads();
+    }
+    out[j]=block[lane]*0x1p-4f;
+}
+
 template <typename T>
 __global__ void convert_mv(const T* w, const float* x, float* out, int k, int nr) {
     const int r = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -406,9 +465,41 @@ struct Dev {
     }
     const uint8_t* weight(const Tensor* tensor, StartupReader& reader) {
         if (!tensor) return nullptr;
-        auto* d = alloc(tensor->bytes);
+        auto* d = alloc(tensor->stored_bytes());
         reader.upload(d,*tensor,0,tensor->bytes);
+        if (tensor->scales)
+            reader.upload(d+tensor->bytes,*tensor->scales,0,tensor->scales->bytes);
         return d;
+    }
+    // Magnitude stores the original gate logits, while ordinary Ergo GGUF
+    // stores the residual scale and a post-norm with the branch gate folded in.
+    void gated_norm(const Tensor* norm, const Tensor* gate, bool raw, StartupReader& reader,
+                    const uint8_t*& branch, const uint8_t*& residual) {
+        if (!raw) {
+            branch = weight(norm,reader);
+            residual = weight(gate,reader);
+            return;
+        }
+        const size_t n = norm->info->shape[0];
+        std::vector<float> b(n), r(n);
+        for (size_t j=0; j<n; ++j) {
+            float x, gain;
+            std::memcpy(&x,gate->data()+j*sizeof(float),sizeof(float));
+            std::memcpy(&gain,norm->data()+j*sizeof(float),sizeof(float));
+            if (!std::isfinite(x) || !std::isfinite(gain))
+                throw std::runtime_error(gate->info->name+": nonfinite Ergo residual gate or norm");
+            const float e = std::exp(-std::abs(x));
+            const float s = (x >= 0 ? 1.f : e)/(1.f+e);
+            const float softplus = std::max(x,0.f)+std::log1p(e);
+            b[j] = gain*s;
+            r[j] = std::sqrt(1.f+s)*std::exp(-0.5f*softplus);
+        }
+        auto* db = alloc(n*sizeof(float));
+        auto* dr = alloc(n*sizeof(float));
+        ck(cudaMemcpy(db,b.data(),n*sizeof(float),cudaMemcpyHostToDevice),"upload Ergo gated branch norm");
+        ck(cudaMemcpy(dr,r.data(),n*sizeof(float),cudaMemcpyHostToDevice),"upload Ergo residual multiplier");
+        branch = db;
+        residual = dr;
     }
     int id;
     size_t allocated{};
@@ -418,7 +509,8 @@ struct Dev {
     float *state{}, *x{}, *qkv{}, *attn{}, *score{}, *branch{}, *hidden{}, *router{}, *sum{}, *tmp{}, *scale{}, *logits{};
     float *batch_state{}, *batch_x{}, *batch_branch{}, *batch_router{}, *batch_results{}, *batch_gains{};
     float *prefill_q{}, *prefill_out{}, *prefill_scores{};
-    float *group_hidden{}, *group_down{}, *group_scale{};
+    float *mx_qkv{}, *mx_attn{}, *mx_ffn{};
+    float *group_hidden{}, *group_down{}, *group_scale{}, *rotated{}, *rht_batch_up{}, *rht_group_down{};
     int8_t* group_q8{};
     int* batch_order{};
     int group_rows{};
@@ -440,6 +532,7 @@ struct Weights {
     const uint8_t *an{}, *ap{}, *ar{}, *qkv{}, *q{}, *k{}, *v{}, *ao{}, *qn{}, *kn{};
     const uint8_t *fn{}, *fp{}, *fr{}, *up{}, *down{}, *router{}, *expn{}, *sharedn{};
     uint8_t* resident{};
+    const uint8_t *rht_up{}, *rht_down{};
     __half *keys{}, *vals{};
     __half *batch_keys{}, *batch_vals{};
     int cap{};
@@ -448,7 +541,9 @@ struct Weights {
 const float* f32(const uint8_t* v) { return reinterpret_cast<const float*>(v); }
 void mv(Dev& d, const Tensor& t, const uint8_t* w, const float* x, float* out) {
     const int k = static_cast<int>(t.info->shape[0]), n = static_cast<int>(t.info->shape[1]);
-    if (t.type() == 0) {
+    if (t.scales) {
+        mxfp8_mv<1><<<(n+7)/8,256,0,d.stream>>>(w,w+t.bytes,x,out,k,n,k,n);
+    } else if (t.type() == 0) {
         if (!d.blas) {
             cb(cublasCreate(&d.blas), "create cuBLAS handle");
             cb(cublasSetStream(d.blas, d.stream), "set cuBLAS stream");
@@ -464,6 +559,23 @@ void mv(Dev& d, const Tensor& t, const uint8_t* w, const float* x, float* out) {
         quantize<<<k/32,32,0,d.stream>>>(x, d.q8, d.scale);
         const iq::MvJob j{w, size_t(t.row_bytes), t.type(), k, n, 1, d.q8, d.scale, out, size_t(n)};
         if (!iq::mv(&j, 1, d.stream)) throw std::runtime_error(t.info->name + ": unsupported CUDA GEMV");
+    }
+}
+
+void mv_mxfp8_batch(Dev& d, const Tensor& t, const uint8_t* w, const float* x, float* out,
+                    int count, int x_stride, int out_stride) {
+    constexpr int tile = 4;
+    const int k = int(t.info->shape[0]), n = int(t.info->shape[1]);
+    const int blocks=(n+7)/8, bulk=count/tile, done=bulk*tile;
+    if (bulk) mxfp8_mv<tile><<<dim3(blocks,bulk),256,0,d.stream>>>(w,w+t.bytes,x,out,k,n,x_stride,out_stride);
+    if (count==done) return;
+    const auto* tail_x=x+size_t(done)*x_stride;
+    auto* tail_out=out+size_t(done)*out_stride;
+    switch (count-done) {
+        case 3: mxfp8_mv<3><<<blocks,256,0,d.stream>>>(w,w+t.bytes,tail_x,tail_out,k,n,x_stride,out_stride); break;
+        case 2: mxfp8_mv<2><<<blocks,256,0,d.stream>>>(w,w+t.bytes,tail_x,tail_out,k,n,x_stride,out_stride); break;
+        case 1: mxfp8_mv<1><<<blocks,256,0,d.stream>>>(w,w+t.bytes,tail_x,tail_out,k,n,x_stride,out_stride); break;
+        default: break;
     }
 }
 
@@ -730,6 +842,7 @@ struct Model::Impl {
     ExpertProfile* profile;
     PrefillAttention prefill_attention;
     PrefillExperts prefill_experts;
+    PrefillMxfp8 prefill_mxfp8;
     bool learning{}, decode{};
     std::vector<int> batch_routes;
     std::unique_ptr<DraftCuda> draft;
@@ -738,12 +851,12 @@ struct Model::Impl {
 
     Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
          int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots,
-         PrefillAttention attention, bool provision_pipeline, PrefillExperts expert_mode)
+         PrefillAttention attention, bool provision_pipeline, PrefillExperts expert_mode, PrefillMxfp8 mx_mode)
         : p(pack), ctx(context), batch(width_batch),
           layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots,
-                       attention!=PrefillAttention::reference,expert_mode==PrefillExperts::grouped)),
+                       attention!=PrefillAttention::reference,expert_mode==PrefillExperts::grouped,mx_mode==PrefillMxfp8::grouped)),
           w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false),
-          profile(expert_profile), prefill_attention(attention), prefill_experts(expert_mode),
+          profile(expert_profile), prefill_attention(attention), prefill_experts(expert_mode), prefill_mxfp8(mx_mode),
           learning(profile && profile->learning()) {
         const int q = p.heads * p.head_dim, kv = p.kv_heads * p.head_dim;
         const int wide = std::max({p.embd, p.dense_ff, p.expert_ff, p.shared_ff, q});
@@ -768,6 +881,7 @@ struct Model::Impl {
             d->router = d->alloc<float>(size_t(p.experts));
             d->sum = d->alloc<float>(size_t(p.embd));
             d->tmp = d->alloc<float>(size_t(p.embd));
+            if (p.uses_rht256) d->rotated = d->alloc<float>(std::max(p.embd,p.expert_ff));
             if (batch > 1) {
                 const size_t rows = size_t(batch)*p.embd;
                 d->batch_state = d->alloc<float>(rows);
@@ -788,6 +902,15 @@ struct Model::Impl {
                     d->group_scale = d->alloc<float>(nr*(quant/32));
                     d->group_hidden = d->alloc<float>(nr*p.expert_ff);
                     d->group_down = d->alloc<float>(nr*p.embd);
+                    if (p.uses_rht256) {
+                        d->rht_batch_up = d->alloc<float>(rows);
+                        d->rht_group_down = d->alloc<float>(nr*p.expert_ff);
+                    }
+                }
+                if (a.prefill_mxfp8_ffn) {
+                    d->mx_qkv = d->alloc<float>(size_t(batch)*(q+2*kv));
+                    d->mx_attn = d->alloc<float>(size_t(batch)*q);
+                    d->mx_ffn = d->alloc<float>(size_t(batch)*a.prefill_mxfp8_ffn);
                 }
                 if (global && attention!=PrefillAttention::reference) {
                     d->prefill_q = d->alloc<float>(size_t(batch)*q);
@@ -837,10 +960,12 @@ struct Model::Impl {
             for (size_t l = a.begin; l < a.end; ++l) {
                 const auto& t = p.layers[l];
                 auto& z = w[l];
-                z.an = d->weight(t.attn_norm,reader); z.ap = d->weight(t.attn_post,reader); z.ar = d->weight(t.attn_resid,reader);
+                z.an = d->weight(t.attn_norm,reader);
+                d->gated_norm(t.attn_post,t.attn_resid,t.raw_attn_gate,reader,z.ap,z.ar);
                 z.qkv = d->weight(t.qkv,reader); z.q = d->weight(t.q,reader); z.k = d->weight(t.k,reader); z.v = d->weight(t.v,reader);
                 z.ao = d->weight(t.attn_out,reader); z.qn = d->weight(t.q_norm,reader); z.kn = d->weight(t.k_norm,reader);
-                z.fn = d->weight(t.ffn_norm,reader); z.fp = d->weight(t.ffn_post,reader); z.fr = d->weight(t.ffn_resid,reader);
+                z.fn = d->weight(t.ffn_norm,reader);
+                d->gated_norm(t.ffn_post,t.ffn_resid,t.raw_ffn_gate,reader,z.fp,z.fr);
                 z.up = d->weight(t.up,reader); z.down = d->weight(t.down,reader); z.router = d->weight(t.router,reader);
                 z.expn = d->weight(t.exp_norm,reader); z.sharedn = d->weight(t.shared_norm,reader);
                 z.cap = t.swa ? std::min(ctx, p.window) : ctx;
@@ -852,6 +977,15 @@ struct Model::Impl {
                 const auto slots = layout.residents[l];
                 z.resident = d->alloc(size_t(slots) * t.expert_bytes);
                 if (!t.router) continue;
+                const auto upload_signs = [&](const Tensor* t) -> const uint8_t* {
+                    if (t->basis_signs.empty()) return nullptr;
+                    auto* signs = d->alloc(t->basis_signs.size());
+                    ck(cudaMemcpy(signs,t->basis_signs.data(),t->basis_signs.size(),cudaMemcpyHostToDevice),
+                       "upload Ergo RHT256 signs");
+                    return signs;
+                };
+                z.rht_up = upload_signs(t.up_exps);
+                z.rht_down = upload_signs(t.down_exps);
                 resident_slot[l].assign(size_t(p.experts),-1);
                 std::vector<int> owned;
                 if (profile && profile->loaded()) {
@@ -888,7 +1022,7 @@ struct Model::Impl {
                       << " (window " << draft->ring << ", block " << draft_pack->block << ")" << std::endl;
         }
         const size_t bytes = sizeof(float)*size_t(p.embd)*batch;
-        pipeline = provision_pipeline && dev.size()>1 && !draft && !learning && batch>1;
+        pipeline = provision_pipeline && dev.size()>1 && !draft && batch>1;
         if (pipeline) {
             for (size_t i = 1; i < dev.size(); ++i) {
                 if (peer[i]) continue;
@@ -905,6 +1039,11 @@ struct Model::Impl {
     void embed(Dev& d, int token, float* dst) const {
         const int n = p.embd;
         const auto* row = emb + size_t(token)*p.embedding->row_bytes;
+        if (p.embedding->scales) {
+            const auto* scales=emb+p.embedding->bytes+size_t(token)*(n/32);
+            mxfp8_row<<<(n+255)/256,256,0,d.stream>>>(row,scales,dst,n);
+            return;
+        }
         switch (p.embedding->type()) {
             case 0: convert_row<<<(n+255)/256,256,0,d.stream>>>(f32(row),dst,n); return;
             case 1: convert_row<<<(n+255)/256,256,0,d.stream>>>(reinterpret_cast<const __half*>(row),dst,n); return;
@@ -947,6 +1086,16 @@ struct Model::Impl {
         rms<<<1,256,0,s>>>(x,state,f32(z.an),n,p.epsilon,nullptr,nullptr,1,false);
         if (t.qkv) mv(d,*t.qkv,z.qkv,x,q);
         else { mv(d,*t.q,z.q,x,q); mv(d,*t.k,z.k,x,k); mv(d,*t.v,z.v,x,v); }
+        finish_qkv<Pending>(d,l,pos,q,k,v,norm_q,trace,begin);
+    }
+
+    template <bool Pending>
+    void finish_qkv(Dev& d, size_t l, int pos, const float* q, float* k, const float* v, float* norm_q,
+                    std::ostream* trace, int begin) {
+        const auto& t = p.layers[l];
+        const auto& z = w[l];
+        const auto s = d.stream;
+        const int qn = p.heads*p.head_dim, kv = p.kv_heads*p.head_dim;
         rms<<<p.heads,256,0,s>>>(norm_q,q,f32(z.qn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
         rms<<<p.kv_heads,256,0,s>>>(k,k,f32(z.kn),p.head_dim,p.epsilon,nullptr,nullptr,1,false);
         if (t.swa) {
@@ -965,16 +1114,21 @@ struct Model::Impl {
     void layer_prefix(Dev& d, size_t l, int pos, float* state, float* x, float* branch, float* router,
                       std::ostream* trace, int begin = 0) {
         layer_qkv<Pending>(d,l,pos,state,x,trace,begin);
+        layer_mix<Pending>(d,l,pos,d.qkv,d.attn,begin);
+        layer_tail(d,l,d.attn,state,x,branch,router);
+    }
+
+    template <bool Pending>
+    void layer_mix(Dev& d, size_t l, int pos, const float* q, float* attn, int begin) {
         const auto& z = w[l];
         const auto s = d.stream;
         const int count = std::min(pos + 1, z.cap), start = pos + 1 - count;
         const int ratio = p.heads / p.kv_heads;
-        scores<Pending><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,d.qkv,z.keys,p.head_dim,p.kv_heads,
+        scores<Pending><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,q,z.keys,p.head_dim,p.kv_heads,
                                                             ratio,z.cap,start,count,z.batch_keys,begin);
         softmax<<<p.heads,256,0,s>>>(d.score,count);
-        mix_values<Pending><<<dim3((p.head_dim+127)/128,p.heads),128,0,s>>>(d.attn,d.score,z.vals,p.head_dim,p.kv_heads,
+        mix_values<Pending><<<dim3((p.head_dim+127)/128,p.heads),128,0,s>>>(attn,d.score,z.vals,p.head_dim,p.kv_heads,
                                                                         ratio,z.cap,start,count,z.batch_vals,begin);
-        layer_tail(d,l,d.attn,state,x,branch,router);
     }
 
     void layer_tail(Dev& d, size_t l, const float* attn, float* state, float* x, float* branch, float* router) {
@@ -1081,24 +1235,39 @@ struct Model::Impl {
         return dst;
     }
 
-    void expert_mlp(Dev& d, const Layer& t, const uint8_t* q, const float* x) {
+    void expert_mlp(Dev& d, const Layer& t, const Weights& z, const uint8_t* q, const float* x,
+                    bool rotated_up = false) {
+        if (z.rht_up && !rotated_up) {
+            ergo_rht256<<<p.embd/256,256,0,d.stream>>>(x,d.rotated,z.rht_up,p.embd);
+            x = d.rotated;
+        }
         mv(d,*t.up_exps,q,x,d.hidden);
         relu_sq<<<(p.expert_ff+255)/256,256,0,d.stream>>>(d.hidden,p.expert_ff);
-        mv(d,*t.down_exps,q+t.up_exps->expert_bytes(),d.hidden,d.tmp);
+        const float* hidden = d.hidden;
+        if (z.rht_down) {
+            ergo_rht256<<<p.expert_ff/256,256,0,d.stream>>>(hidden,d.rotated,z.rht_down,p.expert_ff);
+            hidden = d.rotated;
+        }
+        mv(d,*t.down_exps,q+t.up_exps->expert_bytes(),hidden,d.tmp);
     }
 
-    void expert_mlp_group(Dev& d, const Layer& t, const uint8_t* q, const float* norm,
-                          const int* order, int count) {
-        static_assert(iq2_s_type==iq::kIQ2_S);
+    void expert_mlp_group(Dev& d, const Layer& t, const Weights& z, const uint8_t* q, const float* norm,
+                          const float* inputs, const int* order, int count) {
+        static_assert(iq2_s_type==iq::kIQ2_S && iq2_xxs_type==iq::kIQ2_XXS);
         const int nx = p.embd, nh = p.expert_ff;
         const auto s = d.stream;
-        quantize_expert_tile<<<dim3(nx/32,count),32,0,s>>>(d.batch_x,d.group_q8,d.group_scale,nx,order,p.top_k);
-        const iq::MvJob up{q,size_t(t.up_exps->row_bytes),iq::kIQ2_S,nx,nh,count,
+        quantize_expert_tile<<<dim3(nx/32,count),32,0,s>>>(inputs,d.group_q8,d.group_scale,nx,order,p.top_k);
+        const iq::MvJob up{q,size_t(t.up_exps->row_bytes),t.up_exps->type(),nx,nh,count,
                            d.group_q8,d.group_scale,d.group_hidden,size_t(nh)};
         if (!iq::mv(&up,1,s)) throw std::runtime_error("unsupported grouped Ergo up projection");
         relu_sq<<<(count*nh+255)/256,256,0,s>>>(d.group_hidden,count*nh);
-        quantize_expert_tile<<<dim3(nh/32,count),32,0,s>>>(d.group_hidden,d.group_q8,d.group_scale,nh,nullptr,1);
-        const iq::MvJob down{q+t.up_exps->expert_bytes(),size_t(t.down_exps->row_bytes),iq::kIQ2_S,nh,nx,count,
+        const float* hidden = d.group_hidden;
+        if (z.rht_down) {
+            ergo_rht256<<<dim3(nh/256,count),256,0,s>>>(hidden,d.rht_group_down,z.rht_down,nh);
+            hidden = d.rht_group_down;
+        }
+        quantize_expert_tile<<<dim3(nh/32,count),32,0,s>>>(hidden,d.group_q8,d.group_scale,nh,nullptr,1);
+        const iq::MvJob down{q+t.up_exps->expert_bytes(),size_t(t.down_exps->row_bytes),t.down_exps->type(),nh,nx,count,
                              d.group_q8,d.group_scale,d.group_down,size_t(nx)};
         if (!iq::mv(&down,1,s)) throw std::runtime_error("unsupported grouped Ergo down projection");
         // Apply the original row RMS and scatter into the original top-k slots.
@@ -1119,11 +1288,62 @@ struct Model::Impl {
             const auto* q = expert_weights(d,t,z,l,e,1,decode ? ExpertUse::decode : ExpertUse::transient);
             const float weight = probabilities[e] / denom * p.expert_scale;
             if (trace) *trace << ' ' << e << ':' << weight;
-            expert_mlp(d,t,q,d.x);
+            expert_mlp(d,t,z,q,d.x);
             // The normalization weight belongs to the selected expert, not to the slot in top-k.
             rms<<<1,256,0,d.stream>>>(d.sum,d.tmp,f32(z.expn)+size_t(e)*n,n,p.epsilon,nullptr,nullptr,weight,true);
         }
         if (trace) *trace << '\n';
+    }
+
+    // Batch the six MXFP8 projections without materializing dense BF16 weights.
+    // The usual attention path, residuals, and BF16 router remain unchanged.
+    void batch_mxfp8_prefix(Dev& d, size_t l, int pos, int count, bool batched, std::ostream* trace) {
+        const auto& t = p.layers[l];
+        const auto& z = w[l];
+        const auto s = d.stream;
+        const int n = p.embd, qw = p.heads*p.head_dim, kv = p.kv_heads*p.head_dim, stride = qw+2*kv;
+        const int ff = int(t.up->info->shape[1]);
+        for (int j=0; j<count; ++j) {
+            const size_t off=size_t(j)*n;
+            rms<<<1,256,0,s>>>(d.batch_x+off,d.batch_state+off,f32(z.an),n,p.epsilon,nullptr,nullptr,1,false);
+        }
+        if (t.qkv) mv_mxfp8_batch(d,*t.qkv,z.qkv,d.batch_x,d.mx_qkv,count,n,stride);
+        else {
+            mv_mxfp8_batch(d,*t.q,z.q,d.batch_x,d.mx_qkv,count,n,stride);
+            mv_mxfp8_batch(d,*t.k,z.k,d.batch_x,d.mx_qkv+qw,count,n,stride);
+            mv_mxfp8_batch(d,*t.v,z.v,d.batch_x,d.mx_qkv+qw+kv,count,n,stride);
+        }
+        for (int j=0; j<count; ++j) {
+            auto* q=d.mx_qkv+size_t(j)*stride;
+            auto* nq=batched ? d.prefill_q+size_t(j)*qw : q;
+            finish_qkv<true>(d,l,pos+j,q,q+qw,q+qw+kv,nq,trace,pos);
+            if (!batched) layer_mix<true>(d,l,pos+j,nq,d.mx_attn+size_t(j)*qw,pos);
+        }
+        if (batched)
+            prefill_attention_grouped(d.prefill_q,z.keys,z.vals,z.batch_keys,z.batch_vals,pos,count,
+                                      p.heads,p.kv_heads,p.head_dim,d.prefill_scores,d.prefill_out,s);
+        mv_mxfp8_batch(d,*t.attn_out,z.ao,batched ? d.prefill_out : d.mx_attn,d.batch_branch,count,qw,n);
+        for (int j=0; j<count; ++j) {
+            const size_t off=size_t(j)*n;
+            auto* state=d.batch_state+off;
+            rms<<<1,256,0,s>>>(state,d.batch_branch+off,f32(z.ap),n,p.epsilon,state,f32(z.ar),1,false);
+            rms<<<1,256,0,s>>>(d.batch_x+off,state,f32(z.fn),n,p.epsilon,nullptr,nullptr,1,false);
+        }
+        mv_mxfp8_batch(d,*t.up,z.up,d.batch_x,d.mx_ffn,count,n,ff);
+        relu_sq<<<(count*ff+255)/256,256,0,s>>>(d.mx_ffn,count*ff);
+        mv_mxfp8_batch(d,*t.down,z.down,d.mx_ffn,d.batch_branch,count,ff,n);
+        for (int j=0; j<count; ++j) {
+            const size_t off=size_t(j)*n;
+            auto* branch=d.batch_branch+off;
+            auto* state=d.batch_state+off;
+            if (t.router) {
+                rms<<<1,256,0,s>>>(branch,branch,f32(z.sharedn),n,p.epsilon,nullptr,nullptr,1,false);
+                mv(d,*t.router,z.router,d.batch_x+off,d.batch_router+size_t(j)*p.experts);
+            } else {
+                rms<<<1,256,0,s>>>(state,branch,f32(z.fp),n,p.epsilon,state,f32(z.fr),1,false);
+            }
+        }
+        ++d.stat.pp_mxfp8_batches;
     }
 
     void run_batch_layer(Dev& d, size_t l, int pos, int count, std::ostream* trace) {
@@ -1132,26 +1352,30 @@ struct Model::Impl {
         const auto s = d.stream;
         const size_t n = p.embd;
         const bool batched = !decode && !t.swa && prefill_attention == PrefillAttention::batched;
-        const size_t qwidth = size_t(p.heads)*p.head_dim;
-        for (int j = 0; j < count; ++j) {
-            const size_t off = size_t(j)*n;
-            auto* state = d.batch_state+off;
-            if (draft && capture_at[l] >= 0) {
-                const auto tap = (size_t(j)*draft->p.taps.size()+capture_at[l])*n;
-                ck(cudaMemcpyAsync(tap_rows.data()+tap,state,n*sizeof(float),cudaMemcpyDeviceToHost,s),
-                   "capture batch Ergo DSpark layer input");
-            }
-            if (batched) layer_qkv<true>(d,l,pos+j,state,d.batch_x+off,trace,pos,d.prefill_q+size_t(j)*qwidth);
-            else layer_prefix<true>(d,l,pos+j,state,d.batch_x+off,d.batch_branch+off,
-                                    t.router ? d.batch_router+size_t(j)*p.experts : nullptr,trace,pos);
-        }
-        if (batched) {
-            prefill_attention_grouped(d.prefill_q,z.keys,z.vals,z.batch_keys,z.batch_vals,pos,count,
-                                      p.heads,p.kv_heads,p.head_dim,d.prefill_scores,d.prefill_out,s);
+        if (!decode && count>1 && prefill_mxfp8==PrefillMxfp8::grouped && d.mx_qkv && grouped_mxfp8_supported(t)) {
+            batch_mxfp8_prefix(d,l,pos,count,batched,trace);
+        } else {
+            const size_t qwidth = size_t(p.heads)*p.head_dim;
             for (int j = 0; j < count; ++j) {
-                const size_t off=size_t(j)*n;
-                layer_tail(d,l,d.prefill_out+size_t(j)*qwidth,d.batch_state+off,d.batch_x+off,d.batch_branch+off,
-                           t.router ? d.batch_router+size_t(j)*p.experts : nullptr);
+                const size_t off = size_t(j)*n;
+                auto* state = d.batch_state+off;
+                if (draft && capture_at[l] >= 0) {
+                    const auto tap = (size_t(j)*draft->p.taps.size()+capture_at[l])*n;
+                    ck(cudaMemcpyAsync(tap_rows.data()+tap,state,n*sizeof(float),cudaMemcpyDeviceToHost,s),
+                       "capture batch Ergo DSpark layer input");
+                }
+                if (batched) layer_qkv<true>(d,l,pos+j,state,d.batch_x+off,trace,pos,d.prefill_q+size_t(j)*qwidth);
+                else layer_prefix<true>(d,l,pos+j,state,d.batch_x+off,d.batch_branch+off,
+                                        t.router ? d.batch_router+size_t(j)*p.experts : nullptr,trace,pos);
+            }
+            if (batched) {
+                prefill_attention_grouped(d.prefill_q,z.keys,z.vals,z.batch_keys,z.batch_vals,pos,count,
+                                          p.heads,p.kv_heads,p.head_dim,d.prefill_scores,d.prefill_out,s);
+                for (int j = 0; j < count; ++j) {
+                    const size_t off=size_t(j)*n;
+                    layer_tail(d,l,d.prefill_out+size_t(j)*qwidth,d.batch_state+off,d.batch_x+off,d.batch_branch+off,
+                               t.router ? d.batch_router+size_t(j)*p.experts : nullptr);
+                }
             }
         }
         if (t.router) {
@@ -1186,6 +1410,14 @@ struct Model::Impl {
             if (grouped)
                 ck(cudaMemcpyAsync(d.batch_order,order.data(),size_t(pairs)*sizeof(int),cudaMemcpyHostToDevice,s),
                    "upload Ergo grouped expert order");
+            // All experts in the tensor share the layer's up mask. Rotate each
+            // input once before dispatching it to the selected experts.
+            const bool rotated_up = grouped && z.rht_up;
+            const float* inputs = d.batch_x;
+            if (rotated_up) {
+                ergo_rht256<<<dim3(p.embd/256,count),256,0,s>>>(inputs,d.rht_batch_up,z.rht_up,p.embd);
+                inputs = d.rht_batch_up;
+            }
             for (int from = 0; from < pairs;) {
                 const int e = experts[order[from]];
                 int to = from+1;
@@ -1194,12 +1426,12 @@ struct Model::Impl {
                 const auto* norm = f32(z.expn)+size_t(e)*n;
                 while (grouped && to-from>1) {
                     const int take = std::min(d.group_rows,to-from);
-                    expert_mlp_group(d,t,q,norm,d.batch_order+from,take);
+                    expert_mlp_group(d,t,z,q,norm,inputs,d.batch_order+from,take);
                     from += take;
                 }
                 for (; from < to; ++from) {
                     const int at = order[from];
-                    expert_mlp(d,t,q,d.batch_x+size_t(at/top)*n);
+                    expert_mlp(d,t,z,q,inputs+size_t(at/top)*n,rotated_up);
                     // Store the per-expert normalized output in top-k order. Multiplication and
                     // accumulation happen together, with the same FMA and order as token decode.
                     rms<<<1,256,0,s>>>(d.batch_results+size_t(at)*n,d.tmp,norm,
@@ -1461,6 +1693,7 @@ struct Model::Impl {
             total.uploads += d->stat.uploads;
             total.cache_hits += d->stat.cache_hits;
             total.pp_cache_hits += d->stat.pp_cache_hits;
+            total.pp_mxfp8_batches += d->stat.pp_mxfp8_batches;
             total.pp_group_calls += d->stat.pp_group_calls;
             total.pp_group_rows += d->stat.pp_group_rows;
         }
@@ -1470,9 +1703,9 @@ struct Model::Impl {
 
 Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
              ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, bool provision_pipeline,
-             PrefillExperts experts)
+             PrefillExperts experts, PrefillMxfp8 mxfp8)
     : impl_(std::make_unique<Impl>(p,ctx,reserve,s,draft,batch,profile,cache_slots,prefill_cache_slots,attention,
-                                  provision_pipeline,experts)) {}
+                                  provision_pipeline,experts,mxfp8)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
 void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {
@@ -1486,6 +1719,7 @@ void Model::commit_batch(int prefix) { impl_->commit_batch(prefix); }
 void Model::set_expert_phase(bool decode) { impl_->decode = decode; }
 void Model::set_prefill_attention(PrefillAttention mode) { impl_->prefill_attention = mode; }
 void Model::set_prefill_experts(PrefillExperts mode) { impl_->prefill_experts = mode; }
+void Model::set_prefill_mxfp8(PrefillMxfp8 mode) { impl_->prefill_mxfp8 = mode; }
 std::vector<Proposal> Model::propose(int token, int pos, int count, float min_confidence) {
     return impl_->propose(token,pos,count,min_confidence);
 }

@@ -1,5 +1,8 @@
 #include "ergo_pack.hpp"
 
+#include <charconv>
+#include <fstream>
+
 #include <cmath>
 #include <cstdio>
 #include <regex>
@@ -41,13 +44,14 @@ uint64_t mul(uint64_t a, uint64_t b, const std::string& name) {
 }
 bool matrix_type(int t) {
     switch (t) {
-        case 0: case 1: case 8: case 12: case 13: case 14: case 22: case 30: return true;
+        case 0: case 1: case 8: case 12: case 13: case 14: case 16: case 18: case 22: case 30:
+        case magnitude_fp8_type: return true;
         default: return false;
     }
 }
 } // namespace
 
-Pack::Pack(const fs::path& first) {
+Pack::Pack(const fs::path& first, const fs::path& basis_path) {
     const auto open = [&](const fs::path& path) {
         try {
             shards.push_back(std::make_unique<maya::GgufFile>(path.string()));
@@ -79,6 +83,16 @@ Pack::Pack(const fs::path& first) {
             open(first.parent_path() / (m[1].str() + suffix));
         }
     }
+    const auto* recipes_version = root.get("ergo.operand_recipe.version");
+    const bool magnitude = recipes_version && unsigned_value(*recipes_version,"ergo.operand_recipe.version")==1;
+    if (recipes_version && !magnitude) throw std::runtime_error("unknown Ergo operand recipe version");
+    const auto* basis = root.get("magnitude.input_basis.kind");
+    if (basis) {
+        if (!magnitude || basis->type!=MT::STRING || basis->s!="rht256" || u(root,"magnitude.input_basis.version")!=1)
+            throw std::runtime_error("unsupported Magnitude Ergo input basis");
+        uses_rht256 = true;
+        rht_seed = u(root,"magnitude.input_basis.seed");
+    }
     for (size_t i = 0; i < shards.size(); ++i) {
         const auto& f = *shards[i];
         if (const auto* a = f.get("general.architecture"); a && a->s != "ergo")
@@ -93,7 +107,9 @@ Pack::Pack(const fs::path& first) {
         std::vector<const Tensor*> ranges;
         for (const auto& t : f.tensors()) {
             int block = 0, block_bytes = 0;
-            if (!maya::block_geometry(t.type, block, block_bytes))
+            if (magnitude && (t.type==magnitude_fp8_type || t.type==magnitude_scale_type))
+                block = block_bytes = 1;
+            else if (!maya::block_geometry(t.type, block, block_bytes))
                 throw std::runtime_error(t.name + ": unsupported GGUF storage type " + std::to_string(t.type));
             if (!t.shape[0] || t.shape[0] % uint64_t(block))
                 throw std::runtime_error(t.name + ": GGUF row is not aligned to its quantization block");
@@ -119,6 +135,33 @@ Pack::Pack(const fs::path& first) {
     }
     if (count > 1 && tensors.size() != u(root, "split.tensors.count"))
         throw std::runtime_error("split.tensors.count does not match the assembled tensor directory");
+
+    if (magnitude) {
+        maya::MetaValue names, recipes;
+        if (!root.get_full("ergo.operand_recipe.tensors",names) ||
+            !root.get_full("ergo.operand_recipe.recipes",recipes) ||
+            names.type!=MT::ARRAY || recipes.type!=MT::ARRAY ||
+            names.elem!=MT::STRING || recipes.elem!=MT::STRING || names.items.size()!=recipes.items.size())
+            throw std::runtime_error("invalid Magnitude Ergo operand recipes");
+        for (size_t i = 0; i < names.items.size(); ++i) {
+            const auto it = tensors.find(names.items[i].s);
+            if (recipes.items[i].s!="mxfp8_e4m3_b32_ue8m0_nearest" ||
+                it==tensors.end() || it->second.type()!=magnitude_fp8_type)
+                throw std::runtime_error(names.items[i].s+": unsupported Magnitude Ergo operand recipe");
+        }
+        for (auto& [name,t] : tensors) {
+            if (t.type()!=magnitude_fp8_type) continue;
+            const auto& shape = t.info->shape;
+            if (shape.size()!=2 || shape[0]%magnitude_scale_block || !name.ends_with(".weight"))
+                throw std::runtime_error(name+": invalid Magnitude MXFP8 matrix");
+            const auto scales = tensors.find(name.substr(0,name.size()-7)+".scale");
+            if (scales==tensors.end() || scales->second.type()!=magnitude_scale_type ||
+                scales->second.info->shape!=std::vector<uint64_t>{shape[0]/magnitude_scale_block,shape[1]})
+                throw std::runtime_error(name+": missing or invalid UE8M0 scale tensor");
+            t.scales = &scales->second;
+            uses_mxfp8 = true;
+        }
+    }
 
     const int n = dim(root, "block_count", 1, 512);
     max_context = dim(root, "context_length", 1, 1 << 24);
@@ -170,14 +213,18 @@ Pack::Pack(const fs::path& first) {
     for (int i = 0; i < n; ++i) {
         Layer l;
         const std::string p = "blk." + std::to_string(i) + ".";
-        const auto get = [&](std::string_view suffix, std::initializer_list<uint64_t> shape, bool vec = false) {
-            const auto& t = require(p + std::string(suffix), shape, vec);
-            l.fixed_bytes += t.bytes;
+        const auto get = [&](std::string_view suffix, std::initializer_list<uint64_t> shape, bool vec = false,
+                             std::string_view alternate = {}) {
+            std::string name = p+std::string(suffix);
+            if (magnitude && !alternate.empty() && !tensors.contains(name)) name = p+std::string(alternate);
+            const auto& t = require(name,shape,vec);
+            l.fixed_bytes += t.stored_bytes();
             return &t;
         };
         l.attn_norm = get("attn_norm.weight", {e}, true);
         l.attn_post = get("post_attention_norm.weight", {e}, true);
-        l.attn_resid = get("attn_resid_scale.weight", {e}, true);
+        l.attn_resid = get("attn_resid_scale.weight", {e}, true, "post_attention_res_scale.weight");
+        l.raw_attn_gate = l.attn_resid->info->name.ends_with(".post_attention_res_scale.weight");
         if (tensors.contains(p + "attn_qkv.weight")) {
             l.qkv = get("attn_qkv.weight", {e, q + 2 * kv});
         } else {
@@ -190,7 +237,8 @@ Pack::Pack(const fs::path& first) {
         l.k_norm = get("attn_k_norm.weight", {head}, true);
         l.ffn_norm = get("ffn_norm.weight", {e}, true);
         l.ffn_post = get("post_ffw_norm.weight", {e}, true);
-        l.ffn_resid = get("ffn_resid_scale.weight", {e}, true);
+        l.ffn_resid = get("ffn_resid_scale.weight", {e}, true, "post_ffw_res_scale.weight");
+        l.raw_ffn_gate = l.ffn_resid->info->name.ends_with(".post_ffw_res_scale.weight");
         l.swa = has_pattern ? bool(swa.items[size_t(i)].u) : (i % 4 != 3);
         if (i < dense_lead) {
             l.up = get("ffn_up.weight", {e, uint64_t(dense_ff)});
@@ -198,16 +246,74 @@ Pack::Pack(const fs::path& first) {
         } else {
             l.router = get("ffn_gate_inp.weight", {e, n_exp});
             l.bias = get("exp_probs_b.bias", {n_exp}, true);
-            l.up_exps = &require(p + "ffn_up_exps.weight", {e, ff, n_exp});
-            l.down_exps = &require(p + "ffn_down_exps.weight", {ff, e, n_exp});
+            const auto routed = [&](std::string role, std::initializer_list<uint64_t> shape) -> const Tensor* {
+                const auto plain = p+"ffn_"+role+"_exps.weight";
+                const auto rotated = p+"ffn_"+role+"_exps.rht256.weight";
+                if (auto t = tensors.find(rotated); t!=tensors.end()) {
+                    if (!uses_rht256 || tensors.contains(plain) || shape.begin()[0]%256)
+                        throw std::runtime_error(rotated+": inconsistent RHT256 metadata or matrix shape");
+                    t->second.rht256 = true;
+                    return &require(rotated,shape);
+                }
+                return &require(plain,shape);
+            };
+            l.up_exps = routed("up",{e, ff, n_exp});
+            l.down_exps = routed("down",{ff, e, n_exp});
+            if (l.up_exps->scales || l.down_exps->scales)
+                throw std::runtime_error(p+": split-scale routed experts are not supported");
             l.expert_bytes = l.up_exps->expert_bytes() + l.down_exps->expert_bytes();
             routed_bytes += l.up_exps->bytes + l.down_exps->bytes;
-            l.exp_norm = get("ffn_post_exp_norm.weight", {e, n_exp}, true);
+            l.exp_norm = get("ffn_post_exp_norm.weight", {e, n_exp}, true, "ffn_exp_out_norm.weight");
             l.up = get("ffn_up_shexp.weight", {e, sh});
             l.down = get("ffn_down_shexp.weight", {sh, e});
-            l.shared_norm = get("ffn_post_shexp_norm.weight", {e}, true);
+            l.shared_norm = get("ffn_post_shexp_norm.weight", {e}, true, "ffn_shexp_out_norm.weight");
         }
         layers.push_back(l);
+    }
+
+    if (uses_rht256) {
+        if (basis_path.empty())
+            throw std::runtime_error("Magnitude RHT256 needs --rht-basis for these exact weights");
+        std::ifstream in(basis_path);
+        std::string magic;
+        int version = 0;
+        uint64_t seed = 0;
+        if (!(in >> magic >> version >> seed) || magic!="MAYA-ERGO-RHT256" || version!=1 || seed!=rht_seed)
+            throw std::runtime_error(basis_path.string()+": invalid or mismatched Ergo RHT256 header");
+        for (std::string name, fingerprint, signs; in >> name;) {
+            if (!(in >> fingerprint >> signs))
+                throw std::runtime_error(name+": incomplete RHT256 basis record");
+            auto it = tensors.find(name);
+            if (it==tensors.end() || !it->second.rht256 || !it->second.basis_signs.empty())
+                throw std::runtime_error(name+": unexpected or duplicate RHT256 record");
+            auto& t = it->second;
+            uint64_t sig=0xcbf29ce484222325ULL, actual=0;
+            for (size_t j=0; j<std::min<uint64_t>(4096,t.bytes); ++j)
+                sig=(sig ^ t.data()[j])*0x100000001b3ULL;
+            const auto [end,ec]=std::from_chars(fingerprint.data(),fingerprint.data()+fingerprint.size(),actual,16);
+            if (fingerprint.size()!=16 || ec!=std::errc{} || end!=fingerprint.data()+fingerprint.size() || sig!=actual)
+                throw std::runtime_error(name+": RHT256 record belongs to different weights");
+            if (signs.size()!=t.info->shape[0]/4)
+                throw std::runtime_error(name+": invalid RHT256 sign count");
+            t.basis_signs.resize(signs.size()/2);
+            for (size_t j=0; j<t.basis_signs.size(); ++j) {
+                unsigned v=0;
+                const char* at = signs.data()+2*j;
+                const auto [last,error]=std::from_chars(at,at+2,v,16);
+                if (error!=std::errc{} || last!=at+2) throw std::runtime_error(name+": malformed RHT256 signs");
+                t.basis_signs[j]=static_cast<uint8_t>(v);
+            }
+        }
+        if (!in.eof()) throw std::runtime_error("cannot read Ergo RHT256 basis");
+        for (auto& l : layers) {
+            for (const auto* t : {l.up_exps,l.down_exps}) {
+                if (!t || !t->rht256) continue;
+                if (t->basis_signs.empty()) throw std::runtime_error(t->info->name+": missing RHT256 sign record");
+                l.fixed_bytes += t->basis_signs.size();
+            }
+        }
+    } else if (!basis_path.empty()) {
+        throw std::runtime_error("--rht-basis is only for a Magnitude RHT256 model");
     }
 }
 

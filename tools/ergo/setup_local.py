@@ -9,7 +9,7 @@ import subprocess
 import time
 
 from gguf_reader import GGUFFile
-from ergo.tokenizer import write
+from ergo.tokenizer import check_export, write
 
 
 def role(path: Path):
@@ -135,7 +135,10 @@ def setup(api, a, prev):
     api.keep_args(args,command,("--reserve-mib","--layer-split","--prefill-batch","--draft-verify",
                                 "--draft-max","--draft-min-confidence","--expert-profile","--expert-profile-save",
                                 "--expert-cache-slots","--prefill-expert-cache-slots","--prefill-attention","--prefill-pipeline",
-                                "--prefill-experts"))
+                                "--prefill-experts","--prefill-mxfp8","--rht-basis"))
+    if api.flag_value(command,"--rht-basis") and not (
+            api.flag_value(command,"--expert-profile") or api.flag_value(command,"--expert-profile-save")):
+        command += ["--expert-profile-save",str(folder/"ergo-expert-hot.txt")]
     if active_draft:
         command += ["--dspark",str(drafter)]
     if getattr(a,"vram_reserve_mib",None) is not None:
@@ -155,11 +158,13 @@ def setup(api, a, prev):
                 head_dim = None  # Let --plan diagnose malformed GGUFs.
             if head_dim == 128:
                 command += ["--prefill-attention","batched"]
-        if (len(ids) > 1 and not active_draft and not api.flag_value(command,"--expert-profile-save")
+        if (len(ids) > 1 and not active_draft
                 and api.flag_value(command,"--prefill-pipeline") is None):
             command += ["--prefill-pipeline","2"]
         if api.flag_value(command,"--prefill-experts") is None:
             command += ["--prefill-experts","grouped"]
+        if api.flag_value(command,"--rht-basis") and api.flag_value(command,"--prefill-mxfp8") is None:
+            command += ["--prefill-mxfp8","grouped"]
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(map(str,ids)))
     result = subprocess.run([str(exe),*command,"--plan"],env=env,capture_output=True,text=True)
     if result.returncode:
@@ -170,7 +175,13 @@ def setup(api, a, prev):
     api.step(6,"the tokenizer and chat template")
     tokenizer = folder/"maya-ergo-tokenizer"
     try:
-        write(model,tokenizer)
+        if api.flag_value(command,"--rht-basis") and old.get("tokenizer"):
+            # Magnitude GGUF does not embed SPM scores. Keep the compatible
+            # export from the previous profile instead of recreating it.
+            tokenizer = Path(old["tokenizer"])
+            check_export(model,tokenizer)
+        else:
+            write(model,tokenizer)
     except (ValueError, KeyError, OSError) as exc:
         api.fail(str(exc))
     api.step(7,"DSpark with serial verification" if active_draft else "text generation without a drafter")

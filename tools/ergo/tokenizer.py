@@ -100,6 +100,22 @@ class ErgoTokenizer(Tokenizer):
         return b"".join(self._native_piece(i) for i in ids).decode("utf-8", errors=errors)
 
 
+def check_export(gguf: Path, directory: Path) -> None:
+    """Check that the previously exported SPM data belongs to this local GGUF."""
+    from gguf_reader import GGUFFile
+
+    m = GGUFFile(gguf).metadata
+    specials = {k.removeprefix("tokenizer.ggml.").removesuffix("_token_id"): v for k, v in m.items()
+                if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+    tok = ErgoTokenizer.from_dir(directory)
+    template = (directory/"chat_template.jinja").read_text(encoding="utf-8")
+    if (m.get("general.architecture") != "ergo" or tok.tokens != m.get("tokenizer.ggml.tokens")
+            or specials != tok.special_ids or tok.prefix or m.get("tokenizer.ggml.add_space_prefix")
+            or m.get("tokenizer.ggml.add_bos_token") or m.get("tokenizer.ggml.add_eos_token")
+            or template != m.get("tokenizer.chat_template")):
+        raise ValueError(f"{directory}: the exported SPM does not match the Magnitude Ergo model")
+
+
 def write(gguf: Path, output: Path):
     from gguf_reader import GGUFFile
 

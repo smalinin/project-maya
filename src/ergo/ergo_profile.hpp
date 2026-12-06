@@ -2,6 +2,7 @@
 
 #include "ergo_pack.hpp"
 
+#include <atomic>
 #include <iosfwd>
 #include <span>
 
@@ -23,7 +24,8 @@ private:
     uint64_t stamp_;
     std::filesystem::path output_;
     std::vector<uint64_t> prefill_, decode_;
-    bool loaded_{}, dirty_{};
+    bool loaded_{};
+    std::atomic<bool> dirty_{};
 };
 
 } // namespace ergo

@@ -9,25 +9,57 @@ import subprocess
 import tempfile
 
 
-def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False):
+def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, magnitude=None, basis=None):
     rng = random.Random(871901)
-    width, hidden = (256,256) if iq2 else (8,12)
+    width, hidden = (256,256) if iq2 or magnitude else (8,12)
     expert_n, vocab = 4, 8
     tensor_maps = [{}, {}]
+    recipes = []
+    rotated = []
 
     def weight(name, shape, shard=0, kind=0, constant=None):
+        mx = ("token_embd.weight","output.weight","attn_qkv.weight","attn_q.weight","attn_k.weight",
+              "attn_v.weight","attn_output.weight","ffn_up.weight","ffn_down.weight",
+              "ffn_up_shexp.weight","ffn_down_shexp.weight")
+        if magnitude and len(shape)==2 and shape[0]%32==0 and name.split(".")[-2]+"."+name.split(".")[-1] in mx:
+            k,n = shape
+            exps = [rng.randrange(121,127) for _ in range(k*n//32)]
+            codes = [rng.randrange(16,54) | (128 if rng.randrange(2) else 0) for _ in range(k*n)]
+            if magnitude=="gold":
+                # Decode the BF16-exact binary fractions independently of the CUDA bit operations.
+                values = [math.ldexp((-1 if c&128 else 1)*(1+((c&7)/8)),((c>>3)&15)-7+exps[i//32]-127)
+                          for i,c in enumerate(codes)]
+                tensor_maps[shard][name]=(shape,0,struct.pack(f"<{len(values)}f",*values))
+            else:
+                tensor_maps[shard][name]=(shape,43,bytes(codes))
+                if bad!="magnitude-scales":
+                    # Put the scales in a different shard to exercise global tensor lookup.
+                    tensor_maps[1][name.removesuffix(".weight")+".scale"]=([k//32,n],24,bytes(exps))
+                if name!="token_embd.weight":
+                    recipes.append(name)
+            return
         data = [constant if constant is not None else rng.uniform(-0.2,0.2)
                 for _ in range(math.prod(shape))]
         tensor_maps[shard][name] = (shape, kind, struct.pack(f"<{len(data)}f", *data))
 
     def expert_weight(name, shape, shard=0):
+        if basis is not None:
+            name = name.replace(".weight",".rht256.weight")
         if not iq2:
             weight(name,shape,shard=shard)
             return
         assert shape[0]%256==0
-        # A finite half scale and valid IQ2_S code and scale bytes.
-        data = (struct.pack("<e",rng.uniform(.001,.003))+rng.randbytes(80) for _ in range(math.prod(shape)//256))
-        tensor_maps[shard][name]=(shape,22,b"".join(data))
+        # Finite half scales and valid IQ2_S/IQ2_XXS code bytes.
+        kind, payload = (16,64) if basis is not None else (22,80)
+        data = (struct.pack("<e",rng.uniform(.001,.003))+rng.randbytes(payload) for _ in range(math.prod(shape)//256))
+        values=b"".join(data)
+        tensor_maps[shard][name]=(shape,kind,values)
+        if basis is not None:
+            sig=0xcbf29ce484222325
+            for b in values[:4096]:
+                sig=((sig^b)*0x100000001b3)&((1<<64)-1)
+            masks = bytes((i*37 + (19 if "up_exps" in name else 227)) % 256 for i in range(shape[0]//8))
+            rotated.append(f"{name} {sig:016x} {masks.hex()}")
 
     weight("token_embd.weight", [width,vocab])
     weight("output_norm.weight", [width], constant=1)
@@ -37,9 +69,24 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False):
         for name in ("attn_norm","post_attention_norm","attn_resid_scale","ffn_norm",
                      "post_ffw_norm","ffn_resid_scale"):
             weight(p+name+".weight",[width],constant=1)
+        if magnitude:
+            for j,(norm,gate) in enumerate((("post_attention_norm","attn_resid_scale"),
+                                           ("post_ffw_norm","ffn_resid_scale"))):
+                logits = [(i % 23 - 11)/3 + layer - j for i in range(width)]
+                norms = [1 + (i % 7)/8 for i in range(width)]
+                if magnitude=="gold":
+                    s = [1/(1+math.exp(-x)) for x in logits]
+                    norms = [x*y for x,y in zip(norms,s)]
+                    logits = [math.sqrt(1-x*x) for x in s]
+                for name,values in ((norm,norms),(gate,logits)):
+                    tensor_maps[0][p+name+".weight"]=([width],0,struct.pack(f"<{width}f",*values))
         for name in ("attn_q_norm","attn_k_norm"):
             weight(p+name+".weight",[head_dim],constant=1)
-        weight(p+"attn_qkv.weight",[width,4*head_dim])
+        if magnitude and layer==1:
+            for proj, heads in (("q",2),("k",1),("v",1)):
+                weight(p+f"attn_{proj}.weight",[width,heads*head_dim])
+        else:
+            weight(p+"attn_qkv.weight",[width,4*head_dim])
         weight(p+"attn_output.weight",[2*head_dim,width])
         if layer == 0:
             weight(p+"ffn_up.weight",[width,hidden])
@@ -56,6 +103,15 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False):
             weight(p+"ffn_up_shexp.weight",[width,hidden])
             weight(p+"ffn_down_shexp.weight",[hidden,width])
             weight(p+"ffn_post_shexp_norm.weight",[width],constant=1)
+    if magnitude=="encoded":
+        aliases = {"attn_resid_scale":"post_attention_res_scale","ffn_resid_scale":"post_ffw_res_scale",
+                   "ffn_post_exp_norm":"ffn_exp_out_norm","ffn_post_shexp_norm":"ffn_shexp_out_norm"}
+        for tensors in tensor_maps:
+            for name in list(tensors):
+                fields=name.split(".")
+                if fields[-2] in aliases:
+                    fields[-2]=aliases[fields[-2]]
+                    tensors[".".join(fields)]=tensors.pop(name)
     total = sum(map(len,tensor_maps))
     if bad == "duplicate":
         tensor_maps[1]["output.weight"] = tensor_maps[0]["output.weight"]
@@ -92,6 +148,15 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False):
                      (("attention.layer_norm_rms_epsilon",1e-12),("rope.freq_base",1e6),("expert_weights_scale",2**.5))]
             meta += [entry("ergo.expert_weights_norm",7,b"\x01")]
             meta += [entry("ergo.attention.sliding_window_pattern",9,struct.pack("<IQ",7,2)+b"\x01\x00")]
+            if magnitude=="encoded":
+                val = "unknown" if bad=="magnitude-recipe" else "mxfp8_e4m3_b32_ue8m0_nearest"
+                meta += [entry("ergo.operand_recipe.version",4,struct.pack("<I",1)),
+                         entry("ergo.operand_recipe.tensors",9,struct.pack("<IQ",8,len(recipes))+b"".join(map(text,recipes))),
+                         entry("ergo.operand_recipe.recipes",9,struct.pack("<IQ",8,len(recipes))+text(val)*len(recipes))]
+            if basis is not None:
+                meta += [entry("magnitude.input_basis.kind",8,text("rht256")),
+                         entry("magnitude.input_basis.version",4,struct.pack("<I",1)),
+                         entry("magnitude.input_basis.seed",10,struct.pack("<Q",934))]
             meta += [entry("tokenizer.ggml.tokens",9,struct.pack("<IQ",8,vocab)+b"".join(text("<mask>" if t==7 else str(t)) for t in range(vocab)))]
         data, headers = bytearray(), bytearray()
         for name, (shape, type_, values) in tensors.items():
@@ -104,6 +169,9 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False):
         parts[1].write_bytes(parts[1].read_bytes()[:-64])
     if bad == "missing":
         parts[1].unlink()
+
+    if basis is not None:
+        basis.write_text("MAYA-ERGO-RHT256 1 934\n"+"\n".join(rotated)+"\n")
 
     return {name: (shape, struct.unpack(f"<{math.prod(shape)}f", values))
             for tensors in tensor_maps for name, (shape, kind, values) in tensors.items() if kind == 0}
@@ -316,6 +384,29 @@ def main():
         r = run("--plan","--gpu-budget-mib","2048,2048","--max-context","64","--prefill-batch","24",
                 "--prefill-experts","grouped")
         assert r.returncode==0 and r.stdout.count("expert_group_rows=16")==1 and "expert_group_rows=0" in r.stdout,r
+        for kind,msg in (("magnitude-scales","UE8M0 scale"),("magnitude-recipe","operand recipe")):
+            fixture(parts,magnitude="encoded",bad=kind)
+            r=run("--check")
+            assert r.returncode and msg in r.stderr,r
+        basis=Path(work)/"model.rht256"
+        fixture(parts,magnitude="encoded",head_dim=128,iq2=True,basis=basis)
+        r=run("--check")
+        assert r.returncode and "--rht-basis" in r.stderr,r
+        r=run("--check","--rht-basis",str(basis))
+        assert r.returncode==0 and "Magnitude MXFP8 + RHT256" in r.stdout,r
+        r=run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--rht-basis",str(basis),
+              "--prefill-batch","4","--prefill-mxfp8","grouped","--prefill-experts","grouped")
+        assert r.returncode==0 and "mxfp8_ffn=256" in r.stdout and "expert_group_rows=4" in r.stdout,r
+        r=run("--check","--rht-basis",str(basis),"--prefill-mxfp8","grouped")
+        assert r.returncode and "--prefill-mxfp8" in r.stderr,r
+        lines=basis.read_text().splitlines()
+        basis.write_text("\n".join(lines[:-1])+"\n")
+        r=run("--check","--rht-basis",str(basis))
+        assert r.returncode and "missing RHT256 sign record" in r.stderr,r
+        basis.write_text(basis.read_text().replace(lines[1].split()[1],"0"*16))
+        r=run("--check","--rht-basis",str(basis))
+        assert r.returncode and "different weights" in r.stderr,r
+
         fixture(parts)
         if args.gpu:
             trace = Path(work)/"trace.txt"
@@ -497,6 +588,48 @@ def main():
                 assert output[i:i+8*4]==output[i+8*4:i+16*4],b
             emitted = [r for r in rows if r.startswith("T ")]
             assert len(emitted)==6 and emitted[:3]==emitted[3:],b
+            outputs=[]
+            for kind in ("encoded","gold"):
+                fixture(parts,magnitude=kind)
+                r=run("--serve","--max-context","16","--prefill-batch","4","--logits-out",str(bin_logits),
+                      input=f"GEN 3 {ids}\n",**args_gpu)
+                assert r.returncode==0 and "ERR " not in r.stdout,r
+                emits=[s for s in r.stdout.splitlines() if s.startswith("T ")]
+                outputs.append((emits,list(struct.unpack("<8f",bin_logits.read_bytes()))))
+            assert outputs[0][0]==outputs[1][0] and len(outputs[0][0])==3,outputs
+            assert all(math.isclose(a,b,abs_tol=1e-4,rel_tol=1e-4) for a,b in zip(outputs[0][1],outputs[1][1])),outputs
+
+            # Real IQ2_XXS blocks with distinct up/down sign masks, packed and
+            # split QKV, both attention modes, and a 5+3-row split/tail.
+            fixture(parts,magnitude="encoded",head_dim=128,iq2=True,basis=basis)
+            learned = Path(work)/"rht-profile.txt"
+            ids17=ids+","+ids+",2"
+            commands = "".join(
+                f"WRAP\nGEN 2 {ids17} prefill_experts={e} prefill_mxfp8={m} prefill_pipeline={pipe}\n"
+                for e,m,pipe in (("reference","reference",1),("grouped","reference",1),
+                                 ("reference","grouped",1),("grouped","grouped",2)))
+            r=run("--serve","--rht-basis",str(basis),"--max-context","32","--prefill-batch","5",
+                  "--prefill-attention","batched","--prefill-experts","grouped","--prefill-mxfp8","grouped",
+                  "--prefill-pipeline","2","--expert-profile-save",str(learned),"--logits-out",str(bin_logits),
+                  input=commands,**args_gpu)
+            assert r.returncode==0 and "ERR " not in r.stdout and "PP_PIPELINE pairs=1" in r.stdout,r
+            assert "expert_learning=1" in r.stdout and "prefill_pipeline=2" in r.stdout,r
+            rows=r.stdout.splitlines()
+            final=[dict(word.split("=") for word in rows[i-1].split()[1:])
+                   for i,line in enumerate(rows) if line.startswith("DONE ")]
+            assert [int(f["pp_mxfp8_batches"]) for f in final]==[0,0,8,8],final
+            assert [int(f["pp_group_rows"]) for f in final]==[0,34,0,34],final
+            out=list(struct.iter_unpack("<8f",bin_logits.read_bytes()))
+            assert len(out)==4 and all(row==out[0] and all(map(math.isfinite,row)) for row in out),out
+            emitted=[line for line in rows if line.startswith("T ")]
+            assert len(emitted)==8 and all(emitted[i:i+2]==emitted[:2] for i in range(0,8,2)),r
+            counts=list(map(int,learned.read_bytes().split()[4:]))
+            assert sum(counts[:8])==4*17*2 and sum(counts[8:])==4*2*2,counts
+            d=run("--serve","--rht-basis",str(basis),"--max-context","32","--prefill-batch","5",
+                  "--expert-profile-save",str(learned),"--logits-out",str(bin_logits),
+                  input=f"GEN 2 {ids17}\n",**args_gpu)
+            assert d.returncode==0 and "expert_profile=loaded expert_learning=1" in d.stdout,d
+            assert list(struct.iter_unpack("<8f",bin_logits.read_bytes()))==out[:1],d
     print("Ergo GGUF check, planner" + (" and two-GPU CUDA serve" if args.gpu else "") + " passed")
 
 

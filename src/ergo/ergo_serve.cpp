@@ -32,6 +32,7 @@ struct Request {
     std::optional<uint64_t> seed;
     std::optional<PrefillAttention> attention;
     std::optional<PrefillExperts> experts;
+    std::optional<PrefillMxfp8> mxfp8;
     std::optional<int> pipeline;
     std::vector<int> tokens;
 
@@ -77,6 +78,7 @@ struct Request {
             else if (key == "think_end") r.think_end = integer<int>(v);
             else if (key == "prefill_attention") r.attention = parse_prefill_attention(v);
             else if (key == "prefill_experts") r.experts = parse_prefill_experts(v);
+            else if (key == "prefill_mxfp8") r.mxfp8 = parse_prefill_mxfp8(v);
             else if (key == "prefill_pipeline") {
                 r.pipeline = integer<int>(v);
                 if (*r.pipeline!=1 && *r.pipeline!=2) throw std::runtime_error("prefill_pipeline must be 1 or 2");
@@ -103,6 +105,7 @@ struct Session {
     float min_confidence;
     PrefillAttention attention_default, attention_active;
     PrefillExperts expert_default;
+    PrefillMxfp8 mxfp8_default, mxfp8_active;
     std::vector<int> history;
     std::vector<float> logits;
 
@@ -115,6 +118,14 @@ struct Session {
         if (expert_mode==PrefillExperts::grouped && expert_default==PrefillExperts::reference)
             throw std::runtime_error("grouped prefill experts need workspace reserved at launch");
         model.set_prefill_experts(expert_mode);
+        const auto mxfp8 = r.mxfp8.value_or(mxfp8_default);
+        if (mxfp8==PrefillMxfp8::grouped && mxfp8_default==PrefillMxfp8::reference)
+            throw std::runtime_error("grouped prefill MXFP8 needs workspace reserved at launch");
+        if (mxfp8!=mxfp8_active) {
+            history.clear();
+            mxfp8_active=mxfp8;
+            model.set_prefill_mxfp8(mxfp8);
+        }
         const auto attention = r.attention.value_or(attention_default);
         if (attention!=PrefillAttention::reference && attention_default==PrefillAttention::reference)
             throw std::runtime_error("batched prefill attention needs workspace reserved at launch");
@@ -305,6 +316,7 @@ struct Session {
                   << " pp_staged=" << before.staged-start_pp.staged << " pp_uploads=" << before.uploads-start_pp.uploads
                   << " pp_expert_mib=" << double(before.bytes-start_pp.bytes)/MiB
                   << " pp_cache_hits=" << before.pp_cache_hits-start_pp.pp_cache_hits
+                  << " pp_mxfp8_batches=" << before.pp_mxfp8_batches-start_pp.pp_mxfp8_batches
                   << " pp_group_calls=" << before.pp_group_calls-start_pp.pp_group_calls
                   << " pp_group_rows=" << before.pp_group_rows-start_pp.pp_group_rows;
         if (draft_max)
@@ -318,7 +330,7 @@ struct Session {
 int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace_path,
           std::string_view logits_path, const DraftPack* draft, int draft_max, float min_confidence,
           int prefill_batch, bool batch_verify, ExpertProfile* profile, int cache_slots, int prefill_cache_slots,
-          PrefillAttention attention, int pipeline, PrefillExperts experts) {
+          PrefillAttention attention, int pipeline, PrefillExperts experts, PrefillMxfp8 mxfp8) {
     std::ofstream trace, logits_out;
     if (!trace_path.empty()) {
         trace.open(std::string(trace_path));
@@ -330,12 +342,12 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
         if (!logits_out) throw std::runtime_error("cannot open Ergo logits output");
     }
     Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),
-                profile,cache_slots,prefill_cache_slots,attention,pipeline==2 && !trace.is_open(),experts);
+                profile,cache_slots,prefill_cache_slots,attention,pipeline==2 && !trace.is_open(),experts,mxfp8);
     const int active_pipeline = model.has_prefill_pipeline() ? 2 : 1;
     if (pipeline!=active_pipeline)
-        std::cout << "NOTE Ergo prefill pipeline needs multiple GPUs and is disabled by DSpark, tracing or expert learning" << std::endl;
+        std::cout << "NOTE Ergo prefill pipeline needs multiple GPUs and is disabled by DSpark or tracing" << std::endl;
     Session session{p,model,profile,context,trace.is_open() ? &trace : nullptr,logits_out.is_open() ? &logits_out : nullptr,
-                    draft ? draft_max : 0,prefill_batch,active_pipeline,batch_verify,min_confidence,attention,attention,experts,
+                    draft ? draft_max : 0,prefill_batch,active_pipeline,batch_verify,min_confidence,attention,attention,experts,mxfp8,mxfp8,
                     {},std::vector<float>(size_t(p.vocab))};
     const auto& placement = model.placement();
     std::cout << "INFO engine_kind=ergo kv=f16 drafting=" << (draft ? "dspark" : "off")
@@ -346,7 +358,7 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
               << " expert_learning=" << int(profile && profile->learning())
               << " expert_cache_slots=" << cache_slots << " prefill_cache_slots=" << prefill_cache_slots;
     std::cout << " prefill_attention=" << prefill_attention_name(attention) << " prefill_pipeline=" << active_pipeline
-              << " prefill_experts=" << prefill_experts_name(experts);
+              << " prefill_experts=" << prefill_experts_name(experts) << " prefill_mxfp8=" << prefill_mxfp8_name(mxfp8);
     if (draft) std::cout << " draft_gpu=" << placement.devices.size()-1 << " draft_verify=" << (batch_verify ? "batch" : "serial");
     std::cout << '\n';
     model.memory_report(std::cout);

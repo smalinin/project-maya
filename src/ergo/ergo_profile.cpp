@@ -85,11 +85,12 @@ void ExpertProfile::observe(size_t layer, std::span<const int> ids, bool decode)
         auto& value = counts[layer*pack_.experts+id];
         if (value < max_counter) ++value;
     }
-    dirty_ = true;
+    // A prefill pipeline owns disjoint layers on its workers. Only the dirty flag is shared.
+    dirty_.store(true,std::memory_order_relaxed);
 }
 
 void ExpertProfile::save() {
-    if (!learning() || !dirty_) return;
+    if (!learning() || !dirty_.load(std::memory_order_relaxed)) return;
     std::filesystem::path tmp = output_;
     tmp += ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
            "-" + std::to_string(std::random_device{}());
@@ -104,7 +105,7 @@ void ExpertProfile::save() {
         f.close();
         if (!f) throw std::runtime_error("cannot complete " + tmp.string());
         std::filesystem::rename(tmp,output_);
-        dirty_ = false;
+        dirty_.store(false,std::memory_order_relaxed);
     } catch (...) {
         std::error_code ec;
         std::filesystem::remove(tmp,ec);
