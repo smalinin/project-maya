@@ -1,5 +1,5 @@
 add_executable(maya-ergo src/ergo/ergo_main.cpp src/ergo/ergo_pack.cpp src/ergo/ergo_plan.cpp
-                         src/ergo/ergo_draft.cpp src/ergo/ergo_profile.cpp)
+                         src/ergo/ergo_draft.cpp src/ergo/ergo_profile.cpp src/ergo/ergo_split_tg.cpp)
 target_include_directories(maya-ergo PRIVATE include)
 target_link_libraries(maya-ergo PRIVATE maya_warnings)
 if(MAYA_ENABLE_CUDA)

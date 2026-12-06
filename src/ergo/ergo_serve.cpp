@@ -34,6 +34,7 @@ struct Request {
     std::optional<PrefillExperts> experts;
     std::optional<PrefillMxfp8> mxfp8;
     std::optional<int> pipeline;
+    bool reuse_expert_up{true};
     std::vector<int> tokens;
 
     static Request parse(const std::string& line, int vocab, int context) {
@@ -79,6 +80,10 @@ struct Request {
             else if (key == "prefill_attention") r.attention = parse_prefill_attention(v);
             else if (key == "prefill_experts") r.experts = parse_prefill_experts(v);
             else if (key == "prefill_mxfp8") r.mxfp8 = parse_prefill_mxfp8(v);
+            else if (key == "decode_expert_up") {
+                if (v!="reference" && v!="reuse") throw std::runtime_error("decode_expert_up needs reference or reuse");
+                r.reuse_expert_up = v=="reuse";
+            }
             else if (key == "prefill_pipeline") {
                 r.pipeline = integer<int>(v);
                 if (*r.pipeline!=1 && *r.pipeline!=2) throw std::runtime_error("prefill_pipeline must be 1 or 2");
@@ -100,6 +105,7 @@ struct Session {
     int context;
     std::ostream* trace;
     std::ostream* logits_out;
+    std::filesystem::path split_record;
     int draft_max, prefill_batch, pipeline_default;
     bool batch_verify;
     float min_confidence;
@@ -111,6 +117,7 @@ struct Session {
 
     void run(const std::string& line, const std::atomic<bool>& cancel) {
         const auto r = Request::parse(line,pack.vocab,context);
+        model.set_decode_expert_up_reuse(r.reuse_expert_up);
         const int pipeline = r.pipeline.value_or(pipeline_default);
         if (pipeline==2 && !model.has_prefill_pipeline())
             throw std::runtime_error("prefill_pipeline=2 needs an active multi-GPU pipeline at launch");
@@ -144,6 +151,7 @@ struct Session {
         const int n = int(r.tokens.size());
         const auto start = Clock::now();
         const auto start_pp = model.stats();
+        const auto start_pp_gpu = model.stats_by_device();
         model.set_expert_phase(false);
         int pairs = 0;
         for (int i = int(reuse); i < n && !cancel.load();) {
@@ -168,6 +176,7 @@ struct Session {
         }
         if (history.size() < r.tokens.size()) history.clear(); // cancelled before final logits
         const auto before = model.stats();
+        const auto before_gpu = model.stats_by_device();
         const double pp = elapsed(start);
         if (pipeline==2) std::cout << "PP_PIPELINE pairs=" << pairs << std::endl;
         const auto begin = Clock::now();
@@ -257,7 +266,7 @@ struct Session {
                 }
                 if (ended) break;
                 // A batch can cross a monitor interval without ending exactly on it.
-                report(before,start_pp,produced,elapsed(begin),accepted,offered,attempts,batches);
+                report(before,start_pp,before_gpu,start_pp_gpu,produced,elapsed(begin),accepted,offered,attempts,batches);
                 continue;
             }
             const bool match = next < pending.size() && tok == pending[next].token;
@@ -274,11 +283,11 @@ struct Session {
             model.step(tok,int(history.size()),logits,trace);
             history.push_back(tok);
             if (produced == 1 || produced%16 == 0)
-                report(before,start_pp,produced,elapsed(begin),accepted,offered,attempts,batches);
+                report(before,start_pp,before_gpu,start_pp_gpu,produced,elapsed(begin),accepted,offered,attempts,batches);
         }
         const double tg = elapsed(begin);
         auto now = model.stats();
-        report(before,start_pp,produced,tg,accepted,offered,attempts,batches);
+        report(before,start_pp,before_gpu,start_pp_gpu,produced,tg,accepted,offered,attempts,batches);
         if (logits_out && !cancel.load()) {
             logits_out->write(reinterpret_cast<const char*>(logits.data()),
                               std::streamsize(logits.size() * sizeof(float)));
@@ -288,6 +297,21 @@ struct Session {
         if (profile && profile->learning() && !cancel.load()) {
             try { profile->save(); }
             catch (const std::exception& e) { std::cout << "NOTE Ergo expert profile not saved: " << e.what() << '\n'; }
+        }
+        if (!split_record.empty() && produced>0 && !cancel.load()) {
+            auto tmp=split_record;
+            tmp += ".tmp-" + std::to_string(Clock::now().time_since_epoch().count());
+            try {
+                std::ofstream out(tmp);
+                model.write_tg_split(out);
+                out.close();
+                if (!out) throw std::runtime_error("cannot write "+tmp.string());
+                std::filesystem::rename(tmp,split_record);
+            } catch (const std::exception& e) {
+                std::error_code ec;
+                std::filesystem::remove(tmp,ec);
+                std::cout << "NOTE Ergo TG split trace not saved: " << e.what() << '\n';
+            }
         }
         std::cout << "DONE " << produced << ' ' << n << ' ' << pp << ' ' << tg << ' '
                   << (cancel.load() ? "cancel" : ended ? "eos" : "length")
@@ -301,7 +325,8 @@ struct Session {
         }
     }
 
-    void report(ExpertStats before,ExpertStats start_pp,int produced,double tg,int accepted,int offered,
+    void report(ExpertStats before,ExpertStats start_pp,std::span<const ExpertStats> before_gpu,
+                std::span<const ExpertStats> start_pp_gpu,int produced,double tg,int accepted,int offered,
                 int attempts,int batches) const {
         const auto s = model.stats();
         const auto gpu = s.hit-before.hit, staged = s.staged-before.staged, total = gpu+staged;
@@ -322,6 +347,31 @@ struct Session {
         if (draft_max)
             std::cout << " ds_attempts=" << attempts << " ds_accepted=" << accepted << " ds_offered=" << offered;
         if (batch_verify) std::cout << " ds_batches=" << batches;
+        const auto cards = model.stats_by_device();
+        uint64_t reused_up = 0;
+        for (size_t i=0; i<cards.size(); ++i) {
+            const auto& g=cards[i]; const auto& tg=before_gpu[i]; const auto& pp=start_pp_gpu[i];
+            std::cout << " tg_gpu" << i << "_uploads=" << g.uploads-tg.uploads
+                      << " tg_gpu" << i << "_h2d_mib=" << double(g.bytes-tg.bytes)/MiB
+                      << " tg_gpu" << i << "_upload_host_ms=" << double(g.stage_host_ns-tg.stage_host_ns)/1.e6
+                      << " tg_gpu" << i << "_step_ms=" << double(g.decode_device_ns-tg.decode_device_ns)/1.e6
+                      << " tg_gpu" << i << "_kv_split=" << g.tg_kv_split-tg.tg_kv_split
+                      << " pp_gpu" << i << "_uploads=" << tg.uploads-pp.uploads
+                      << " pp_gpu" << i << "_h2d_mib=" << double(tg.bytes-pp.bytes)/MiB;
+            if (const auto samples=g.tg_samples-tg.tg_samples; samples) {
+                std::cout << " tg_gpu" << i << "_sample_tokens=" << samples;
+                for (size_t phase=0; phase<tg_phase_names.size(); ++phase)
+                    std::cout << " tg_gpu" << i << "_cuda_" << tg_phase_names[phase] << "_ms="
+                              << g.tg_sample_ms[phase]-tg.tg_sample_ms[phase];
+                const auto delta=[&](TgPhase p) {
+                    return g.tg_sample_ms[size_t(p)]-tg.tg_sample_ms[size_t(p)];
+                };
+                std::cout << " tg_gpu" << i << "_cuda_attention_ms="
+                          << delta(TgPhase::qkv)+delta(TgPhase::attention_kv)+delta(TgPhase::attention_out);
+            }
+            reused_up += g.decode_up_reused-tg.decode_up_reused;
+        }
+        std::cout << " decode_up_reused=" << reused_up;
         std::cout << std::endl;
     }
 };
@@ -330,7 +380,8 @@ struct Session {
 int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace_path,
           std::string_view logits_path, const DraftPack* draft, int draft_max, float min_confidence,
           int prefill_batch, bool batch_verify, ExpertProfile* profile, int cache_slots, int prefill_cache_slots,
-          PrefillAttention attention, int pipeline, PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency) {
+          PrefillAttention attention, int pipeline, PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency,
+          const std::filesystem::path& split_record) {
     std::ofstream trace, logits_out;
     if (!trace_path.empty()) {
         trace.open(std::string(trace_path));
@@ -342,11 +393,12 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
         if (!logits_out) throw std::runtime_error("cannot open Ergo logits output");
     }
     Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),
-                profile,cache_slots,prefill_cache_slots,attention,pipeline==2 && !trace.is_open(),experts,mxfp8,profile_residency);
+                profile,cache_slots,prefill_cache_slots,attention,pipeline==2 && !trace.is_open(),experts,mxfp8,
+                profile_residency,!split_record.empty());
     const int active_pipeline = model.has_prefill_pipeline() ? 2 : 1;
     if (pipeline!=active_pipeline)
         std::cout << "NOTE Ergo prefill pipeline needs multiple GPUs and is disabled by DSpark or tracing" << std::endl;
-    Session session{p,model,profile,context,trace.is_open() ? &trace : nullptr,logits_out.is_open() ? &logits_out : nullptr,
+    Session session{p,model,profile,context,trace.is_open() ? &trace : nullptr,logits_out.is_open() ? &logits_out : nullptr,split_record,
                     draft ? draft_max : 0,prefill_batch,active_pipeline,batch_verify,min_confidence,attention,attention,experts,mxfp8,mxfp8,
                     {},std::vector<float>(size_t(p.vocab))};
     const auto& placement = model.placement();

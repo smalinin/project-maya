@@ -1,11 +1,14 @@
 #include "ergo_cuda.hpp"
 #include "ergo_expert_cache.hpp"
+#include "ergo_split_tg.hpp"
 #include "ds4_iq.cuh"
 
 #include <cuda_fp16.h>
 #include <math_constants.h>
 #include <cublas_v2.h>
 #include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <future>
@@ -17,6 +20,10 @@
 namespace ergo {
 namespace {
 namespace iq = maya::ds4::gguf::iq;
+using Clock = std::chrono::steady_clock;
+uint64_t ns_since(Clock::time_point start) {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count());
+}
 
 void ck(cudaError_t v, const char* op) {
     if (v != cudaSuccess) throw std::runtime_error(std::string(op) + ": " + cudaGetErrorString(v));
@@ -24,6 +31,100 @@ void ck(cudaError_t v, const char* op) {
 void cb(cublasStatus_t v, const char* op) {
     if (v != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string(op) + ": cublas status " + std::to_string(v));
 }
+
+unsigned tg_sample_interval() {
+    const auto* value = std::getenv("MAYA_ERGO_TG_PROFILE_EVERY");
+    if (!value || !*value) return 0;
+    const std::string_view s(value);
+    unsigned n = 0;
+    const auto [end,error] = std::from_chars(s.data(),s.data()+s.size(),n);
+    if (error!=std::errc{} || end!=s.data()+s.size())
+        throw std::runtime_error("MAYA_ERGO_TG_PROFILE_EVERY needs a nonnegative integer (0 disables profiling)");
+    return n;
+}
+
+// Opt-in long-context decode. A value of zero keeps the reference kernels.
+int tg_kv_split_min() {
+    const auto* value=std::getenv("MAYA_ERGO_TG_KV_SPLIT_MIN");
+    if (!value || !*value) return 0;
+    const std::string_view s(value);
+    int n=0;
+    const auto [end,error]=std::from_chars(s.data(),s.data()+s.size(),n);
+    if (error!=std::errc{} || end!=s.data()+s.size() || (n!=0 && (n<1024 || n>131072)))
+        throw std::runtime_error("MAYA_ERGO_TG_KV_SPLIT_MIN needs 0 or a threshold in [1024,131072]");
+    return n;
+}
+
+// Bound the event pool up front. On a sampled step, enqueue markers on the
+// existing stream and read their timing only after its usual end-of-GPU wait.
+struct TgTimeline {
+    TgTimeline() = default;
+    TgTimeline(const TgTimeline&) = delete;
+    TgTimeline& operator=(const TgTimeline&) = delete;
+    ~TgTimeline() {
+        for (const auto& m : marks) if (m.event) (void)cudaEventDestroy(m.event);
+    }
+    void provision(size_t capacity) {
+        marks.resize(capacity);
+        for (auto& m : marks) ck(cudaEventCreate(&m.event),"create Ergo TG timing event");
+    }
+    void begin(bool sample, cudaStream_t stream) {
+        used = 0;
+        active = sample;
+        layer = no_layer;
+        mark(TgPhase::edge,stream);
+    }
+    void enter(size_t l, cudaStream_t stream) {
+        layer = l;
+        mark(TgPhase::qkv,stream);
+    }
+    void leave(TgPhase phase, cudaStream_t stream) {
+        layer = no_layer;
+        mark(phase,stream);
+    }
+    void mark(TgPhase phase, cudaStream_t stream) {
+        if (!active || (used && marks[used-1].phase==phase && marks[used-1].layer==layer)) return;
+        if (used==marks.size()) throw std::runtime_error("Ergo TG timing event pool exhausted");
+        auto& m = marks[used++];
+        m.phase = phase;
+        m.layer = layer;
+        ck(cudaEventRecord(m.event,stream),"record Ergo TG timing event");
+    }
+    void read(ExpertStats& stat, TgSplitTrace* trace, size_t gpu) {
+        if (!active) return;
+        active = false;
+        for (size_t i=1; i<used; ++i) {
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms,marks[i-1].event,marks[i].event),"read Ergo TG timing events");
+            const auto& m=marks[i-1];
+            stat.tg_sample_ms[size_t(m.phase)] += ms;
+            if (!trace) continue;
+            if (m.layer==no_layer) {
+                trace->edge_ms[gpu]+=ms;
+                continue;
+            }
+            auto& timing=trace->layers[m.layer];
+            switch (m.phase) {
+                case TgPhase::qkv: timing.qkv+=ms; break;
+                case TgPhase::attention_kv: timing.kv+=ms; break;
+                case TgPhase::attention_out: timing.attention_out+=ms; break;
+                case TgPhase::dense_ffn: timing.dense+=ms; break;
+                case TgPhase::routing: timing.routing+=ms; break;
+                case TgPhase::experts: timing.experts+=ms; break;
+                case TgPhase::h2d: timing.h2d+=ms; break;
+                default: break;
+            }
+        }
+        ++stat.tg_samples;
+    }
+private:
+    static constexpr size_t no_layer = size_t(-1);
+    struct Mark { cudaEvent_t event{}; TgPhase phase{}; size_t layer{no_layer}; };
+    std::vector<Mark> marks;
+    size_t used{};
+    size_t layer{no_layer};
+    bool active{};
+};
 
 __device__ float warp_sum(float x) {
     for (int d = 16; d; d >>= 1) x += __shfl_down_sync(0xffffffff, x, d);
@@ -106,7 +207,7 @@ __global__ void kv_write(__half* k, __half* v, const float* key, const float* va
         v[size_t(slot) * width + i] = __float2half_rn(val[i]);
     }
 }
-template <bool Pending = false>
+template <bool Pending = false, bool Contiguous = false>
 __global__ void scores(float* dst, const float* q, const __half* k, int head_dim, int kv_heads,
                        int ratio, int cap, int start, int count, const __half* batch = nullptr, int begin = 0) {
     const int qh = blockIdx.y, kh = qh / ratio, lane = threadIdx.x & 31;
@@ -114,7 +215,7 @@ __global__ void scores(float* dst, const float* q, const __half* k, int head_dim
     if (j >= count) return;
     const int pos = start+j;
     const auto* src = Pending && pos >= begin ? batch : k;
-    const size_t slot = Pending && pos >= begin ? pos-begin : pos%cap;
+    const size_t slot = Contiguous ? pos : (Pending && pos >= begin ? pos-begin : pos%cap);
     const __half* row = src + (slot * kv_heads + kh) * head_dim;
     const float* qry = q + qh * head_dim;
     float dist = 0.f;
@@ -138,6 +239,35 @@ __device__ __forceinline__ void softmax_row(float* row, int count) {
 __global__ void softmax(float* dst, int count) {
     softmax_row(dst + size_t(blockIdx.x) * count,count);
 }
+// Keep the reference softmax reduction and AV accumulation order. The
+// block writes normalized scores and consumes them itself, and the global
+// cache has no ring wrap. Four consecutive values can be fetched up front.
+__global__ void softmax_mix_global(float* dst,float* scores,const __half* v,
+                                   int count,int kv_heads,int ratio) {
+    constexpr int width=128;
+    const int head=blockIdx.x, c=threadIdx.x;
+    float* row=scores+size_t(head)*count;
+    softmax_row(row,count);
+    __syncthreads();
+    if (c>=width) return;
+    const size_t stride=size_t(kv_heads)*width;
+    const __half* value=v+size_t(head/ratio)*width+c;
+    float sum=0.f;
+    int j=0;
+    for (;j+3<count;j+=4) {
+        const float v0=__half2float(value[size_t(j)*stride]);
+        const float v1=__half2float(value[size_t(j+1)*stride]);
+        const float v2=__half2float(value[size_t(j+2)*stride]);
+        const float v3=__half2float(value[size_t(j+3)*stride]);
+        sum+=row[j]*v0;
+        sum+=row[j+1]*v1;
+        sum+=row[j+2]*v2;
+        sum+=row[j+3]*v3;
+    }
+    for (;j<count;++j) sum+=row[j]*__half2float(value[size_t(j)*stride]);
+    dst[size_t(head)*width+c]=sum;
+}
+
 template <bool Pending = false>
 __global__ void mix_values(float* dst, const float* attn, const __half* v, int width, int kv_heads,
                            int ratio, int cap, int start, int count, const __half* batch = nullptr, int begin = 0) {
@@ -515,6 +645,8 @@ struct Dev {
     int* batch_order{};
     int group_rows{};
     int8_t* q8{};
+    int8_t* decode_up_q8{};
+    float* decode_up_scale{};
     uint8_t* stage{};
     uint8_t *cached_weights{}, *prefill_weights{};
     size_t cache_stride{}, cache_first{};
@@ -524,6 +656,7 @@ struct Dev {
     int* token{};
     // Each pipeline worker owns a GPU and all its routing scratch and counters.
     ExpertStats stat;
+    TgTimeline timeline;
     std::vector<float> logits_router, probabilities, router_rows, gains;
     std::vector<int> selected, experts, order;
     std::unique_ptr<float,PinnedFree> outbound;
@@ -539,6 +672,12 @@ struct Weights {
 };
 
 const float* f32(const uint8_t* v) { return reinterpret_cast<const float*>(v); }
+void mv_quantized(Dev& d, const Tensor& t, const uint8_t* w, const int8_t* q, const float* scale, float* out) {
+    const int k = int(t.info->shape[0]), n = int(t.info->shape[1]);
+    const iq::MvJob j{w, size_t(t.row_bytes), t.type(), k, n, 1, q, scale, out, size_t(n)};
+    if (!iq::mv(&j, 1, d.stream)) throw std::runtime_error(t.info->name + ": unsupported CUDA GEMV");
+}
+
 void mv(Dev& d, const Tensor& t, const uint8_t* w, const float* x, float* out) {
     const int k = static_cast<int>(t.info->shape[0]), n = static_cast<int>(t.info->shape[1]);
     if (t.scales) {
@@ -557,8 +696,7 @@ void mv(Dev& d, const Tensor& t, const uint8_t* w, const float* x, float* out) {
         convert_mv<<<(n+3)/4,128,0,d.stream>>>(reinterpret_cast<const uint16_t*>(w), x, out, k, n);
     } else {
         quantize<<<k/32,32,0,d.stream>>>(x, d.q8, d.scale);
-        const iq::MvJob j{w, size_t(t.row_bytes), t.type(), k, n, 1, d.q8, d.scale, out, size_t(n)};
-        if (!iq::mv(&j, 1, d.stream)) throw std::runtime_error(t.info->name + ": unsupported CUDA GEMV");
+        mv_quantized(d,t,w,d.q8,d.scale,out);
     }
 }
 
@@ -828,6 +966,28 @@ std::vector<uint64_t> cuda_budgets() {
     return result;
 }
 
+std::vector<std::string> tg_split_device_keys() {
+    int n = 0;
+    ck(cudaGetDeviceCount(&n),"count Ergo CUDA devices");
+    std::vector<std::string> result;
+    for (int i=0;i<n;++i) {
+        cudaDeviceProp p{};
+        char pci[32]{};
+        ck(cudaGetDeviceProperties(&p,i),"query Ergo CUDA identity");
+        ck(cudaDeviceGetPCIBusId(pci,sizeof pci,i),"query Ergo PCI identity");
+        std::string key;
+        constexpr char hex[]="0123456789abcdef";
+        for (char c : p.uuid.bytes) {
+            const auto v=static_cast<unsigned char>(c);
+            key+=hex[v>>4]; key+=hex[v&15];
+        }
+        key+='@';
+        for (char c : std::string_view(pci)) key+=char(c>='A' && c<='F' ? c+('a'-'A') : c);
+        result.push_back(std::move(key));
+    }
+    return result;
+}
+
 struct Model::Impl {
     const Pack& p;
     int ctx, batch, batch_pos{}, batch_size{};
@@ -843,7 +1003,13 @@ struct Model::Impl {
     PrefillAttention prefill_attention;
     PrefillExperts prefill_experts;
     PrefillMxfp8 prefill_mxfp8;
-    bool learning{}, decode{};
+    bool learning{}, decode{}, decode_up_reuse{true};
+    const unsigned tg_profile_every;
+    uint64_t tg_steps{};
+    const int kv_split_min{tg_kv_split_min()};
+    static constexpr size_t split_limit=256;
+    TgSplitTrace split_trace;
+    bool capture_token{};
     std::vector<int> batch_routes;
     std::unique_ptr<DraftCuda> draft;
     std::vector<int> capture_at;
@@ -852,14 +1018,22 @@ struct Model::Impl {
     Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
          int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots,
          PrefillAttention attention, bool provision_pipeline, PrefillExperts expert_mode, PrefillMxfp8 mx_mode,
-         bool profile_residency)
+         bool profile_residency, bool record_split)
         : p(pack), ctx(context), batch(width_batch),
           layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots,
                        attention!=PrefillAttention::reference,expert_mode==PrefillExperts::grouped,mx_mode==PrefillMxfp8::grouped)),
           w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false),
           profile(expert_profile), prefill_attention(attention), prefill_experts(expert_mode), prefill_mxfp8(mx_mode),
-          learning(profile && profile->learning()) {
+          learning(profile && profile->learning()),
+          tg_profile_every([&] { const unsigned n=tg_sample_interval(); return !n && record_split ? 8u : n; }()) {
         if (profile_residency && profile) profile->redistribute(layout);
+        if (record_split) {
+            split_trace.context=ctx;
+            split_trace.device_keys=tg_split_device_keys();
+            split_trace.layers.resize(w.size());
+            split_trace.edge_ms.resize(layout.devices.size());
+            split_trace.routes.resize(split_limit*w.size()*size_t(p.top_k),-1);
+        }
         const int q = p.heads * p.head_dim, kv = p.kv_heads * p.head_dim;
         const int wide = std::max({p.embd, p.dense_ff, p.expert_ff, p.shared_ff, q});
         if (batch > 1 && learning) batch_routes.resize(w.size()*batch*p.top_k);
@@ -870,6 +1044,8 @@ struct Model::Impl {
             d->probabilities.resize(size_t(p.experts));
             d->selected.resize(size_t(p.experts));
             const auto& a = layout.devices[i];
+            if (tg_profile_every)
+                d->timeline.provision(4+(a.end-a.begin)*(6+2*size_t(p.top_k)));
             bool global=false;
             for (size_t l = a.begin; l < a.end; ++l) global |= !p.layers[l].swa;
             const int max_cap=global ? ctx : std::min(p.window,ctx);
@@ -927,6 +1103,10 @@ struct Model::Impl {
                                         draft_pack->heads*draft_pack->head_dim});
             d->q8 = d->alloc<int8_t>(size_t(quant_width));
             d->scale = d->alloc<float>(size_t((quant_width + 31)/32));
+            if (a.staging && p.top_k>1) {
+                d->decode_up_q8 = d->alloc<int8_t>(p.embd);
+                d->decode_up_scale = d->alloc<float>(size_t((p.embd+31)/32));
+            }
             d->stage = d->alloc(a.staging);
             if (a.cache_slots) {
                 d->cache_first = a.begin;
@@ -1116,7 +1296,9 @@ struct Model::Impl {
     void layer_prefix(Dev& d, size_t l, int pos, float* state, float* x, float* branch, float* router,
                       std::ostream* trace, int begin = 0) {
         layer_qkv<Pending>(d,l,pos,state,x,trace,begin);
+        d.timeline.mark(TgPhase::attention_kv,d.stream);
         layer_mix<Pending>(d,l,pos,d.qkv,d.attn,begin);
+        d.timeline.mark(TgPhase::attention_out,d.stream);
         layer_tail(d,l,d.attn,state,x,branch,router);
     }
 
@@ -1126,6 +1308,16 @@ struct Model::Impl {
         const auto s = d.stream;
         const int count = std::min(pos + 1, z.cap), start = pos + 1 - count;
         const int ratio = p.heads / p.kv_heads;
+        if constexpr (!Pending) {
+            if (kv_split_min && decode && !draft && !p.layers[l].swa && p.head_dim==128 &&
+                count>=kv_split_min) {
+                scores<false,true><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,q,z.keys,p.head_dim,p.kv_heads,
+                                                                           ratio,z.cap,start,count);
+                softmax_mix_global<<<p.heads,256,0,s>>>(attn,d.score,z.vals,count,p.kv_heads,ratio);
+                ++d.stat.tg_kv_split;
+                return;
+            }
+        }
         scores<Pending><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,q,z.keys,p.head_dim,p.kv_heads,
                                                             ratio,z.cap,start,count,z.batch_keys,begin);
         softmax<<<p.heads,256,0,s>>>(d.score,count);
@@ -1141,6 +1333,7 @@ struct Model::Impl {
         mv(d,*t.attn_out,z.ao,attn,branch);
         rms<<<1,256,0,s>>>(state,branch,f32(z.ap),n,p.epsilon,state,f32(z.ar),1,false);
         rms<<<1,256,0,s>>>(x,state,f32(z.fn),n,p.epsilon,nullptr,nullptr,1,false);
+        d.timeline.mark(TgPhase::dense_ffn,s);
         const int ff = int(t.up->info->shape[1]);
         mv(d,*t.up,z.up,x,d.hidden);
         relu_sq<<<(ff+255)/256,256,0,s>>>(d.hidden,ff);
@@ -1158,9 +1351,11 @@ struct Model::Impl {
         const auto& t = p.layers[l];
         const auto& z = w[l];
         const auto s = d.stream;
+        d.timeline.enter(l,s);
         layer_prefix<false>(d,l,pos,d.state,d.x,d.branch,d.router,trace);
         if (t.router) {
             ck(cudaMemsetAsync(d.sum,0,size_t(n)*sizeof(float),s),"clear routed expert sum");
+            d.timeline.mark(TgPhase::routing,s);
             ck(cudaMemcpyAsync(d.logits_router.data(),d.router,size_t(p.experts)*sizeof(float),cudaMemcpyDeviceToHost,s),
                "download Ergo routes");
             d.sync();
@@ -1225,8 +1420,12 @@ struct Model::Impl {
         }
         // An older expert's kernels on this stream finish before its slot is
         // overwritten. Do not publish a slot if only one of the copies queued.
+        d.timeline.mark(TgPhase::h2d,d.stream);
+        const auto host_start = Clock::now();
         ck(cudaMemcpyAsync(dst,t.up_exps->expert(e),up,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert up");
         ck(cudaMemcpyAsync(dst+up,t.down_exps->expert(e),down,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert down");
+        d.stat.stage_host_ns += ns_since(host_start);
+        d.timeline.mark(TgPhase::experts,d.stream);
         if (cached != ExpertCache::miss) {
             if (use == ExpertUse::decode) d.cache->publish(cached,key);
             else d.prefill_cache->publish(cached,key);
@@ -1238,12 +1437,16 @@ struct Model::Impl {
     }
 
     void expert_mlp(Dev& d, const Layer& t, const Weights& z, const uint8_t* q, const float* x,
-                    bool rotated_up = false) {
-        if (z.rht_up && !rotated_up) {
-            ergo_rht256<<<p.embd/256,256,0,d.stream>>>(x,d.rotated,z.rht_up,p.embd);
-            x = d.rotated;
+                    bool rotated_up = false, bool prepared_up = false) {
+        if (prepared_up) {
+            mv_quantized(d,*t.up_exps,q,d.decode_up_q8,d.decode_up_scale,d.hidden);
+        } else {
+            if (z.rht_up && !rotated_up) {
+                ergo_rht256<<<p.embd/256,256,0,d.stream>>>(x,d.rotated,z.rht_up,p.embd);
+                x = d.rotated;
+            }
+            mv(d,*t.up_exps,q,x,d.hidden);
         }
-        mv(d,*t.up_exps,q,x,d.hidden);
         relu_sq<<<(p.expert_ff+255)/256,256,0,d.stream>>>(d.hidden,p.expert_ff);
         const float* hidden = d.hidden;
         if (z.rht_down) {
@@ -1284,13 +1487,31 @@ struct Model::Impl {
         const float denom = select_experts(d,t,d.logits_router.data());
         const int n = p.embd;
         if (learning) profile->observe(l,std::span(selected).first(p.top_k),decode);
+        if (capture_token)
+            std::copy_n(selected.begin(),p.top_k,split_trace.routes.begin()+
+                        (split_trace.steps*w.size()+l)*size_t(p.top_k));
+        d.timeline.mark(TgPhase::experts,d.stream);
+        const int type = t.up_exps->type();
+        const bool prepared_up = decode && decode_up_reuse && d.decode_up_q8 &&
+                                 (type==iq2_s_type || type==iq2_xxs_type);
+        if (prepared_up) {
+            // All top-k up projections share this input and the tensor's up mask.
+            // Keep it separate from the per-expert down projection's scratch.
+            const float* input = d.x;
+            if (z.rht_up) {
+                ergo_rht256<<<n/256,256,0,d.stream>>>(input,d.rotated,z.rht_up,n);
+                input = d.rotated;
+            }
+            quantize<<<n/32,32,0,d.stream>>>(input,d.decode_up_q8,d.decode_up_scale);
+            ++d.stat.decode_up_reused;
+        }
         if (trace) *trace << "route " << pos << ' ' << l;
         for (int j = 0; j < p.top_k; ++j) {
             const int e = selected[j];
             const auto* q = expert_weights(d,t,z,l,e,1,decode ? ExpertUse::decode : ExpertUse::transient);
             const float weight = probabilities[e] / denom * p.expert_scale;
             if (trace) *trace << ' ' << e << ':' << weight;
-            expert_mlp(d,t,z,q,d.x);
+            expert_mlp(d,t,z,q,d.x,false,prepared_up);
             // The normalization weight belongs to the selected expert, not to the slot in top-k.
             rms<<<1,256,0,d.stream>>>(d.sum,d.tmp,f32(z.expn)+size_t(e)*n,n,p.epsilon,nullptr,nullptr,weight,true);
         }
@@ -1488,9 +1709,14 @@ struct Model::Impl {
         if (batch_size || token < 0 || token >= p.vocab || pos < 0 || pos >= ctx ||
             (!logits.empty() && logits.size() != size_t(p.vocab)))
             throw std::runtime_error("token, position or logits size outside Ergo model bounds");
+        const bool sample = decode && tg_profile_every && tg_steps++%tg_profile_every==0;
+        capture_token=decode && !split_trace.layers.empty() && split_trace.steps<split_limit;
+        const bool capture_timing=capture_token && sample;
         for (size_t i = 0; i < dev.size(); ++i) {
             auto& d = *dev[i];
+            const auto card_start = decode ? Clock::now() : Clock::time_point{};
             d.select();
+            d.timeline.begin(sample,d.stream);
             const auto bytes = size_t(p.embd)*sizeof(float);
             if (!i) embed(d,token,d.state);
             else if (peer[i]) {
@@ -1503,18 +1729,34 @@ struct Model::Impl {
                 if (draft && capture_at[l] >= 0)
                     ck(cudaMemcpyAsync(tap_rows.data()+size_t(capture_at[l])*p.embd,d.state,bytes,
                                        cudaMemcpyDeviceToHost,d.stream),"capture Ergo DSpark layer input");
+                const auto before=d.stat.bytes;
                 run_layer(d,l,pos,trace);
+                if (capture_timing) {
+                    auto& m=split_trace.layers[l];
+                    m.gpu=i;
+                    ++m.samples;
+                    m.h2d_bytes+=d.stat.bytes-before;
+                }
             }
-            if (i+1 < dev.size() && !peer[i+1])
+            if (i+1 < dev.size() && !peer[i+1]) {
+                d.timeline.leave(TgPhase::edge,d.stream);
                 ck(cudaMemcpyAsync(transfer,d.state,bytes,cudaMemcpyDeviceToHost,d.stream),"download peer activations");
+            }
             if (i+1 == dev.size() && !logits.empty()) {
+                d.timeline.leave(TgPhase::lm_head,d.stream);
                 rms<<<1,256,0,d.stream>>>(d.x,d.state,f32(out_norm),p.embd,p.epsilon,nullptr,nullptr,1,false);
                 mv(d,*p.output,out,d.x,d.logits);
+                d.timeline.mark(TgPhase::edge,d.stream);
                 ck(cudaMemcpyAsync(logits.data(),d.logits,logits.size_bytes(),cudaMemcpyDeviceToHost,d.stream),"download Ergo logits");
             }
             ck(cudaPeekAtLastError(),"launch Ergo kernels");
+            d.timeline.mark(TgPhase::count,d.stream);
             d.sync();
+            if (decode) d.stat.decode_device_ns += ns_since(card_start);
+            d.timeline.read(d.stat,capture_timing ? &split_trace : nullptr,i);
         }
+        if (capture_token) ++split_trace.steps;
+        capture_token=false;
         if (draft) {
             draft->inject(tap_rows.data(),pos);
             ck(cudaPeekAtLastError(),"launch Ergo DSpark context projection");
@@ -1705,9 +1947,9 @@ struct Model::Impl {
 
 Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
              ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, bool provision_pipeline,
-             PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency)
+             PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency, bool record_split)
     : impl_(std::make_unique<Impl>(p,ctx,reserve,s,draft,batch,profile,cache_slots,prefill_cache_slots,attention,
-                                  provision_pipeline,experts,mxfp8,profile_residency)) {}
+                                  provision_pipeline,experts,mxfp8,profile_residency,record_split)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
 void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {
@@ -1718,7 +1960,17 @@ void Model::prefill_pair(std::span<const int> tok, int pos, std::span<float> log
     impl_->prefill_pair(tok,pos,logits);
 }
 void Model::commit_batch(int prefix) { impl_->commit_batch(prefix); }
-void Model::set_expert_phase(bool decode) { impl_->decode = decode; }
+void Model::set_expert_phase(bool decode) {
+    impl_->decode = decode;
+    if (!decode) {
+        impl_->tg_steps = 0;
+        impl_->capture_token=false;
+        auto& trace=impl_->split_trace;
+        trace.steps=0;
+        std::ranges::fill(trace.layers,TgSplitLayer{});
+        std::ranges::fill(trace.edge_ms,0.);
+    }
+}
 void Model::set_prefill_attention(PrefillAttention mode) { impl_->prefill_attention = mode; }
 void Model::set_prefill_experts(PrefillExperts mode) { impl_->prefill_experts = mode; }
 void Model::set_prefill_mxfp8(PrefillMxfp8 mode) { impl_->prefill_mxfp8 = mode; }
@@ -1727,5 +1979,17 @@ std::vector<Proposal> Model::propose(int token, int pos, int count, float min_co
 }
 const Placement& Model::placement() const { return impl_->layout; }
 ExpertStats Model::stats() const { return impl_->stats(); }
+std::vector<ExpertStats> Model::stats_by_device() const {
+    std::vector<ExpertStats> result;
+    result.reserve(impl_->dev.size());
+    for (const auto& d : impl_->dev) result.push_back(d->stat);
+    return result;
+}
+void Model::write_tg_split(std::ostream& out) const {
+    auto& t=impl_->split_trace;
+    if (!t.steps) throw std::runtime_error("no ordinary TG steps to record");
+    t.write(out,impl_->p);
+}
+void Model::set_decode_expert_up_reuse(bool enable) { impl_->decode_up_reuse = enable; }
 void Model::memory_report(std::ostream& out) const { impl_->memory_report(out); }
 } // namespace ergo

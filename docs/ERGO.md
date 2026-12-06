@@ -149,6 +149,55 @@ The engine reports cold expert references in `pp_staged`, actual uploads in
 batch, tentative SWA and global K/V stay in separate buffers. `--trace` also
 prints `verify POSITION ROWS COMMITTED` for each checked draft block.
 
+For ordinary token generation, IQ2_S and IQ2_XXS reuse the up projection's
+quantized input across the selected experts. With RHT256, the up rotation
+also runs once per layer and token. Expert-specific down projections and
+route summation are unchanged. Compare against the old path with the
+native request option `decode_expert_up=reference`. The
+`decode_up_reused` counter counts layer-token pairs using the reuse path.
+
+The `STAT` counters `tg_gpuN_h2d_mib` and `pp_gpuN_h2d_mib` separate expert
+uploads by CUDA device and phase. `tg_gpuN_step_ms` is host wall time spent
+in regular token steps on that device, including synchronization.
+`tg_gpuN_upload_host_ms` is time inside the host upload calls, not measured
+copy-engine time. Counters are cumulative within one request.
+
+Set `MAYA_ERGO_TG_PROFILE_EVERY=32` in the profile's `env` to sample one
+ordinary decode step in 32 per request, starting with the first step. The
+default is off. `STAT` then includes `tg_gpuN_sample_tokens` and per-device
+`tg_gpuN_cuda_*_ms` sums for those steps. The categories separate attention,
+dense/shared FFN, routing transfers and CPU wait, routed experts, expert H2D,
+the LM head, and embedding/handoffs/logit readback. The profiler reuses
+events and reads them after the existing stream wait. Because expert uploads
+come from pageable mapped GGUF, the H2D stream span can include driver
+staging or submission gaps. Do not add host upload call time to the CUDA
+timeline or interpret it as pure PCIe bandwidth.
+
+`STAT` also splits attention timing into `_cuda_qkv_ms`,
+`_cuda_attention_kv_ms` and `_cuda_attention_out_ms`. The latter two stages
+are the score/softmax/value pass and the output projection, respectively.
+
+An experimental split adviser can record up to 256 ordinary decode steps
+with `--serve --tg-split-record <file>` (no DSpark). It writes sampled layer
+timings and expert IDs, not prompt or output tokens. Pass the file to
+`--plan --tg-split-profile <file>` with the same model, context, CUDA device
+order and hot expert profile. The plan compares the current split against
+feasible one-layer boundary moves. It replays the per-device LRU and
+estimates cross-device compute using similarly shaped layers. The result
+is workload-specific. For `--serve` with `--layer-split auto`, an explicitly
+provided v2 calibration can select the split at startup. The model
+fingerprint, context, ordered CUDA UUIDs and PCIe slots must match. A stale
+or unavailable trace falls back to the memory split, and an explicit
+layer split always takes precedence. The selector does not reload a
+running model or run benchmarks at startup.
+
+`MAYA_ERGO_TG_KV_SPLIT_MIN=8192` opts into fused softmax/value CUDA attention for
+ordinary 128-wide global decode once that layer reaches 8192 tokens.
+Shorter contexts, SWA, prefill and DSpark retain the reference path.
+K/V storage remains F16. The fused kernel keeps the reference softmax
+and value accumulation order, with no extra device workspace. The default
+is off.
+
 ## Hot expert placement
 
 Add `--expert-profile-save /path/to/ergo-expert-hot.profile` to the runtime

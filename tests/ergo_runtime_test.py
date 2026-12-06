@@ -431,7 +431,8 @@ def main():
             expected = reference(weights,[1,2,3,4,5,6,1,2,3])
             assert max(abs(a-b) for a,b in zip(logits[1],expected)) < 5e-5, (logits[1], expected)
             bin_logits = Path(work)/"logits.bin"
-            args_gpu = dict(env={**os.environ,"CUDA_DEVICE_ORDER":"PCI_BUS_ID","CUDA_VISIBLE_DEVICES":"0,1"})
+            args_gpu = dict(env={**os.environ,"CUDA_DEVICE_ORDER":"PCI_BUS_ID","CUDA_VISIBLE_DEVICES":"0,1",
+                                 "MAYA_ERGO_TG_PROFILE_EVERY":"0"})
             baseline = run("--serve","--max-context","16","--logits-out",str(bin_logits),
                            input=f"GEN 6 {ids}\nWRAP\nGEN 6 {ids} temperature=0.85 seed=467\n",**args_gpu)
             assert baseline.returncode == 0 and "ERR " not in baseline.stdout, baseline
@@ -578,14 +579,17 @@ def main():
                         f"GEN 0 {in_ids},3 prefill_experts=reference\n"
                         f"WRAP\nGEN 0 {in_ids},3 prefill_experts=reference\n"
                         f"WRAP\nGEN 3 {in_ids} prefill_experts=grouped\n"
-                        f"WRAP\nGEN 3 {in_ids} prefill_experts=reference\n")
+                        f"WRAP\nGEN 3 {in_ids} prefill_experts=reference decode_expert_up=reference\n")
             b = run("--serve","--max-context","64","--prefill-batch","24","--prefill-attention","batched",
                     "--prefill-experts","grouped","--prefill-pipeline","2","--logits-out",str(bin_logits),
                     input=commands,**args_gpu)
             assert b.returncode==0 and "ERR " not in b.stdout,b
             rows=b.stdout.splitlines()
-            marks=[r.split()[-2:] for r in rows if r.startswith("STAT ")]
-            assert ["pp_group_calls=8","pp_group_rows=96"] in marks,b
+            assert any("pp_group_rows=96" in row.split() for row in rows if row.startswith("STAT ")),b
+            assert "tg_gpu1_h2d_mib=" in b.stdout and "pp_gpu1_uploads=" in b.stdout,b
+            final = [dict(word.split("=") for word in rows[i-1].split()[1:])
+                     for i,line in enumerate(rows) if line.startswith("DONE ")]
+            assert [int(f["decode_up_reused"]) for f in final[-2:]] == [3,0],final
             assert [int(r.split()[8]) for r in rows if r.startswith("DONE ")]==[0,0,48,0,0,0],b
             output=bin_logits.read_bytes()
             assert len(output)==6*8*4,b
@@ -608,15 +612,17 @@ def main():
             # split QKV, both attention modes, and a 5+3-row split/tail.
             fixture(parts,magnitude="encoded",head_dim=128,iq2=True,basis=basis)
             learned = Path(work)/"rht-profile.txt"
+            split_trace = Path(work)/"tg-split.txt"
             ids17=ids+","+ids+",2"
             commands = "".join(
-                f"WRAP\nGEN 2 {ids17} prefill_experts={e} prefill_mxfp8={m} prefill_pipeline={pipe}\n"
-                for e,m,pipe in (("reference","reference",1),("grouped","reference",1),
-                                 ("reference","grouped",1),("grouped","grouped",2)))
+                f"WRAP\nGEN 2 {ids17} prefill_experts={e} prefill_mxfp8={m} prefill_pipeline={pipe} decode_expert_up={up}\n"
+                for e,m,pipe,up in (("reference","reference",1,"reference"),("grouped","reference",1,"reuse"),
+                                    ("reference","grouped",1,"reuse"),("grouped","grouped",2,"reuse")))
             r=run("--serve","--rht-basis",str(basis),"--max-context","32","--prefill-batch","5",
                   "--prefill-attention","batched","--prefill-experts","grouped","--prefill-mxfp8","grouped",
                   "--prefill-pipeline","2","--expert-profile-save",str(learned),"--logits-out",str(bin_logits),
-                  input=commands,**args_gpu)
+                  "--tg-split-record",str(split_trace),
+                  input=commands,env={**args_gpu["env"],"MAYA_ERGO_TG_PROFILE_EVERY":"1"})
             assert r.returncode==0 and "ERR " not in r.stdout and "PP_PIPELINE pairs=1" in r.stdout,r
             assert "expert_learning=1" in r.stdout and "prefill_pipeline=2" in r.stdout,r
             rows=r.stdout.splitlines()
@@ -624,17 +630,60 @@ def main():
                    for i,line in enumerate(rows) if line.startswith("DONE ")]
             assert [int(f["pp_mxfp8_batches"]) for f in final]==[0,0,8,8],final
             assert [int(f["pp_group_rows"]) for f in final]==[0,34,0,34],final
+            assert [int(f["decode_up_reused"]) for f in final]==[0,2,2,2],final
+            for f in final:
+                for gpu in (0,1):
+                    assert f[f"tg_gpu{gpu}_sample_tokens"]=="2",f
+                    assert float(f[f"tg_gpu{gpu}_cuda_attention_ms"])>0,f
+                    assert float(f[f"tg_gpu{gpu}_cuda_qkv_ms"])>0,f
+                    assert float(f[f"tg_gpu{gpu}_cuda_attention_kv_ms"])>0,f
+                    assert float(f[f"tg_gpu{gpu}_cuda_h2d_ms"])==0,f  # toy weights fit in VRAM
+                assert float(f["tg_gpu0_cuda_lm_head_ms"])==0,f
+                assert float(f["tg_gpu1_cuda_lm_head_ms"])>0,f
+                assert float(f["tg_gpu1_cuda_experts_ms"])>0,f
             out=list(struct.iter_unpack("<8f",bin_logits.read_bytes()))
             assert len(out)==4 and all(row==out[0] and all(map(math.isfinite,row)) for row in out),out
+            advice=["--plan","--gpu-budget-mib","2048,2048","--max-context","32","--rht-basis",str(basis),
+                    "--tg-split-profile",str(split_trace)]
+            s=run(*advice)
+            assert s.returncode==0 and "TG split baseline 1,1" in s.stdout and "TG split best 1,1" in s.stdout,s
+            advice[4]="31"
+            s=run(*advice)
+            assert s.returncode and "does not match model, context" in s.stderr,s
             emitted=[line for line in rows if line.startswith("T ")]
             assert len(emitted)==8 and all(emitted[i:i+2]==emitted[:2] for i in range(0,8,2)),r
             counts=list(map(int,learned.read_bytes().split()[4:]))
             assert sum(counts[:8])==4*17*2 and sum(counts[8:])==4*2*2,counts
             d=run("--serve","--rht-basis",str(basis),"--max-context","32","--prefill-batch","5",
                   "--expert-profile-save",str(learned),"--logits-out",str(bin_logits),
+                  "--tg-split-profile",str(split_trace),
                   input=f"GEN 2 {ids17}\n",**args_gpu)
             assert d.returncode==0 and "expert_profile=loaded expert_learning=1" in d.stdout,d
+            assert "Ergo TG auto split=1,1 (saved calibration)" in d.stdout,d
+            assert "tg_gpu0_sample_tokens" not in d.stdout,d
             assert list(struct.iter_unpack("<8f",bin_logits.read_bytes()))==out[:1],d
+            d=run("--serve","--rht-basis",str(basis),"--max-context","32","--layer-split","1,1",
+                  "--tg-split-profile",str(split_trace.with_suffix(".missing")),input=f"GEN 1 {ids17}\n",**args_gpu)
+            assert d.returncode==0 and "ERR " not in d.stdout and "calibration skipped" not in d.stdout,d
+            d=run("--serve","--rht-basis",str(basis),"--max-context","32",
+                  "--tg-split-profile",str(split_trace.with_suffix(".missing")),input=f"GEN 1 {ids17}\n",**args_gpu)
+            assert d.returncode==0 and "Ergo TG calibration skipped" in d.stdout and "ERR " not in d.stdout,d
+
+            fixture(parts,magnitude="encoded",head_dim=128,iq2=True,basis=basis,context=1056)
+            large=",".join(str((j*3+j//7)%7) for j in range(1027))
+            modes=["--serve","--max-context","1056","--rht-basis",str(basis),
+                   "--prefill-attention","batched","--prefill-experts","grouped","--prefill-mxfp8","grouped"]
+            fused=[]
+            for minimum in ("0","1024"):
+                r=run(*modes,"--prefill-batch","32","--layer-split","1,1","--logits-out",str(bin_logits),
+                      input=f"GEN 3 {large}\n",env={**args_gpu["env"],"MAYA_ERGO_TG_KV_SPLIT_MIN":minimum})
+                assert r.returncode==0 and "ERR " not in r.stdout,r
+                rows=r.stdout.splitlines()
+                stat=next(row for row in reversed(rows) if row.startswith("STAT "))
+                assert "tg_gpu0_kv_split=0" in stat and f"tg_gpu1_kv_split={3 if minimum=='1024' else 0}" in stat,r
+                fused.append(([row for row in rows if row.startswith("T ")],struct.unpack("<8f",bin_logits.read_bytes())))
+            assert fused[0][0]==fused[1][0] and len(fused[0][0])==3,fused
+            assert fused[0][1]==fused[1][1],fused
 
             # A normalized IQ2 fixture with both routed layers on one device.
             # Saturate one layer's saved counts so the planner has a clear,

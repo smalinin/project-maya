@@ -8,6 +8,8 @@
 
 namespace ergo {
 
+uint64_t expert_model_fingerprint(const Pack&);
+
 class ExpertProfile {
 public:
     ExpertProfile(const Pack&, const std::filesystem::path& input, const std::filesystem::path& output);

@@ -172,6 +172,8 @@ def setup(api, a, prev):
                  "select more GPUs, a smaller context, or adjust the layer split")
     for line in result.stdout.splitlines():
         api.say("  " + line)
+    # Keep optional TG calibration for startup, where stale traces fall back safely.
+    api.keep_args(args,command,("--tg-split-profile",))
     api.step(6,"the tokenizer and chat template")
     tokenizer = folder/"maya-ergo-tokenizer"
     try:

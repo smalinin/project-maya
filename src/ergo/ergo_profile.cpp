@@ -13,11 +13,12 @@ namespace ergo {
 namespace {
 constexpr std::string_view magic = "maya-ergo-experts-v1";
 constexpr uint64_t max_counter = (uint64_t{1}<<60)-1;
+} // namespace
 
 // Match the model independently of the link path, GPU split, and GGUF
 // part names. Hash tensor descriptors and bounded weight samples rather
 // than pre-reading hundreds of GiB during every preflight.
-uint64_t fingerprint(const Pack& p) {
+uint64_t expert_model_fingerprint(const Pack& p) {
     uint64_t h = 14695981039346656037ull;
     const auto push = [&](uint8_t b) { h = (h^b)*1099511628211ull; };
     const auto number = [&](uint64_t x) {
@@ -39,10 +40,8 @@ uint64_t fingerprint(const Pack& p) {
     }
     return h;
 }
-} // namespace
-
 ExpertProfile::ExpertProfile(const Pack& p, const std::filesystem::path& in, const std::filesystem::path& out)
-    : pack_(p), stamp_(fingerprint(p)), output_(out),
+    : pack_(p), stamp_(expert_model_fingerprint(p)), output_(out),
       prefill_(p.layers.size()*p.experts), decode_(prefill_.size()) {
     const auto read = [&](const std::filesystem::path& path) {
         const auto bad = [&](std::string_view reason) {

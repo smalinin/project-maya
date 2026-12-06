@@ -6,14 +6,25 @@
 #include "ergo_prefill_experts.hpp"
 #include "ergo_prefill_mxfp8.hpp"
 
+#include <array>
 #include <iosfwd>
 #include <span>
+#include <vector>
 
 namespace ergo {
+
+enum class TgPhase { edge, qkv, attention_kv, attention_out, dense_ffn, routing, experts, h2d, lm_head, count };
+inline constexpr std::array tg_phase_names{
+    "edge", "qkv", "attention_kv", "attention_out", "dense_ffn", "routing", "experts", "h2d", "lm_head"
+};
+static_assert(tg_phase_names.size()==size_t(TgPhase::count));
 
 struct ExpertStats {
     uint64_t hit{}, staged{}, bytes{}, uploads{}, cache_hits{}, pp_cache_hits{};
     uint64_t pp_mxfp8_batches{}, pp_group_calls{}, pp_group_rows{};
+    uint64_t stage_host_ns{}, decode_device_ns{}, decode_up_reused{};
+    uint64_t tg_samples{}, tg_kv_split{};
+    std::array<double,tg_phase_names.size()> tg_sample_ms{};
 };
 
 class Model {
@@ -23,7 +34,7 @@ public:
           int cache_slots = 0, int prefill_cache_slots = 0,
           PrefillAttention attention = PrefillAttention::reference, bool provision_pipeline = false,
           PrefillExperts experts = PrefillExperts::reference, PrefillMxfp8 mxfp8 = PrefillMxfp8::reference,
-          bool profile_residency = false);
+          bool profile_residency = false, bool record_split = false);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
@@ -41,9 +52,12 @@ public:
     void set_prefill_attention(PrefillAttention mode);
     void set_prefill_experts(PrefillExperts mode);
     void set_prefill_mxfp8(PrefillMxfp8 mode);
+    void set_decode_expert_up_reuse(bool enable);
     std::vector<Proposal> propose(int anchor, int pos, int count, float min_confidence);
     const Placement& placement() const;
     ExpertStats stats() const;
+    std::vector<ExpertStats> stats_by_device() const;
+    void write_tg_split(std::ostream&) const;
     void memory_report(std::ostream&) const;
 private:
     struct Impl;
@@ -51,5 +65,6 @@ private:
 };
 
 std::vector<uint64_t> cuda_budgets();
+std::vector<std::string> tg_split_device_keys();
 
 } // namespace ergo

@@ -4,19 +4,22 @@
 #include "ergo_prefill_experts.hpp"
 #include "ergo_prefill_mxfp8.hpp"
 #include "ergo_profile.hpp"
+#include "ergo_split_tg.hpp"
 
 #include <charconv>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 
 namespace ergo {
 #ifdef MAYA_ERGO_CUDA
 int serve(const Pack&, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace, std::string_view logits_out,
           const DraftPack* draft, int draft_max, float min_confidence, int prefill_batch, bool batch_verify,
           ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, int pipeline,
-          PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency);
+          PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency, const std::filesystem::path& split_record);
 std::vector<uint64_t> cuda_budgets();
+std::vector<std::string> tg_split_device_keys();
 #endif
 namespace {
 uint64_t integer(std::string_view s) {
@@ -55,6 +58,7 @@ int main(int argc, char** argv) {
         int context = 8192;
         uint64_t reserve = 1024 * MiB;
         std::filesystem::path model, drafter, profile_in, profile_out, basis;
+        std::filesystem::path split_record, split_profile;
         int draft_max = 3, prefill_batch = 1, cache_slots = 0, prefill_cache_slots = 0, pipeline = 1;
         PrefillAttention attention=PrefillAttention::reference;
         PrefillExperts experts=PrefillExperts::reference;
@@ -85,6 +89,8 @@ int main(int argc, char** argv) {
                              "  --expert-profile <file>          preload experts from a saved profile\n"
                              "  --expert-profile-save <file>     resume and save expert counts after each request\n"
                              "  --expert-residency <balanced|profile>   allocate resident slots across layers (default balanced)\n"
+                             "  --tg-split-record <file>        record layer timings and routes on ordinary decode (--serve)\n"
+                             "  --tg-split-profile <file>       advise --plan or steer an automatic --serve split\n"
                              "  --expert-cache-slots <0..128>    total dynamic slots per GPU from the existing weight budget\n"
                              "  --prefill-expert-cache-slots N  reserve N of those slots for prefill (default 0)\n"
                              "  --trace <path>                    write per-token diagnostics in serve mode\n"
@@ -112,6 +118,8 @@ int main(int argc, char** argv) {
             else if (a == "--rht-basis") basis = arg();
             else if (a == "--expert-profile") profile_in = arg();
             else if (a == "--expert-profile-save") profile_out = arg();
+            else if (a == "--tg-split-record") split_record = arg();
+            else if (a == "--tg-split-profile") split_profile = arg();
             else if (a == "--expert-residency") {
                 const auto mode = arg();
                 if (mode!="balanced" && mode!="profile")
@@ -142,6 +150,10 @@ int main(int argc, char** argv) {
         if (!server && (!trace.empty() || !logits_out.empty()))
             throw std::runtime_error("--trace and --logits-out require --serve");
         if (server && !budgets.empty()) throw std::runtime_error("--gpu-budget-mib is only for offline planning");
+        if (!split_profile.empty() && ((!plan && !server) || (plan && !drafter.empty())))
+            throw std::runtime_error("--tg-split-profile needs --plan without DSpark or --serve");
+        if (!split_record.empty() && (!server || !drafter.empty() || !trace.empty() || split_record==profile_out))
+            throw std::runtime_error("--tg-split-record needs --serve without DSpark or --trace, and its own output file");
         if (prefill_batch < 1 || prefill_batch > max_batch) throw std::runtime_error("--prefill-batch must be in [1,32]");
         if (pipeline!=1 && pipeline!=2) throw std::runtime_error("--prefill-pipeline must be 1 or 2");
         if (pipeline==2 && prefill_batch<2)
@@ -166,10 +178,37 @@ int main(int argc, char** argv) {
         batch_verify = batch_verify && bool(draft);
         if (draft && (draft_max < 1 || draft_max > draft->max_draft()))
             throw std::runtime_error("--draft-max outside the Ergo DSpark GGUF block");
+        const auto compile_plan=[&](const std::vector<int>& cuts) {
+            return place(p,context,budgets_for_draft(budgets,draft.get(),context),reserve,cuts,
+                         std::max(prefill_batch,batch_verify ? draft_max+1 : 1),cache_slots,
+                         attention!=PrefillAttention::reference,experts==PrefillExperts::grouped,
+                         mxfp8==PrefillMxfp8::grouped);
+        };
+        const auto tuned_plan=[&](const std::vector<int>& cuts) {
+            auto candidate=compile_plan(cuts);
+            if (profile_residency) profile->redistribute(candidate);
+            return candidate;
+        };
         if (server) {
 #ifdef MAYA_ERGO_CUDA
+            if (!split_profile.empty() && split.empty() && !draft) {
+                try {
+                    budgets=cuda_budgets();
+                    const auto data=TgSplitTrace::read(split_profile,p,context,budgets.size());
+                    if (data.device_keys.empty() || data.device_keys!=tg_split_device_keys())
+                        throw std::runtime_error("CUDA device order or PCIe slots differ from the calibration (or trace is v1)");
+                    std::ostringstream advice;
+                    split=report_tg_splits(advice,p,profile.get(),data,tuned_plan({}),prefill_cache_slots,tuned_plan);
+                    std::cout << "NOTE Ergo TG auto split=";
+                    for (size_t g=0;g<split.size();++g) std::cout << (g ? "," : "") << split[g];
+                    std::cout << " (saved calibration)\n";
+                } catch (const std::exception& e) {
+                    std::cout << "NOTE Ergo TG calibration skipped, using the memory split: " << e.what() << '\n';
+                }
+            }
             return serve(p,context,reserve,split,trace,logits_out,draft.get(),draft_max,min_confidence,prefill_batch,
-                         batch_verify,profile.get(),cache_slots,prefill_cache_slots,attention,pipeline,experts,mxfp8,profile_residency);
+                         batch_verify,profile.get(),cache_slots,prefill_cache_slots,attention,pipeline,experts,mxfp8,
+                         profile_residency,split_record);
 #else
             throw std::runtime_error("serve requires the CUDA build of maya-ergo");
 #endif
@@ -178,10 +217,7 @@ int main(int argc, char** argv) {
 #ifdef MAYA_ERGO_CUDA
             if (budgets.empty()) budgets = cuda_budgets();
 #endif
-            auto fit = place(p,context,budgets_for_draft(budgets,draft.get(),context),reserve,split,
-                                   std::max(prefill_batch,batch_verify ? draft_max+1 : 1),cache_slots,
-                                   attention!=PrefillAttention::reference,experts==PrefillExperts::grouped,
-                                   mxfp8==PrefillMxfp8::grouped);
+            auto fit = compile_plan(split);
             std::vector<int> balanced;
             if (profile_residency && profile->loaded()) {
                 balanced = fit.residents;
@@ -209,6 +245,10 @@ int main(int argc, char** argv) {
             std::cout << "non-resident routed weights=" << double(fit.cold) / GiB << " GiB\n";
             if (profile && profile->loaded()) profile->report(std::cout,fit);
             if (!balanced.empty()) profile->report_redistribution(std::cout,fit,balanced);
+            if (!split_profile.empty()) {
+                const auto data=TgSplitTrace::read(split_profile,p,context,fit.devices.size());
+                report_tg_splits(std::cout,p,profile.get(),data,fit,prefill_cache_slots,tuned_plan);
+            }
             return 0;
         }
         std::cout << std::fixed << std::setprecision(3) << "Ergo GGUF OK: " << p.paths.size() << " shards, "

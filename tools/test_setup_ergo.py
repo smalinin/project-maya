@@ -28,6 +28,10 @@ class ErgoSetup(unittest.TestCase):
             old_tokenizer = root / "exported-spm"
             prev = {} if old_args is None else {"args": old_args, "tokenizer": str(old_tokenizer),
                                                "installer": {"model_dir": str(folder), "local_model": model.name}}
+            if prev and drafting == "on":
+                folder.mkdir()
+                drafter.touch()
+                prev["installer"]["dspark_file"] = drafter.name
             stubs = dict(ROOT=root, setup_models_dir=root, check_pc={"gpus": [{"index": i} for i in range(gpus)]},
                          choose_context=8192, tools_step=None, build_step={}, exe_for_target=exe,
                          choose_with_add={"folder": folder, "model": model, "drafter": drafter if drafting else None},
@@ -46,7 +50,11 @@ class ErgoSetup(unittest.TestCase):
                                                      return_value=SimpleNamespace(returncode=0, stdout="")))
             cfg = json.loads(setup_local.setup(maya, a, prev).read_text())
             plan.assert_called_once()
-            self.assertEqual(plan.call_args.args[0], [str(exe), *cfg["args"], "--plan"])
+            preflight = list(cfg["args"])
+            if "--tg-split-profile" in preflight:
+                at = preflight.index("--tg-split-profile")
+                del preflight[at:at+2]
+            self.assertEqual(plan.call_args.args[0], [str(exe), *preflight, "--plan"])
             self.assertEqual(cfg["args"].count("--expert-cache-slots"), 1)
             self.assertEqual(cfg["args"].count("--prefill-batch"), 1)
             self.assertEqual("--dspark" in cfg["args"], drafting == "on")
@@ -127,6 +135,13 @@ class ErgoSetup(unittest.TestCase):
     def test_explicit_expert_residency_is_preserved(self):
         args = self.configure(["--expert-profile", "frozen.profile", "--expert-residency", "profile"])
         self.assertEqual(maya.flag_value(args, "--expert-residency"), "profile")
+
+    def test_tg_split_calibration_is_preserved(self):
+        for drafting in (None, "on"):
+            with self.subTest(drafting=drafting):
+                args = self.configure(["--layer-split", "auto", "--tg-split-profile", "calibration.tg"],
+                                      drafting=drafting)
+                self.assertEqual(maya.flag_value(args, "--tg-split-profile"), "calibration.tg")
 
     def test_reconfiguration_preserves_explicit_cache_size(self):
         for value in ("0", "32", "128"):
