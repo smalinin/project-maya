@@ -676,7 +676,10 @@ def main():
                   input=commands,env={**args_gpu["env"],"MAYA_ERGO_TG_PROFILE_EVERY":"1"})
             assert r.returncode==0 and "ERR " not in r.stdout and "PP_PIPELINE pairs=1" in r.stdout,r
             assert "expert_learning=1" in r.stdout and "prefill_pipeline=2" in r.stdout,r
+            assert "experts=4 routed_experts=4 mxfp8=1 rht256=1" in r.stdout,r
             rows=r.stdout.splitlines()
+            assert any(line.startswith("PP 10 17 ") and "pp_pipeline_pairs=1" in line
+                       and "pp_mxfp8_batches=4" in line for line in rows),r
             final=[dict(word.split("=") for word in rows[i-1].split()[1:])
                    for i,line in enumerate(rows) if line.startswith("DONE ")]
             assert [int(f["pp_mxfp8_batches"]) for f in final]==[0,0,8,8],final
@@ -817,7 +820,7 @@ def main():
                 stat=dict(field.split("=") for field in [s for s in rows if s.startswith("STAT ")][-1].split()[1:])
                 assert int(stat["gpu_routed_layers"])==6*int(enabled),stat
                 assert int(stat["pp_quant_batches"])==9*int(enabled),stat
-                assert "PP_PIPELINE pairs=1" in r.stdout and int(stat["expert_uploads"])==0,r
+                assert int(stat["pp_pipeline_pairs"])==1 and int(stat["expert_uploads"])==0,stat
                 outputs.append(([s for s in rows if s.startswith("T ")],struct.unpack("<8f",bin_logits.read_bytes())))
                 profiles.append((hot.read_bytes(),routes.read_text().splitlines()[6:]))
             assert outputs[0][0]==outputs[1][0] and len(outputs[0][0])==3,outputs

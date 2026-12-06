@@ -1192,7 +1192,7 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--draft")}
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--draft", "--dspark")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
@@ -1262,6 +1262,19 @@ class StrataEngine:
                 draft = paths.get("--drafter")
                 self.info["drafter_name"] = Path(draft).name if draft else "Step-5 embedded MTP"
                 self.info["drafter_format"] = "MTP"
+        if self.info.get("engine_kind") == "ergo":
+            # "experts" in Ergo's native protocol is the count per MoE layer.
+            self.info["experts_per_layer"] = self.info.pop("experts", None)
+            self.info["experts"] = self.info.get("routed_experts")
+            self.info["vram_slots"] = sum(row.get("slots", 0) for row in self.vram)
+            for key in ("prefill_slots", "decode_slots"):
+                self.info[key] = sum(row.get(key, 0) for row in self.vram)
+            if self.info.get("dspark") == 1 and (dspark := paths.get("--dspark")):
+                name = Path(dspark).name
+                quant = re.search(r"[-_](Q[0-9]+_(?:K(?:_[A-Z]+)?|0)|BF16)\.gguf$", name, re.I)
+                self.info["drafter_name"] = name
+                self.info["drafter_format"] = quant.group(1).upper() if quant else None
+                self.info["drafter_gpu"] = self.info.get("draft_gpu")
         # (#1026) a start that came out short of its VRAM reserve (maya-ds4: INFO reserve_short=<MiB>) - the engine
         # measured what it allocates after its experts' plan and keeps that free from its next start on: started
         # once more now, so the first start after an update or a new setting never serves with the reserve used up
@@ -1615,15 +1628,39 @@ class StrataEngine:
                           + ((f"; more in the engine's log ({log})" if why else
                               f"; the reason is in the engine's log ({log})") if log else ""), restarts=gone)
 
-    def _parse_stat(self, line):
-        """STAT key=value ... (the GLM engine, every few tokens): live expert-tier counters for the Monitor."""
+    @staticmethod
+    def _stat_fields(fields):
         st = {}
-        for kv in line.split()[1:]:
-            k, _, v = kv.partition("=")
+        for kv in fields:
+            k, eq, v = kv.partition("=")
+            if not k or not eq:
+                continue
             try:
                 st[k] = float(v)
             except ValueError:
                 st[k] = v
+        return st
+
+    def _ergo_prefill_stats(self, st):
+        keys = ("pp_gpu", "pp_staged", "pp_uploads", "pp_expert_mib", "pp_cache_hits",
+                "pp_mxfp8_batches", "pp_pipeline_pairs", "pp_group_calls", "pp_group_rows")
+        prefill = {k: st[k] for k in keys if k in st}
+        if prefill:
+            self.ergo_prefill = prefill
+
+    def _parse_stat(self, line):
+        """STAT key=value ...: live expert-tier counters for the Monitor."""
+        st = StrataEngine._stat_fields(line.split()[1:])
+        if getattr(self, "info", {}).get("engine_kind") == "ergo":
+            self._ergo_prefill_stats(st)
+            for src, dst in (("ds_accepted", "draft_acc"), ("ds_offered", "draft_off")):
+                if src in st:
+                    st[dst] = st[src]
+            rate = st.get("tok_s")
+            if not st.get("ms_tok") and isinstance(rate, (int, float)) and rate > 0:
+                st["ms_tok"] = 1000 / rate
+            if st.get("staged") == st.get("gpu") == 0:
+                st.pop("vram_hit", None)
         st["time"] = time.time()
         self.stat = st
         hist = getattr(self, "stat_history", None)
@@ -1794,6 +1831,8 @@ class StrataEngine:
         self.__dict__.setdefault("_paused", set()).discard(None)
         self.progress = None
         self.prefill_tok_s_mean = None
+        if getattr(self, "info", {}).get("engine_kind") == "ergo":
+            self.ergo_prefill = self.stat = None    # do not show the previous answer's counters as live
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         keys = self._request_sampling_keys(sampling)
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
@@ -1864,6 +1903,8 @@ class StrataEngine:
                                          int(f[5]) if len(f) >= 6 and f[5].isdigit() else 0,
                                          float(f[3]) if len(f) >= 4 else 0.0)
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        if len(f) > 6 and getattr(self, "info", {}).get("engine_kind") == "ergo":
+                            self._ergo_prefill_stats(self._stat_fields(f[6:]))
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
@@ -4165,6 +4206,8 @@ class Service:
         drafter_gone = bool(engine.get("drafter_name")) and (self.unloaded or not self.engine.alive())
         if drafter_gone:
             engine["drafter_name"] = engine["drafter_format"] = None
+            if engine.get("engine_kind") == "ergo":
+                engine["dspark"] = 0
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine, lookup=self.lookup)
         with self.status_lock:
@@ -4178,6 +4221,10 @@ class Service:
             tiers = {"now": stat, "history": {k: [s.get(k) for s in sh] for k in
                                               ("tok_s", "ms_tok", "vram_hit", "ram_fetch", "disk", "promo",
                                                "cpu", "ram", "disk_mb", "engram_ms")}}   # (the last four: DeepSeek's)
+        if engine.get("engine_kind") == "ergo" and (prefill := getattr(self.engine, "ergo_prefill", None)):
+            if tiers is None:
+                tiers = {"now": {}, "history": {}}
+            tiers["prefill"] = prefill
         hw = dict(tel["now"])
         cards = hw.pop("vram", None)                      # (each card's processes: for the GPU map only)
         return {"engine": engine, "live": live, "tiers": tiers, "gpu_map": None if drafter_gone else self._gpu_map(cards),

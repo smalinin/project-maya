@@ -182,14 +182,15 @@ def speed(m: dict, width: int):
     if draft := eng.get("drafter_name"):
         if draft_format := eng.get("drafter_format"):
             draft += f" · {draft_format}"
-        if eng.get("engine_kind") == "step5" and eng.get("drafter_gpu") is not None:
-            draft += f" · GPU {eng['drafter_gpu']}"
+        if eng.get("engine_kind") in ("step5", "ergo") and (gpu := eng.get("drafter_gpu")) is not None:
+            card = next((g for g in m.get("gpu_map") or () if g.get("dev") == gpu), {})
+            draft += f" · GPU {gpu if card.get('index') is None else card['index']}"
         lines.append(label("Drafter", clip(draft, max(1, width - 9))))
         kept = (tn or {}).get("draft_acc") if gen else (last or {}).get("drafts_accepted")
         offered = (tn or {}).get("draft_off") if gen else (last or {}).get("drafts_offered")
         if offered:
             lines.append(label("Drafts kept", f"{fmt(kept)} / {fmt(offered)}"))
-    ms = tn.get("ms_tok") if gen and tn else 1000 / rate if rate else None
+    ms = ((tn or {}).get("ms_tok") if gen else None) or (1000 / rate if rate else None)
     fresh = tn and tn.get("time") and time.time() - tn["time"] <= 30
     hit = tn.get("vram_hit") if fresh else last and last.get("hit_rate")
     used = (live.get("prompt_tokens") or 0) + (live.get("generated") or 0) if state != "idle" else \
@@ -201,11 +202,53 @@ def speed(m: dict, width: int):
     return Group(*lines, grid)
 
 
+def ergo_tiers(m: dict, width: int):
+    t, eng = m.get("tiers") or {}, m.get("engine") or {}
+    n, p = t.get("now") or {}, t.get("prefill") or {}
+    resident, total = eng.get("vram_slots") or 0, eng.get("experts")
+    profile = ("Loaded + learning" if eng.get("expert_learning") else "Loaded") \
+        if eng.get("expert_profile") == "loaded" else "Learning" if eng.get("expert_learning") else "Off"
+
+    def mib(v):
+        return "–" if v is None else f"{fmt(v / 1024, 2)} GiB" if v >= 1024 else f"{fmt(v, 1)} MiB"
+
+    refs = (p.get("pp_gpu") or 0) + (p.get("pp_staged") or 0)
+    hit = f"{fmt(100 * p['pp_gpu'] / refs, 1)}%" if refs and p.get("pp_gpu") is not None else "–"
+    groups = f"{fmt(p.get('pp_group_rows'))} / {fmt(p.get('pp_group_calls'))}"
+    cache = f"{fmt(eng.get('prefill_slots') or 0)} / {fmt(eng.get('decode_slots') or 0)}"
+    table = Table.grid(padding=(0, 1))
+    table.add_column(overflow="fold")
+    table.add_column(justify="right")
+    for title, value in (
+        ("Resident VRAM", f"{fmt(resident)} experts"),
+        ("Mapped GGUF", "–" if total is None else f"{fmt(max(0, total - resident))} experts"),
+        ("Dynamic slots · prefill / decode", cache), ("Hot profile", profile),
+        ("Prefill VRAM hit", hit), ("Prefill staged references", fmt(p.get("pp_staged"))),
+        ("Prefill uploads", fmt(p.get("pp_uploads"))), ("Prefill weights copied", mib(p.get("pp_expert_mib"))),
+        ("Prefill expert cache hits", fmt(p.get("pp_cache_hits"))), ("Grouped rows / calls", groups),
+        ("MXFP8 batches", fmt(p.get("pp_mxfp8_batches"))), ("Pipeline pairs", fmt(p.get("pp_pipeline_pairs"))),
+        ("Decode found in VRAM /tok", fmt(n.get("gpu"), 2)), ("Decode staged to GPU /tok", fmt(n.get("staged"), 2)),
+        ("Decode uploads", fmt(n.get("expert_uploads"))), ("Decode weights copied", mib(n.get("expert_stage_mib"))),
+        ("Decode resident hits", fmt(n.get("expert_static_hits"))), ("Decode dynamic cache hits", fmt(n.get("expert_cache_hits"))),
+    ):
+        table.add_row(Text(title, MUTED), Text(value, f"bold {INK}"))
+    if eng.get("dspark"):
+        table.add_row(Text("DSpark calls / batched verifies", MUTED),
+                      Text(f"{fmt(n.get('ds_attempts'))} / {fmt(n.get('ds_batches'))}", f"bold {INK}"))
+    modes = " · ".join(f"{label} {eng[k]}" for k, label in
+                       (("prefill_mxfp8", "MXFP8"), ("prefill_pipeline", "pipeline"), ("draft_verify", "verify"))
+                       if eng.get(k) is not None)
+    parts = [bar(min(1, resident / total), width)] if total else []
+    return Group(*parts, table, Text(clip(modes, width), MUTED))
+
+
 def tiers(m: dict, width: int):
     """Where the experts live (the GLM engine's STAT lines): the bar, how many each tier holds, what a token takes
     from RAM and the SSD - and the Monitor's advice when the numbers call for it."""
     t, eng = m.get("tiers") or {}, m.get("engine") or {}
     n, h = t.get("now"), t.get("history") or {}
+    if eng.get("engine_kind") == "ergo":
+        return ergo_tiers(m, width)
     step5 = eng.get("engine_kind") == "step5"
     if not n and not (step5 and eng.get("experts")):
         if eng.get("engine_kind") == "ik2":            # (maya-ik2 writes no STAT lines: nothing comes later)
@@ -266,6 +309,11 @@ def tiers(m: dict, width: int):
 
 def tiers_sub(m: dict) -> Text:
     n, eng = (m.get("tiers") or {}).get("now"), m.get("engine") or {}
+    if eng.get("engine_kind") == "ergo":
+        active = (m.get("live") or {}).get("state") in ("reading", "generating")
+        state = "this request" if active else "last request" if n or (m.get("tiers") or {}).get("prefill") else "ready"
+        return Text(f"{state} · {fmt(eng['experts'])} routed experts" if eng.get("experts") else state,
+                    f"italic {FAINT}")
     if not n:
         return Text("")
     age = time.time() - (n.get("time") or 0)

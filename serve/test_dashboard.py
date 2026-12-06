@@ -199,6 +199,52 @@ class Dashboard(unittest.TestCase):
                     self.assertIsNone(metrics["engine"]["drafter_format"])
                     self.assertIsNone(metrics["gpu_map"])
 
+    def test_ergo_metrics_carry_prompt_experts_and_draft_acceptance(self):
+        import io
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        stdout = iter(("INFO engine_kind=ergo experts=256 routed_experts=16128 dspark=1 draft_gpu=5 "
+                       "draft_verify=batch expert_profile=loaded expert_learning=1 prefill_mxfp8=grouped "
+                       "prefill_pipeline=1\n",
+                       "VRAM dev=5 total=24000000000 free=2000000000 slots=1000 cache_slots=64 decode_slots=48 "
+                       "prefill_slots=16 batch=2097152 layers=59-63 drafter=2000000000\n",
+                       "READY 128000 stop\n"))
+        proc = SimpleNamespace(stdout=stdout, stdin=io.StringIO(), pid=12345, poll=lambda: None)
+        with patch("serve.server.subprocess.Popen", return_value=proc), \
+                patch("serve.server.track_spawned"), patch("serve.server.threading.Thread"):
+            eng = self.svc.engine = StrataEngine("maya-ergo", ["--dspark", "/x/Ergo-dspark-Q4_K_M.gguf"])
+        before = json.loads(self.req("GET", "/metrics")[2])
+        info = before["engine"]
+        self.assertEqual((info["experts"], info["experts_per_layer"], info["vram_slots"]), (16128, 256, 1000))
+        self.assertEqual((info["prefill_slots"], info["decode_slots"]), (16, 48))
+        self.assertEqual((info["drafter_gpu"], info["drafter_format"], info["drafter_name"], info["speculation"]),
+                         (5, "Q4_K_M", "Ergo-dspark-Q4_K_M.gguf", ["DSpark"]))
+        self.assertEqual(before["gpu_map"][0]["parts"]["prompt"], 2097152)
+        self.assertEqual(before["gpu_map"][0]["prefill_slots"], 16)
+
+        eng.stat = {"tok_s": 9, "draft_off": 30}  # the previous request's figures
+        for line in ("PP 32 64 2000 16 0 pp_uploads=240 pp_gpu=700 pp_staged=250 pp_mxfp8_batches=24 "
+                     "pp_pipeline_pairs=0 pp_group_rows=400 pp_group_calls=102\n",
+                     "T 7\n",
+                     "STAT tok_s=6.7 gpu=480 staged=24 vram_hit=0.952 expert_cache_hits=200 expert_stage_mib=350 "
+                     "ds_attempts=30 ds_accepted=27 ds_offered=45 ds_batches=28 pp_uploads=440 "
+                     "pp_mxfp8_batches=48 pp_group_calls=210 pp_group_rows=800\n",
+                     "DONE 1 64 4000 149 stop 27 45 0 480 504\n"):
+            eng.lines.put(line)
+        g = eng.generate(list(range(64)), 1, {}, threading.Event())
+        self.assertIsNone(next(g))
+        pp = json.loads(self.req("GET", "/metrics")[2])["tiers"]
+        self.assertEqual(pp["now"], {})
+        self.assertEqual((pp["prefill"]["pp_uploads"], pp["prefill"]["pp_pipeline_pairs"]), (240, 0))
+        self.assertEqual(list(g), [7])
+        final = json.loads(self.req("GET", "/metrics")[2])["tiers"]
+        self.assertEqual((final["now"]["draft_acc"], final["now"]["draft_off"], final["now"]["ds_batches"]),
+                         (27, 45, 28))
+        self.assertAlmostEqual(final["now"]["ms_tok"], 1000 / 6.7)
+        self.assertEqual(final["prefill"]["pp_mxfp8_batches"], 48)
+
     def test_stat_lines_carry_the_draft_counts_and_the_ssd_bytes(self):
         # the engines' STAT lines (GLM, CYBER-FROST, DeepSeek, MiniMax): live draft_acc / draft_off and disk_gb reach the
         # Monitor's tiers.now as numbers
@@ -775,6 +821,27 @@ class PageLogic(unittest.TestCase):
                                encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_ergo_panel_separates_resident_experts_prefill_and_decode(self):
+        got = self.node("""
+const m = await import(web + "/monitor.js"), now = 100;
+const t = {prefill: {pp_gpu: 850, pp_staged: 150, pp_mxfp8_batches: 96, pp_pipeline_pairs: 0,
+                     pp_group_rows: 1250, pp_group_calls: 412, pp_expert_mib: 2048},
+           now: {gpu: 480, staged: 24, expert_cache_hits: 500, time: now, draft_acc: 27, draft_off: 45}};
+const engine = {engine_kind: "ergo", experts: 16128, vram_slots: 13250, expert_learning: 1,
+                expert_profile: "loaded", dspark: 1, speculation: ["DSpark"]};
+const live = {state: "generating", elapsed_s: 9};
+console.log(JSON.stringify({panel: m.ergoTierStats(t, engine), fresh: m.ergoTierStats(null, {vram_slots: 12}),
+                            spec: sv.speculationView({engine, live, tiers: t}, now).accepted}));""")
+        p = got["panel"]
+        self.assertEqual((p["resident"], p["mapped"], p["profile"]), (13250, 2878, "Loaded + learning"))
+        self.assertIn(["VRAM hit", "85.0%"], p["prefill"])
+        self.assertIn(["Weights copied", "2.00 GiB"], p["prefill"])
+        self.assertIn(["MXFP8 batches", "96"], p["prefill"])
+        self.assertIn(["Pipeline pairs", "0"], p["prefill"])
+        self.assertIn(["Staged to GPU /tok", "24.00"], p["decode"])
+        self.assertIsNone(got["fresh"]["mapped"])
+        self.assertEqual(got["spec"], 27)
 
     def test_glm53_keeps_its_own_chat_defaults(self):
         # GLM-5.3 (744B, "glm-5.3") and GLM-5.3-Flash shared "maya.sampling" before v1.1.59: the 744B gets its own

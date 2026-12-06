@@ -92,8 +92,11 @@ PYTHONPATH=tools python -m ergo.recover_rht /path/to/rotated-first.gguf \
 The Magnitude distribution may label its tokenizer as `ergo` and omit SPM
 scores. A Maya profile can point to the tokenizer exported from a matching
 Ergo SPM GGUF after verifying the token list, special IDs and chat template.
-An existing profile's explicit `--rht-basis` is preserved on
-reconfiguration. The format does not supply vision.
+For a new setup, put the `.rht256` file and the exported `tokenizer/`
+directory next to the first model GGUF or select the two files in the
+interactive setup. Maya finds them through the model link and checks that
+they match before writing the profile. Reconfiguration preserves the
+explicit `--rht-basis` and tokenizer paths. The format does not supply vision.
 
 ## Optional DSpark
 
@@ -115,8 +118,9 @@ Benchmark it against `--draft-verify serial` and no drafter on your workload.
 
 ## Batched prefill
 
-Setup uses `--prefill-batch 32` by default. It can be raised to 512 in
-a run profile. Larger batches reserve more VRAM for provisional KV and
+Setup uses `--prefill-batch 256` for new Compact profiles and 32 for
+other new Ergo profiles. Reconfiguration preserves the configured batch size.
+A run profile can use batches up to 512. Larger batches reserve more VRAM for provisional KV and
 batched projections, which can displace resident experts. Check `--plan`
 for both workspace and non-resident weights. The setting controls prompt
 processing, not the number of draft tokens verified in decode.
@@ -230,6 +234,16 @@ K/V storage remains F16. The fused kernel keeps the reference softmax
 and value accumulation order, with no extra device workspace. Setup enables
 it for 128-wide heads. The standalone engine defaults to off, and a profile
 can explicitly disable it with `MAYA_ERGO_TG_KV_SPLIT_MIN=0`.
+
+## Monitor
+
+The Web Monitor and terminal dashboard show resident experts separately
+from GGUF-backed experts, and display dynamic cache capacity, hot profile
+state and the loaded DSpark drafter. The prompt's progress lines include
+live expert uploads, cache hits, grouped rows, MXFP8 batches and pipeline
+pairs. Decode counters are separate. A missing expert in Ergo is uploaded
+from the mapped GGUF and computed on the GPU. These counters do not
+distinguish a page-cache hit from a physical disk read.
 
 ## Hot expert placement
 

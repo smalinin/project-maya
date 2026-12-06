@@ -87,7 +87,10 @@ function Throughput({m}) {
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
   const spec = speculationView(m);
   const draft = eng.drafter_name;
-  const draftLabel = draft ? eng.engine_kind === "step5" ? `MTP · GPU ${eng.drafter_gpu}` : ["DSpark", eng.drafter_format].filter(Boolean).join(" · ")
+  const draftCard = m.gpu_map?.find((g) => g.dev === eng.drafter_gpu);
+  const draftGpu = draftCard?.index ?? eng.drafter_gpu;
+  const draftLabel = draft ? eng.engine_kind === "step5" ? `MTP · GPU ${eng.drafter_gpu}`
+    : ["DSpark", eng.drafter_format, eng.engine_kind === "ergo" && draftGpu != null ? `GPU ${draftGpu}` : null].filter(Boolean).join(" · ")
     : spec.state === "none" || spec.state === "off" ? "" : drafterName(spec.name);
   // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
   // it; from 32 tokens on: a few tokens' speed says little)
@@ -294,7 +297,60 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
     return "Most misses come from RAM over PCIe: more VRAM (or a second GPU) keeps more experts on the card.";
   return "";
 }
-function Tiers({t, eng}) {
+export function ergoTierStats(t, eng) {
+  const n = t?.now || {}, p = t?.prefill || {};
+  const resident = +eng.vram_slots || 0, total = +eng.experts || null;
+  const mapped = total == null ? null : Math.max(0, total - resident);
+  const profile = eng.expert_profile === "loaded" ? eng.expert_learning ? "Loaded + learning" : "Loaded"
+    : eng.expert_learning ? "Learning" : "Off";
+  const f = (v, d = 0) => v == null ? "–" : fmt(v, d);
+  const mib = (v) => v == null ? "–" : v >= 1024 ? `${fmt(v / 1024, 2)} GiB` : `${fmt(v, 1)} MiB`;
+  const refs = p.pp_gpu != null && p.pp_staged != null ? p.pp_gpu + p.pp_staged : 0;
+  return {resident, mapped, profile,
+    decode: [
+      ["Found in VRAM /tok", f(n.gpu, 2)], ["Staged to GPU /tok", f(n.staged, 2)],
+      ["Uploads", f(n.expert_uploads)], ["Weights copied", mib(n.expert_stage_mib)],
+      ["Resident hits", f(n.expert_static_hits)], ["Dynamic cache hits", f(n.expert_cache_hits)],
+      ...(eng.dspark ? [["DSpark calls", f(n.ds_attempts)], ["Batched verifies", f(n.ds_batches)]] : []),
+    ],
+    prefill: [
+      ["VRAM hit", refs ? `${fmt(100 * p.pp_gpu / refs, 1)}%` : "–"], ["Staged references", f(p.pp_staged)],
+      ["Uploads", f(p.pp_uploads)], ["Weights copied", mib(p.pp_expert_mib)],
+      ["Expert cache hits", f(p.pp_cache_hits)], ["Grouped rows / calls", `${f(p.pp_group_rows)} / ${f(p.pp_group_calls)}`],
+      ["MXFP8 batches", f(p.pp_mxfp8_batches)], ["Pipeline pairs", f(p.pp_pipeline_pairs)],
+    ],
+  };
+}
+
+function ErgoTiers({t, eng, live}) {
+  const {resident, mapped, profile, decode, prefill} = ergoTierStats(t, eng);
+  const mode = live.state === "reading" || live.state === "generating" ? "this request"
+    : t?.now?.time || t?.prefill ? "last request" : "waiting for a request";
+  const rows = (ls) => ls.map(([name, value]) => html`<dt>${name}</dt><dd class="num">${value}</dd>`);
+  return html`<section class="card" aria-label="Where the experts live">
+    <div class="card__head"><span class="card__title">Where the experts live</span><span class="card__sub">${mode}</span></div>
+    ${mapped != null ? html`<div class="tierbar" role="img" aria-label=${`${fmt(resident)} resident experts, ${fmt(mapped)} outside the static pool`}>
+      <span class="tierbar__vram" style=${`flex-grow:${resident}`}></span><span class="tierbar__ram" style=${`flex-grow:${mapped}`}></span></div>` : null}
+    <dl class="kv">
+      ${rows([["Resident VRAM", `${fmt(resident)} experts`], ["Mapped GGUF", mapped == null ? "–" : `${fmt(mapped)} experts`],
+        ["Dynamic slots · prefill / decode", `${fmt(eng.prefill_slots || 0)} / ${fmt(eng.decode_slots || 0)}`],
+        ["Hot profile", profile]])}
+    </dl>
+    <div class="tiles">
+      <div class="tile"><span class="stat__label">Prefill</span><dl class="kv">${rows(prefill)}</dl></div>
+      <div class="tile"><span class="stat__label">Decode</span><dl class="kv">${rows(decode)}</dl></div>
+    </div>
+    <p class="card__note">${[
+      eng.prefill_mxfp8 ? `MXFP8 ${eng.prefill_mxfp8}` : null,
+      eng.prefill_experts ? `Expert prefill ${eng.prefill_experts}` : null,
+      eng.prefill_pipeline != null ? `Pipeline depth ${eng.prefill_pipeline}` : null,
+      eng.draft_verify ? `DSpark verification ${eng.draft_verify}` : null,
+    ].filter(Boolean).join(" · ")}</p>
+  </section>`;
+}
+
+function Tiers({t, eng, live = {}}) {
+  if (eng?.engine_kind === "ergo") return html`<${ErgoTiers} t=${t} eng=${eng} live=${live}/>`;
   const step5 = eng?.engine_kind === "step5";
   const hy4 = eng?.engine_kind === "hy4" || step5;
   // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
@@ -371,8 +427,8 @@ const gpuGb = (b) => `${gb(b, b < GIB ? 2 : 1)} GB`;
 const gpuList = (gs) => gs.length === 1 ? gpuLabel(gs[0])
   : `GPUs ${gs.slice(0, -1).map((g) => g.index ?? g.dev).join(", ")} and ${gs[gs.length - 1].index ?? gs[gs.length - 1].dev}`;
 // the layers a GPU holds: the GLM engine's VRAM lines say [first, end), DeepSeek's and MiniMax's (maya-ds4, maya-mm3)
-// [first, last]
-const dsparkEngine = (eng) => eng.engine_kind === "ds4" || eng.engine_kind === "mm3";
+// and Ergo's [first, last]
+const dsparkEngine = (eng) => ["ds4", "mm3", "ergo"].includes(eng.engine_kind);
 function gpuLayers(g, eng) {
   if (!g.layers) return "";
   const [a, b] = g.layers, last = dsparkEngine(eng) ? b : b - 1;
@@ -408,11 +464,13 @@ function gpuDetail(g, segs, m) {
     kv: (kvWindow(eng, ctx) ? `${ctxfmt(kvWindow(eng, ctx))} of ${ctxfmt(ctx)} positions here, the rest in RAM` : `${ctxfmt(ctx)} positions`) +
         (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : ""),
     act: "one token's working buffers",
-    prompt: "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
+    prompt: eng.engine_kind === "ergo" ? "workspace for prompt attention and batched projections"
+      : "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",
-    drafter: eng.engine_kind === "ik2" ? eng.drafter_name
+    drafter: ["ik2", "ergo"].includes(eng.engine_kind) ? eng.drafter_name
       : [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
-    pool: [g.slots ? `${fmt(g.slots)} expert slots` : "", g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : ""].filter(Boolean).join(" · "),
+    pool: [g.slots ? `${fmt(g.slots)} expert slots` : "", g.cache_slots != null ? `${fmt(g.cache_slots)} dynamic` : "",
+           g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : ""].filter(Boolean).join(" · "),
     helper: "separate helper expert pool; CPU backing available for fallback",
     vision: g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process",
     rest: "the driver's reserve and context, conversation snapshots and small buffers",
@@ -669,7 +727,7 @@ export function MonitorPage() {
         <${Banners} m=${m}/>
         <div class="mon__top"><${Throughput} m=${m}/><${RightNow} m=${m}/></div>
         <${ContextCard} m=${m}/>
-        <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
+        <${Tiers} t=${m.tiers} eng=${m.engine || {}} live=${m.live || {}}/>
         <${GpuMap} m=${m}/>
         <${Hardware} m=${m} gpuEach=${gpuEach}/>
         <${Requests} m=${m}/>`

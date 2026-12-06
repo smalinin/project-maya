@@ -54,7 +54,9 @@ def merge(lines: list[dict]) -> list[dict]:
         for k in BYTES:
             if k not in ("total", "free"):
                 d[k] = d.get(k, 0) + r.get(k, 0)
-        d["slots"] = d.get("slots", 0) + r.get("slots", 0)
+        for key in ("slots", "cache_slots", "prefill_slots", "decode_slots"):
+            if key in d or key in r:
+                d[key] = d.get(key, 0) + r.get(key, 0)
         if "experts_cpu" in r or "experts_cpu" in d:
             d["experts_cpu"] = d.get("experts_cpu", 0) + r.get("experts_cpu", 0)
         d["free"] = min(d.get("free", 0), r.get("free", 0))
@@ -95,7 +97,7 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
         lent = bool(vision_lent and r.get("vision") and r["dev"] == 0)
         pool = max(0, r.get("pool", 0) - (r.get("tail", 0) if lent else 0))
         parts = {"weights": r.get("weights", 0), "kv": r.get("kv", 0), "act": r.get("act", 0),
-                 "prompt": r.get("prompt", 0), "tp": r.get("tp", 0),
+                 "prompt": r.get("prompt", r.get("batch", 0) if "prefill_slots" in r else 0), "tp": r.get("tp", 0),
                  "drafter": r.get("drafter", 0) + r.get("window", 0), "pool": pool, "helper": r.get("helper", 0)}
         engine = sum(parts.values())
         own, enc = held_by(procs, mine), held_by(procs, enc_pids)
@@ -126,6 +128,7 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
                     "borrow": r.get("borrow", 0), "lendable": r.get("vision", 0), "vision_lent": lent,
                     "vision_own": inside,
                     "slots": r.get("slots", 0), **({"experts_cpu": r["experts_cpu"]} if "experts_cpu" in r else {}), "layers": r.get("layers"), "ctx": r.get("ctx", 0),
+                    **{k: r[k] for k in ("cache_slots", "prefill_slots", "decode_slots") if k in r},
                     "tp_n": r.get("tp_n", 0),
                     "kv_ram": r.get("kv_ram", 0), "measured": "nvml" if own is not None else "start"})
     return tp_rooms(out)

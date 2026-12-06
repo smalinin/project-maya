@@ -15,7 +15,7 @@ from ergo import setup_local
 
 
 class ErgoSetup(unittest.TestCase):
-    def configure(self, old_args=None, *, gpus=6, head_dim=128, drafting=None,
+    def configure(self, old_args=None, *, gpus=6, head_dim=128, drafting=None, assets=None,
                   compact=False, old_env=None, env=(), return_profile=False):
         with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
             root = Path(work)
@@ -50,6 +50,28 @@ class ErgoSetup(unittest.TestCase):
             metadata = {"ergo.attention.key_length": head_dim}
             if compact:
                 metadata["ergo.expert_count"] = [0,8,12]
+            if assets:
+                # The linked installation only has the GGUF symlink. Setup
+                # must find the sidecars beside its target or ask for them.
+                folder.mkdir()
+                source = root / "source"
+                source.mkdir()
+                original = source / model.name
+                original.touch()
+                model.symlink_to(original)
+                storage = source if assets == "colocated" else root / "other"
+                exported = storage / "tokenizer"
+                exported.mkdir(parents=True)
+                spm = exported / "ergo_spm.json"
+                spm.touch()
+                basis = storage / "ergo.rht256"
+                basis.write_text("MAYA-ERGO-RHT256 1 101\n")
+                metadata.update({"magnitude.input_basis.kind": "rht256", "magnitude.input_basis.seed": 101,
+                                 "tokenizer.ggml.model": "ergo"})
+                if assets == "browse":
+                    prompt = stack.enter_context(patch.object(maya.S, "ask_text", side_effect=[str(basis), str(spm)]))
+                else:
+                    prompt = stack.enter_context(patch.object(maya.S, "ask_text", side_effect=AssertionError))
             stack.enter_context(patch.object(setup_local, "GGUFFile",
                                              return_value=SimpleNamespace(metadata=metadata)))
             plan = stack.enter_context(patch.object(setup_local.subprocess, "run",
@@ -68,6 +90,12 @@ class ErgoSetup(unittest.TestCase):
                 self.assertEqual(cfg["tokenizer"], str(old_tokenizer))
                 check_export.assert_called_once_with(model, old_tokenizer)
                 write.assert_not_called()
+            if assets:
+                self.assertEqual(cfg["tokenizer"], str(exported))
+                self.assertEqual(maya.flag_value(cfg["args"], "--rht-basis"), str(basis))
+                check_export.assert_called_once_with(model, exported)
+                write.assert_not_called()
+                self.assertEqual(prompt.call_count, 2 if assets == "browse" else 0)
             return cfg if return_profile else cfg["args"]
 
     def test_setup_fills_in_defaults_for_new_and_legacy_profiles(self):
@@ -83,11 +111,12 @@ class ErgoSetup(unittest.TestCase):
                     self.assertEqual(maya.flag_value(args, flag), expected)
 
     def test_reconfiguration_preserves_explicit_prefill_batch(self):
-        for value in ("1", "8", "16"):
-            with self.subTest(value=value):
-                args = self.configure(["--prefill-batch", value])
-                self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "96")
-                self.assertEqual(maya.flag_value(args, "--prefill-batch"), value)
+        for compact in (False, True):
+            for value in ("1", "8", "16", "32", "256", "512"):
+                with self.subTest(compact=compact, value=value):
+                    args = self.configure(["--prefill-batch", value], compact=compact)
+                    self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "96")
+                    self.assertEqual(maya.flag_value(args, "--prefill-batch"), value)
 
     def test_reconfiguration_preserves_explicit_reference_modes(self):
         old = ["--prefill-attention", "reference", "--prefill-pipeline", "1", "--prefill-experts", "reference"]
@@ -109,8 +138,9 @@ class ErgoSetup(unittest.TestCase):
         self.assertEqual(self.configure([], old_env={key:"0"}, env=(f"{key}=16384",),
                                         return_profile=True)["env"][key], "16384")
 
-    def test_compact_starts_with_model_specific_expert_learning(self):
+    def test_new_compact_uses_batch_256_and_model_specific_expert_learning(self):
         cfg = self.configure(compact=True, return_profile=True)
+        self.assertEqual(maya.flag_value(cfg["args"], "--prefill-batch"), "256")
         self.assertEqual(Path(maya.flag_value(cfg["args"], "--expert-profile-save")).name, "ergo-expert-hot.txt")
         self.assertEqual(maya.flag_value(cfg["args"], "--expert-cache-slots"), "96")
         self.assertEqual(cfg["env"]["MAYA_ERGO_TG_KV_SPLIT_MIN"], "8192")
@@ -140,6 +170,16 @@ class ErgoSetup(unittest.TestCase):
         self.assertEqual(maya.flag_value(args, "--prefill-experts"), "grouped")
         self.assertEqual(maya.flag_value(args, "--prefill-pipeline"), "2")
         self.assertEqual(Path(maya.flag_value(args, "--expert-profile-save")).name, "ergo-expert-hot.txt")
+
+    def test_new_magnitude_setup_has_the_same_prefill_defaults(self):
+        for assets in ("colocated", "browse"):
+            with self.subTest(assets=assets):
+                args = self.configure(assets=assets)
+                for flag, value in (("--prefill-batch", "32"), ("--prefill-attention", "batched"),
+                                    ("--prefill-experts", "grouped"), ("--prefill-mxfp8", "grouped"),
+                                    ("--prefill-pipeline", "2"), ("--expert-cache-slots", "96")):
+                    self.assertEqual(maya.flag_value(args, flag), value)
+                self.assertEqual(Path(maya.flag_value(args, "--expert-profile-save")).name, "ergo-expert-hot.txt")
 
     def test_magnitude_reconfiguration_preserves_explicit_options(self):
         args = self.configure(["--rht-basis", "basis.txt", "--expert-profile", "frozen.profile",

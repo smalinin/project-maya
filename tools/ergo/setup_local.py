@@ -69,6 +69,78 @@ def link(api, models, chosen):
             "drafter": folder/drafter.name if drafter else None}
 
 
+def local_asset(api, yes, source, question, candidates, validate, hint):
+    """Find a colocated sidecar or ask for an existing file without copying it."""
+    found = {}
+    for path in candidates:
+        try:
+            asset = validate(path)
+            found[asset.resolve()] = asset
+        except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error):
+            continue
+    paths = list(found.values())
+    if len(paths) == 1:
+        return paths[0]
+    if yes:
+        api.fail(f"{question}: {'more than one candidate' if paths else 'no compatible file found'}", hint)
+    if paths:
+        rows = [(path.name, None, str(path)) for path in paths]
+        rows.append(("Browse files...", None, hint))
+        pick = api.choose(question, [f"Directory: {source}"], rows, len(paths), False)
+        if pick < len(paths):
+            return paths[pick]
+    answer = ""
+    while True:
+        answer = api.S.ask_text(question, answer, file_root=source)
+        if not answer:
+            api.fail(f"{question}: no file selected", hint)
+        try:
+            path = (source/Path(answer).expanduser()).absolute()
+            return validate(path)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error) as error:
+            api.warn(str(error))
+            if api.S.UI is not None and hasattr(api.S.UI, "retry_text"):
+                api.S.UI.retry_text(question)
+
+
+def rht_assets(api, yes, model, metadata, basis, tokenizer):
+    source = model.resolve().parent
+    roots = list(dict.fromkeys((model.parent, source)))
+    if basis is None:
+        def validate_basis(path):
+            with path.open("rb") as f:
+                header = f.readline(128).split()
+            seed = str(metadata.get("magnitude.input_basis.seed")).encode("ascii")
+            if header != [b"MAYA-ERGO-RHT256", b"1", seed]:
+                raise ValueError(f"{path}: invalid or mismatched Ergo RHT256 header")
+            return path
+
+        basis = local_asset(api, yes, source, "Ergo RHT256 basis file",
+                            (p for root in roots for p in sorted(root.glob("*.rht256"))), validate_basis,
+                            "put the .rht256 sidecar for these exact weights next to the first GGUF")
+
+    if tokenizer:
+        tokenizer = Path(tokenizer)
+        check_export(model, tokenizer)
+    elif metadata.get("tokenizer.ggml.model") != "llama" or "tokenizer.ggml.scores" not in metadata:
+        def validate_tokenizer(path):
+            if path.name == "ergo_spm.json" and path.is_file():
+                directory = path.parent
+            elif path.is_dir():
+                directory = path
+            else:
+                raise ValueError(f"{path}: select the exported ergo_spm.json")
+            check_export(model, directory)
+            return directory
+
+        tokenizer = local_asset(api, yes, source, "Exported Ergo tokenizer (ergo_spm.json)",
+                                (d/"ergo_spm.json" for root in roots
+                                 for d in (root, root/"maya-ergo-tokenizer", root/"tokenizer")),
+                                validate_tokenizer,
+                                "put a compatible SPM export under tokenizer/ next to the first GGUF")
+    return basis, tokenizer
+
+
 def setup(api, a, prev):
     if getattr(a,"backend",None) in ("hip","metal"):
         api.fail("the Ergo runtime requires NVIDIA CUDA")
@@ -136,12 +208,19 @@ def setup(api, a, prev):
                                 "--draft-max","--draft-min-confidence","--expert-profile","--expert-profile-save",
                                 "--expert-cache-slots","--prefill-expert-cache-slots","--prefill-attention","--prefill-pipeline",
                                 "--prefill-experts","--prefill-mxfp8","--rht-basis","--expert-residency"))
-    metadata = {}
+    basis = api.flag_value(command,"--rht-basis")
+    tokenizer = None
     try:
         metadata = GGUFFile(model).metadata
-    except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error):
-        pass  # Let the runtime's memory preflight diagnose a malformed GGUF.
-    if (api.flag_value(command,"--rht-basis") or isinstance(metadata.get("ergo.expert_count"),list)) and not (
+        if metadata.get("magnitude.input_basis.kind") == "rht256" or basis:
+            basis, tokenizer = rht_assets(api, a.yes, model, metadata, basis, old.get("tokenizer"))
+            api.set_arg(command, "--rht-basis", str(basis))
+    except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error) as error:
+        api.fail(str(error))
+    compact = isinstance(metadata.get("ergo.expert_count"), list)
+    if compact and not old:
+        api.set_arg(command, "--prefill-batch", "256")
+    if (basis or compact) and not (
             api.flag_value(command,"--expert-profile") or api.flag_value(command,"--expert-profile-save")):
         command += ["--expert-profile-save",str(folder/"ergo-expert-hot.txt")]
     if active_draft:
@@ -156,15 +235,14 @@ def setup(api, a, prev):
     except (TypeError, ValueError):
         batch = 0  # Let --plan report an invalid explicit batch size.
     if batch > 1:
-        if api.flag_value(command,"--prefill-attention") is None:
-            if metadata.get("ergo.attention.key_length") == 128:
-                command += ["--prefill-attention","batched"]
+        if api.flag_value(command,"--prefill-attention") is None and metadata.get("ergo.attention.key_length") == 128:
+            command += ["--prefill-attention","batched"]
         if (len(ids) > 1 and not active_draft
                 and api.flag_value(command,"--prefill-pipeline") is None):
             command += ["--prefill-pipeline","2"]
         if api.flag_value(command,"--prefill-experts") is None:
             command += ["--prefill-experts","grouped"]
-        if api.flag_value(command,"--rht-basis") and api.flag_value(command,"--prefill-mxfp8") is None:
+        if basis and api.flag_value(command,"--prefill-mxfp8") is None:
             command += ["--prefill-mxfp8","grouped"]
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(map(str,ids)))
     result = subprocess.run([str(exe),*command,"--plan"],env=env,capture_output=True,text=True)
@@ -176,17 +254,12 @@ def setup(api, a, prev):
     # Keep optional TG calibration for startup, where stale traces fall back safely.
     api.keep_args(args,command,("--tg-split-profile",))
     api.step(6,"the tokenizer and chat template")
-    tokenizer = folder/"maya-ergo-tokenizer"
-    try:
-        if api.flag_value(command,"--rht-basis") and old.get("tokenizer"):
-            # Magnitude GGUF does not embed SPM scores. Keep the compatible
-            # export from the previous profile instead of recreating it.
-            tokenizer = Path(old["tokenizer"])
-            check_export(model,tokenizer)
-        else:
+    if tokenizer is None:
+        tokenizer = folder/"maya-ergo-tokenizer"
+        try:
             write(model,tokenizer)
-    except (ValueError, KeyError, OSError) as exc:
-        api.fail(str(exc))
+        except (ValueError, KeyError, OSError) as exc:
+            api.fail(str(exc))
     api.step(7,"DSpark with serial verification" if active_draft else "text generation without a drafter")
     api.step(8,"the configuration and the start script")
     cfg_path = api.ROOT/f"maya-{folder.name.lower()}.json"

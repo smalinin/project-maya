@@ -171,7 +171,9 @@ struct Session {
             if (i == n || count > 1 || (i-1-int(reuse))%8 == 0) {
                 const double t = elapsed(start);
                 std::cout << "PP " << i << ' ' << n << ' ' << t << ' '
-                          << 1000.*double(i-int(reuse))/std::max(t,.001) << ' ' << reuse << std::endl;
+                          << 1000.*double(i-int(reuse))/std::max(t,.001) << ' ' << reuse;
+                prefill_stats(std::cout,model.stats(),start_pp,pairs);
+                std::cout << std::endl;
             }
         }
         if (history.size() < r.tokens.size()) history.clear(); // cancelled before final logits
@@ -266,7 +268,7 @@ struct Session {
                 }
                 if (ended) break;
                 // A batch can cross a monitor interval without ending exactly on it.
-                report(before,start_pp,before_gpu,start_pp_gpu,produced,elapsed(begin),accepted,offered,attempts,batches);
+                report(before,start_pp,before_gpu,start_pp_gpu,produced,elapsed(begin),accepted,offered,attempts,batches,pairs);
                 continue;
             }
             const bool match = next < pending.size() && tok == pending[next].token;
@@ -283,11 +285,11 @@ struct Session {
             model.step(tok,int(history.size()),logits,trace);
             history.push_back(tok);
             if (produced == 1 || produced%16 == 0)
-                report(before,start_pp,before_gpu,start_pp_gpu,produced,elapsed(begin),accepted,offered,attempts,batches);
+                report(before,start_pp,before_gpu,start_pp_gpu,produced,elapsed(begin),accepted,offered,attempts,batches,pairs);
         }
         const double tg = elapsed(begin);
         auto now = model.stats();
-        report(before,start_pp,before_gpu,start_pp_gpu,produced,tg,accepted,offered,attempts,batches);
+        report(before,start_pp,before_gpu,start_pp_gpu,produced,tg,accepted,offered,attempts,batches,pairs);
         if (logits_out && !cancel.load()) {
             logits_out->write(reinterpret_cast<const char*>(logits.data()),
                               std::streamsize(logits.size() * sizeof(float)));
@@ -325,26 +327,34 @@ struct Session {
         }
     }
 
+    static void prefill_stats(std::ostream& out, ExpertStats after, ExpertStats start, int pairs) {
+        const auto gpu = after.hit-start.hit, staged = after.staged-start.staged;
+        out << " pp_gpu=" << gpu << " pp_staged=" << staged
+            << " pp_uploads=" << after.uploads-start.uploads
+            << " pp_expert_mib=" << double(after.bytes-start.bytes)/MiB
+            << " pp_cache_hits=" << after.pp_cache_hits-start.pp_cache_hits
+            << " pp_mxfp8_batches=" << after.pp_mxfp8_batches-start.pp_mxfp8_batches
+            << " pp_quant_batches=" << after.pp_quant_batches-start.pp_quant_batches
+            << " pp_pipeline_pairs=" << pairs
+            << " pp_group_calls=" << after.pp_group_calls-start.pp_group_calls
+            << " pp_group_rows=" << after.pp_group_rows-start.pp_group_rows;
+    }
+
     void report(ExpertStats before,ExpertStats start_pp,std::span<const ExpertStats> before_gpu,
                 std::span<const ExpertStats> start_pp_gpu,int produced,double tg,int accepted,int offered,
-                int attempts,int batches) const {
+                int attempts,int batches,int pairs) const {
         const auto s = model.stats();
         const auto gpu = s.hit-before.hit, staged = s.staged-before.staged, total = gpu+staged;
         const auto cache = s.cache_hits-before.cache_hits;
         std::cout << "STAT tok_s=" << 1000.*produced/std::max(tg,.001)
+                  << " ms_tok=" << (produced ? tg/produced : 0.)
                   << " vram_hit=" << (total ? double(gpu)/double(total) : 0.)
                   << " staged=" << double(staged)/std::max(produced,1)
                   << " gpu=" << double(gpu)/std::max(produced,1)
                   << " expert_stage_mib=" << double(s.bytes-before.bytes)/MiB
                   << " expert_uploads=" << s.uploads-before.uploads
-                  << " expert_static_hits=" << gpu-cache << " expert_cache_hits=" << cache
-                  << " pp_staged=" << before.staged-start_pp.staged << " pp_uploads=" << before.uploads-start_pp.uploads
-                  << " pp_expert_mib=" << double(before.bytes-start_pp.bytes)/MiB
-                  << " pp_cache_hits=" << before.pp_cache_hits-start_pp.pp_cache_hits
-                  << " pp_mxfp8_batches=" << before.pp_mxfp8_batches-start_pp.pp_mxfp8_batches
-                  << " pp_quant_batches=" << before.pp_quant_batches-start_pp.pp_quant_batches
-                  << " pp_group_calls=" << before.pp_group_calls-start_pp.pp_group_calls
-                  << " pp_group_rows=" << before.pp_group_rows-start_pp.pp_group_rows;
+                  << " expert_static_hits=" << gpu-cache << " expert_cache_hits=" << cache;
+        prefill_stats(std::cout,before,start_pp,pairs);
         if (draft_max)
             std::cout << " ds_attempts=" << attempts << " ds_accepted=" << accepted << " ds_offered=" << offered;
         if (batch_verify) std::cout << " ds_batches=" << batches;
@@ -408,7 +418,8 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
     std::cout << "INFO engine_kind=ergo kv=f16 drafting=" << (draft ? "dspark" : "off")
               << " dspark=" << int(draft != nullptr) << " experts=" << p.experts
               << " routed_experts=" << p.routed_experts
-              << " attention_mode=swa+full expert_staged_mib=" << placement.cold/MiB
+              << " mxfp8=" << int(p.uses_mxfp8) << " rht256=" << int(p.uses_rht256)
+              << " attention_mode=swa+full expert_staged_mib=" << double(placement.cold)/MiB
               << " prefill_batch=" << prefill_batch
               << " expert_profile=" << (profile && profile->loaded() ? "loaded" : "off")
               << " expert_learning=" << int(profile && profile->learning())

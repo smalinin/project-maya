@@ -77,6 +77,27 @@ class Boxes(unittest.TestCase):
         self.assertIn("live · 19,456 routed experts", D.tiers_sub(METRICS).plain)
         self.assertIn("while it writes", text(D.tiers({"engine": {}}, 56)))    # (the mock engine: no tiers)
 
+    def test_ergo_shows_resident_prefill_and_decode_and_the_loaded_drafter(self):
+        m = {**METRICS,
+             "engine": {"engine_kind": "ergo", "experts": 16128, "vram_slots": 13250, "prefill_slots": 16,
+                        "decode_slots": 368, "expert_learning": 1, "expert_profile": "loaded",
+                        "drafter_name": "Ergo-dspark-Q4_K_M.gguf", "drafter_gpu": 5, "dspark": 1,
+                        "prefill_pipeline": 1, "max_context": 128000},
+             "tiers": {"now": {"gpu": 480, "staged": 24, "draft_acc": 27, "draft_off": 45, "time": time.time(),
+                               "expert_stage_mib": 1024, "ds_attempts": 30, "ds_batches": 28},
+                       "prefill": {"pp_gpu": 850, "pp_staged": 150, "pp_mxfp8_batches": 96, "pp_pipeline_pairs": 0,
+                                   "pp_group_rows": 1250, "pp_group_calls": 412, "pp_expert_mib": 2048}}}
+        out = text(D.tiers(m, 55), 55)
+        for expected in ("13,250 experts", "2,878 experts", "Loaded + learning", "85.0%", "Grouped rows / calls",
+                         "2.00 GiB", "1.00 GiB", "MXFP8 batches", "ipeline pairs", "DSpark calls"):
+            self.assertIn(expected, out)
+        self.assertNotIn("SSD only", out)
+        self.assertNotIn("On the CPU", out)
+        out = text(D.speed(m, 55), 80)
+        for expected in ("Ergo-dspark-Q4_K_M.gguf", "GPU 5", "27 / 45"):
+            self.assertIn(expected, out)
+        self.assertIn("ready", D.tiers_sub({**m, "live": {"state": "idle"}, "tiers": None}).plain)
+
     def test_hy4_its_cpu_lane_and_ngram_row(self):   # (maya-hy4: VRAM or the CPU lane from RAM, the n-gram table's read)
         now = {"tok_s": 9.1, "ms_tok": 110.0, "vram_hit": 0.31, "cpu": 5.52, "engram_ms": 0.42, "time": time.time()}
         m = {"engine": {"engine_kind": "hy4", "experts": "6144", "vram_slots": "1900"},   # (its INFO line: text)

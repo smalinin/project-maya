@@ -1855,7 +1855,7 @@ struct Model::Impl {
             out_stream << "VRAM dev=" << d.id << " pci=" << pci << " total=" << total << " free=" << free
                        << " weights=" << l.fixed << " pool=" << l.resident+l.expert_cache << " kv=" << l.kv
                        << " drafter=" << (draft && i+1 == dev.size() ? draft->bytes : 0)
-                       << " batch=" << l.batch
+                       << " batch=" << l.batch << " prompt=" << l.batch
                        << " expert_cache=" << l.expert_cache << " cache_slots=" << l.cache_slots
                        << " prefill_slots=" << d.prefill_slots << " decode_slots=" << l.cache_slots-d.prefill_slots
                        << " act=" << d.allocated-l.fixed-l.resident-l.expert_cache-l.kv-(draft && i+1 == dev.size() ? draft->bytes : 0)
