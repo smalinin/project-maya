@@ -404,6 +404,7 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
     const auto& placement = model.placement();
     std::cout << "INFO engine_kind=ergo kv=f16 drafting=" << (draft ? "dspark" : "off")
               << " dspark=" << int(draft != nullptr) << " experts=" << p.experts
+              << " routed_experts=" << p.routed_experts
               << " attention_mode=swa+full expert_staged_mib=" << placement.cold/MiB
               << " prefill_batch=" << prefill_batch
               << " expert_profile=" << (profile && profile->loaded() ? "loaded" : "off")

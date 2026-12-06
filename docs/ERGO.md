@@ -26,6 +26,15 @@ build/maya-ergo --gguf /path/to/Ergo-IQ2_S-00001-of-00009.gguf --check
 build/maya-ergo --gguf /path/to/Ergo-IQ2_S-00001-of-00009.gguf --max-context 32768 --plan
 ```
 
+## Ergo 1.0 Compact GGUF
+
+Compact uses one routed expert count per layer in `ergo.expert_count`. The
+runtime validates the router and expert tensor shapes against that count,
+uses it for routing and placement, and keeps support for the original scalar
+metadata. Compact's mixed IQ2_XXS and Q2_K expert weights run directly from
+the GGUF. Setup creates a separate hot expert profile for Compact. Do not
+reuse expert counts or a TG split calibration from a different Ergo GGUF.
+
 ## Magnitude IQ2_XXS GGUF
 
 Magnitude's Ergo GGUF uses the same text graph, but its dense tensors store
@@ -195,8 +204,9 @@ running model or run benchmarks at startup.
 ordinary 128-wide global decode once that layer reaches 8192 tokens.
 Shorter contexts, SWA, prefill and DSpark retain the reference path.
 K/V storage remains F16. The fused kernel keeps the reference softmax
-and value accumulation order, with no extra device workspace. The default
-is off.
+and value accumulation order, with no extra device workspace. Setup enables
+it for 128-wide heads. The standalone engine defaults to off, and a profile
+can explicitly disable it with `MAYA_ERGO_TG_KV_SPLIT_MIN=0`.
 
 ## Hot expert placement
 
@@ -222,8 +232,8 @@ profile can follow its GGUF through a symlink or a different GPU split.
 redistribution on the saved data. They are not actual uploads and do not
 account for the LRU cache or unseen prompts.
 
-Setup configures `--expert-cache-slots 64` by default, reserving up to
-64 LRU slots per GPU for
+Setup configures `--expert-cache-slots 96` by default, reserving up to
+96 LRU slots per GPU for
 cold expert weights during token-by-token generation. It uses part of the
 same expert VRAM budget, so it leaves fewer fixed resident slots and may
 increase prefill traffic. The cache keeps the original GGUF bytes and
@@ -236,7 +246,7 @@ disable the cache. Setup preserves an explicit size on reconfiguration.
 The standalone engine defaults to zero when the flag is omitted.
 
 `--prefill-expert-cache-slots 32` reserves 32 of those slots for batched
-prefill, leaving 32 for decode with a 64-slot pool. It is off by default
+prefill, leaving 64 for decode with a 96-slot pool. It is off by default
 and requires `--prefill-batch` of at least 2. Each GPU ranks its cold
 experts by how often they appeared in its last four completed prompt
 batches. Unselected weights use the usual staging buffer without evicting

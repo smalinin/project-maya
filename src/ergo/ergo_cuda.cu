@@ -1168,7 +1168,7 @@ struct Model::Impl {
                 };
                 z.rht_up = upload_signs(t.up_exps);
                 z.rht_down = upload_signs(t.down_exps);
-                resident_slot[l].assign(size_t(p.experts),-1);
+                resident_slot[l].assign(size_t(t.experts),-1);
                 std::vector<int> owned;
                 if (profile && profile->loaded()) {
                     owned = profile->ranked(l,slots);
@@ -1356,7 +1356,7 @@ struct Model::Impl {
         if (t.router) {
             ck(cudaMemsetAsync(d.sum,0,size_t(n)*sizeof(float),s),"clear routed expert sum");
             d.timeline.mark(TgPhase::routing,s);
-            ck(cudaMemcpyAsync(d.logits_router.data(),d.router,size_t(p.experts)*sizeof(float),cudaMemcpyDeviceToHost,s),
+            ck(cudaMemcpyAsync(d.logits_router.data(),d.router,size_t(t.experts)*sizeof(float),cudaMemcpyDeviceToHost,s),
                "download Ergo routes");
             d.sync();
             route(d,t,z,l,trace,pos);
@@ -1370,12 +1370,13 @@ struct Model::Impl {
         auto& selected = d.selected;
         auto& probabilities = d.probabilities;
         const auto* bias = reinterpret_cast<const float*>(t.bias->data());
-        std::iota(selected.begin(),selected.end(),0);
-        for (int e = 0; e < p.experts; ++e) {
+        const auto end = selected.begin()+t.experts;
+        std::iota(selected.begin(),end,0);
+        for (int e = 0; e < t.experts; ++e) {
             probabilities[e] = sigmoid(router[e]);
             router[e] = probabilities[e] + bias[e];
         }
-        std::partial_sort(selected.begin(), selected.begin()+p.top_k, selected.end(), [&](int a,int b) {
+        std::partial_sort(selected.begin(), selected.begin()+p.top_k, end, [&](int a,int b) {
             return router[a] > router[b] || (router[a] == router[b] && a < b);
         });
         float denom = 1;
@@ -1561,7 +1562,7 @@ struct Model::Impl {
             auto* state=d.batch_state+off;
             if (t.router) {
                 rms<<<1,256,0,s>>>(branch,branch,f32(z.sharedn),n,p.epsilon,nullptr,nullptr,1,false);
-                mv(d,*t.router,z.router,d.batch_x+off,d.batch_router+size_t(j)*p.experts);
+                mv(d,*t.router,z.router,d.batch_x+off,d.batch_router+size_t(j)*t.experts);
             } else {
                 rms<<<1,256,0,s>>>(state,branch,f32(z.fp),n,p.epsilon,state,f32(z.fr),1,false);
             }
@@ -1589,7 +1590,7 @@ struct Model::Impl {
                 }
                 if (batched) layer_qkv<true>(d,l,pos+j,state,d.batch_x+off,trace,pos,d.prefill_q+size_t(j)*qwidth);
                 else layer_prefix<true>(d,l,pos+j,state,d.batch_x+off,d.batch_branch+off,
-                                        t.router ? d.batch_router+size_t(j)*p.experts : nullptr,trace,pos);
+                                        t.router ? d.batch_router+size_t(j)*t.experts : nullptr,trace,pos);
             }
             if (batched) {
                 prefill_attention_grouped(d.prefill_q,z.keys,z.vals,z.batch_keys,z.batch_vals,pos,count,
@@ -1597,7 +1598,7 @@ struct Model::Impl {
                 for (int j = 0; j < count; ++j) {
                     const size_t off=size_t(j)*n;
                     layer_tail(d,l,d.prefill_out+size_t(j)*qwidth,d.batch_state+off,d.batch_x+off,d.batch_branch+off,
-                               t.router ? d.batch_router+size_t(j)*p.experts : nullptr);
+                               t.router ? d.batch_router+size_t(j)*t.experts : nullptr);
                 }
             }
         }
@@ -1608,12 +1609,12 @@ struct Model::Impl {
             auto& order = d.order;
             const auto& selected = d.selected;
             const auto& probabilities = d.probabilities;
-            ck(cudaMemcpyAsync(router_rows.data(),d.batch_router,size_t(count)*p.experts*sizeof(float),
+            ck(cudaMemcpyAsync(router_rows.data(),d.batch_router,size_t(count)*t.experts*sizeof(float),
                                cudaMemcpyDeviceToHost,s),"download Ergo batch routes");
             d.sync();
             const int top = p.top_k, pairs = count*top;
             for (int j = 0; j < count; ++j) {
-                const float denom = select_experts(d,t,router_rows.data()+size_t(j)*p.experts);
+                const float denom = select_experts(d,t,router_rows.data()+size_t(j)*t.experts);
                 if (trace) *trace << "route " << pos+j << ' ' << l;
                 for (int k = 0; k < top; ++k) {
                     const int e = selected[k], at = j*top+k;

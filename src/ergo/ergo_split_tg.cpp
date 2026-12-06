@@ -159,7 +159,7 @@ TgSplitTrace TgSplitTrace::read(const std::filesystem::path& path, const Pack& p
     r.routes.resize(r.steps*n*k);
     for (size_t t=0;t<r.steps;++t) for (size_t l=0;l<n;++l) for (size_t e=0;e<k;++e) {
         auto& id=r.routes[(t*n+l)*k+e];
-        if (!(in >> id) || (p.layers[l].router ? id<0 || id>=p.experts : id!=-1))
+        if (!(in >> id) || (p.layers[l].router ? id<0 || id>=p.layers[l].experts : id!=-1))
             bad("invalid routed expert index");
     }
     if (in >> tag) bad("unexpected data after routes");

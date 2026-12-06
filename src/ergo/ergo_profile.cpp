@@ -70,7 +70,9 @@ ExpertProfile::ExpertProfile(const Pack& p, const std::filesystem::path& in, con
 
 std::vector<int> ExpertProfile::ranked(size_t layer, int slots) const {
     const size_t at = layer*pack_.experts;
-    std::vector<int> ids(size_t(pack_.experts));
+    const int count = pack_.layers.at(layer).experts;
+    if (slots < 0 || slots > count) throw std::logic_error("Ergo resident slots exceed the layer expert count");
+    std::vector<int> ids(static_cast<size_t>(count));
     std::iota(ids.begin(),ids.end(),0);
     if (slots) std::partial_sort(ids.begin(),ids.begin()+slots,ids.end(),[&](int a, int b) {
         return std::tuple(decode_[at+a],prefill_[at+a],-a) > std::tuple(decode_[at+b],prefill_[at+b],-b);
@@ -91,14 +93,18 @@ void ExpertProfile::redistribute(Placement& placement) const {
                 pools[bytes].push_back(l);
         for (const auto& [bytes,layers] : pools) {
             if (layers.size()<2) continue;
-            size_t slots = 0;
-            for (const size_t l : layers) slots += size_t(placement.residents[l]);
-            if (slots==0 || slots==layers.size()*size_t(pack_.experts)) continue;
-            std::vector<Candidate> candidates;
-            candidates.reserve(layers.size()*size_t(pack_.experts));
+            size_t slots = 0, available = 0;
             for (const size_t l : layers) {
-                const auto ids = ranked(l,pack_.experts);
-                for (int j=0; j<pack_.experts; ++j)
+                slots += size_t(placement.residents[l]);
+                available += size_t(pack_.layers[l].experts);
+            }
+            if (slots==0 || slots==available) continue;
+            std::vector<Candidate> candidates;
+            candidates.reserve(available);
+            for (const size_t l : layers) {
+                const int count = pack_.layers[l].experts;
+                const auto ids = ranked(l,count);
+                for (int j=0; j<count; ++j)
                     candidates.push_back({l,l*size_t(pack_.experts)+size_t(ids[j]),j<placement.residents[l]});
                 placement.residents[l] = 0;
             }
@@ -123,10 +129,11 @@ void ExpertProfile::report_redistribution(std::ostream& out, const Placement& pl
         int moved = 0;
         for (size_t l=d.begin; l<d.end; ++l) {
             if (!pack_.layers[l].expert_bytes) continue;
-            const auto ids = ranked(l,pack_.experts);
+            const int count = pack_.layers[l].experts;
+            const auto ids = ranked(l,count);
             const int a = before[l], b = placement.residents[l];
             moved += std::max(0,b-a);
-            for (int j=std::min(a,b); j<pack_.experts; ++j) {
+            for (int j=std::min(a,b); j<count; ++j) {
                 const size_t key = l*size_t(pack_.experts)+size_t(ids[j]);
                 if (j>=a) { tg[0] += decode_[key]; pp[0] += prefill_[key]; }
                 if (j>=b) { tg[1] += decode_[key]; pp[1] += prefill_[key]; }
@@ -179,7 +186,7 @@ void ExpertProfile::report(std::ostream& out, const Placement& placement) const 
         for (size_t layer = 0; layer < pack_.layers.size(); ++layer) {
             const size_t at = layer*pack_.experts;
             const int slots = placement.residents[layer];
-            for (int e = 0; e < pack_.experts; ++e) {
+            for (int e = 0; e < pack_.layers[layer].experts; ++e) {
                 total += v[at+e];
                 if (e < slots) before += v[at+e];
             }

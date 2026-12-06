@@ -131,12 +131,17 @@ def setup(api, a, prev):
         api.fail(f"the Ergo runtime was not built ({exe})")
     api.step(5,"the local GGUF model")
     command = ["--gguf",str(model),"--max-context",str(ctx),
-               "--expert-cache-slots","64","--prefill-batch","32"]
+               "--expert-cache-slots","96","--prefill-batch","32"]
     api.keep_args(args,command,("--reserve-mib","--layer-split","--prefill-batch","--draft-verify",
                                 "--draft-max","--draft-min-confidence","--expert-profile","--expert-profile-save",
                                 "--expert-cache-slots","--prefill-expert-cache-slots","--prefill-attention","--prefill-pipeline",
                                 "--prefill-experts","--prefill-mxfp8","--rht-basis","--expert-residency"))
-    if api.flag_value(command,"--rht-basis") and not (
+    metadata = {}
+    try:
+        metadata = GGUFFile(model).metadata
+    except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error):
+        pass  # Let the runtime's memory preflight diagnose a malformed GGUF.
+    if (api.flag_value(command,"--rht-basis") or isinstance(metadata.get("ergo.expert_count"),list)) and not (
             api.flag_value(command,"--expert-profile") or api.flag_value(command,"--expert-profile-save")):
         command += ["--expert-profile-save",str(folder/"ergo-expert-hot.txt")]
     if active_draft:
@@ -152,11 +157,7 @@ def setup(api, a, prev):
         batch = 0  # Let --plan report an invalid explicit batch size.
     if batch > 1:
         if api.flag_value(command,"--prefill-attention") is None:
-            try:
-                head_dim = GGUFFile(model).metadata.get("ergo.attention.key_length")
-            except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error):
-                head_dim = None  # Let --plan diagnose malformed GGUFs.
-            if head_dim == 128:
+            if metadata.get("ergo.attention.key_length") == 128:
                 command += ["--prefill-attention","batched"]
         if (len(ids) > 1 and not active_draft
                 and api.flag_value(command,"--prefill-pipeline") is None):
@@ -189,11 +190,14 @@ def setup(api, a, prev):
     api.step(7,"DSpark with serial verification" if active_draft else "text generation without a drafter")
     api.step(8,"the configuration and the start script")
     cfg_path = api.ROOT/f"maya-{folder.name.lower()}.json"
+    engine_env = {**(old.get("env") or {}),**api.parse_env(a.env)}
+    if metadata.get("ergo.attention.key_length") == 128:
+        engine_env.setdefault("MAYA_ERGO_TG_KV_SPLIT_MIN","8192")
     out = {"exe":str(exe),"args":command,"cwd":str(api.ROOT),"tokenizer":str(tokenizer),
            "model_name":folder.name.lower(),"backend":"cuda","gpu":ids,"port":a.port or 8080,
            "log":str(cfg_path.with_suffix(".log")), "sampling":{"temperature":1.0,"top_p":.95,"top_k":0},
            "lib_dirs":build.get("lib_dirs") or old.get("lib_dirs") or [],
-           "env":{**(old.get("env") or {}),**api.parse_env(a.env)},
+           "env":engine_env,
            "installer":{"family":"ergo","quant":folder.name,"model_dir":str(folder),"models_dir":str(models),
                         "local_model":model.name,"written":time.strftime("%Y-%m-%d %H:%M")}}
     if drafter:

@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(3) << "Ergo GGUF OK: " << p.paths.size() << " shards, "
                   << p.tensors.size() << " tensors, " << p.layers.size() << " layers ("
                   << std::ranges::count(p.layers, true, &Layer::swa) << " SWA), "
-                  << p.vocab << " tokens, " << double(p.bytes) / GiB << " GiB ("
+                  << p.vocab << " tokens, " << p.routed_experts << " routed experts, " << double(p.bytes) / GiB << " GiB ("
                   << double(p.routed_bytes) / GiB << " GiB routed)"
                   << (p.uses_mxfp8 ? ", Magnitude MXFP8" : "") << (p.uses_rht256 ? " + RHT256" : "") << '\n';
         if (draft)

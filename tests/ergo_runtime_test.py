@@ -10,10 +10,11 @@ import tempfile
 
 
 def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, magnitude=None, basis=None,
-            context=64, both_routed=False):
+            context=64, both_routed=False, compact=None, mixed_q2=False):
     rng = random.Random(871901)
     width, hidden = (256,256) if iq2 or magnitude else (8,12)
-    expert_n, vocab = 4, 8
+    vocab = 8
+    expert_counts = compact if compact is not None else (4,4) if both_routed else (0,4)
     tensor_maps = [{}, {}]
     recipes = []
     rotated = []
@@ -50,8 +51,13 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
             weight(name,shape,shard=shard)
             return
         assert shape[0]%256==0
+        if mixed_q2 and name == "blk.1.ffn_down_exps.weight":
+            # Q2_K uses 16 scale bytes, 64 two-bit codes and two half scales.
+            q2 = (rng.randbytes(80)+struct.pack("<ee",.004,.003) for _ in range(math.prod(shape)//256))
+            tensor_maps[shard][name]=(shape,10,b"".join(q2))
+            return
         # Finite half scales and valid IQ2_S/IQ2_XXS code bytes.
-        kind, payload = (16,64) if basis is not None else (22,80)
+        kind, payload = (16,64) if basis is not None or iq2 == 16 else (22,80)
         data = (struct.pack("<e",rng.uniform(.001,.003))+rng.randbytes(payload) for _ in range(math.prod(shape)//256))
         values=b"".join(data)
         tensor_maps[shard][name]=(shape,kind,values)
@@ -65,7 +71,7 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
     weight("token_embd.weight", [width,vocab])
     weight("output_norm.weight", [width], constant=1)
     weight("output.weight", [width,vocab], constant=constant_output)
-    for layer in range(2):
+    for layer, expert_n in enumerate(expert_counts):
         p = f"blk.{layer}."
         for name in ("attn_norm","post_attention_norm","attn_resid_scale","ffn_norm",
                      "post_ffw_norm","ffn_resid_scale"):
@@ -89,7 +95,7 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
         else:
             weight(p+"attn_qkv.weight",[width,4*head_dim])
         weight(p+"attn_output.weight",[2*head_dim,width])
-        if layer == 0 and not both_routed:
+        if not expert_n:
             weight(p+"ffn_up.weight",[width,hidden])
             weight(p+"ffn_down.weight",[hidden,width])
         else:
@@ -97,7 +103,7 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
             weight(p+"exp_probs_b.bias",[expert_n])
             if iq2:
                 # The same two experts get all rows, including a group larger than the tile.
-                tensor_maps[0][p+"exp_probs_b.bias"]=([expert_n],0,struct.pack("<4f",2.,4.,0.,0.))
+                tensor_maps[0][p+"exp_probs_b.bias"]=([expert_n],0,struct.pack(f"<{expert_n}f",2.,4.,*([0.]*(expert_n-2))))
             expert_weight(p+"ffn_up_exps.weight",[width,hidden,expert_n])
             expert_weight(p+"ffn_down_exps.weight",[hidden,width,expert_n],shard=1)
             weight(p+"ffn_post_exp_norm.weight",[width,expert_n],constant=1)
@@ -134,11 +140,13 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
     def entry(key, type_, payload):
         return text(key)+struct.pack("<I",type_)+payload
 
-    vals = {"block_count":2,"context_length":context,"embedding_length":width,"feed_forward_length":hidden,
+    vals = {"block_count":len(expert_counts),"context_length":context,"embedding_length":width,"feed_forward_length":hidden,
             "attention.head_count":2,"attention.head_count_kv":1,"attention.key_length":head_dim,
-            "attention.value_length":head_dim,"attention.sliding_window":3,"leading_dense_block_count":int(not both_routed),
-            "expert_count":expert_n,"expert_used_count":2,"expert_gating_func":2,
+            "attention.value_length":head_dim,"attention.sliding_window":3,"leading_dense_block_count":int(not expert_counts[0]),
+            "expert_count":max(expert_counts),"expert_used_count":2,"expert_gating_func":2,
             "expert_shared_count":1,"expert_feed_forward_length":hidden,"expert_shared_feed_forward_length":hidden}
+    if compact is not None:
+        del vals["expert_count"], vals["attention.value_length"]
     for i, (part, tensors) in enumerate(zip(parts,tensor_maps)):
         meta = [entry("split."+name,4,struct.pack("<I",x)) for name,x in
                 (("no",i),("count",2),("tensors.count",total))]
@@ -148,7 +156,12 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
             meta += [entry("ergo."+key,6,struct.pack("<f",v)) for key,v in
                      (("attention.layer_norm_rms_epsilon",1e-12),("rope.freq_base",1e6),("expert_weights_scale",2**.5))]
             meta += [entry("ergo.expert_weights_norm",7,b"\x01")]
-            meta += [entry("ergo.attention.sliding_window_pattern",9,struct.pack("<IQ",7,2)+b"\x01\x00")]
+            if compact is not None:
+                stored = (0,4) if bad=="compact-count-size" else (0,1,7) if bad=="compact-topk" else \
+                         (0,4,8) if bad=="compact-shape" else expert_counts
+                meta += [entry("ergo.expert_count",9,struct.pack(f"<IQ{len(stored)}I",4,len(stored),*stored))]
+            meta += [entry("ergo.attention.sliding_window_pattern",9,struct.pack("<IQ",7,len(expert_counts))+
+                           bytes([1]+[0]*(len(expert_counts)-1)))]
             if magnitude=="encoded":
                 val = "unknown" if bad=="magnitude-recipe" else "mxfp8_e4m3_b32_ue8m0_nearest"
                 meta += [entry("ergo.operand_recipe.version",4,struct.pack("<I",1)),
@@ -268,7 +281,7 @@ def reference(weights, ids):
             y.extend((x[i]*c-x[i+1]*s, x[i]*s+x[i+1]*c))
         return y
 
-    memories = [[],[]]
+    memories = [[] for name in weights if name.endswith(".attn_qkv.weight")]
     for pos, token in enumerate(ids):
         x = vec("token_embd.weight")[token*8:(token+1)*8]
         for layer, cache in enumerate(memories):
@@ -292,13 +305,13 @@ def reference(weights, ids):
             def ffn(suffix="", expert=0):
                 return product(p+f"ffn_down{suffix}.weight",
                                [max(0,y)**2 for y in product(p+f"ffn_up{suffix}.weight",f,expert)], expert)
-            if layer == 0:
+            if p+"ffn_up.weight" in weights:
                 branch = ffn()
             else:
                 branch = norm(ffn("_shexp"),vec(p+"ffn_post_shexp_norm.weight"))
                 scores = [1/(1+math.exp(-z)) for z in product(p+"ffn_gate_inp.weight",f)]
                 bias = vec(p+"exp_probs_b.bias")
-                chosen = sorted(range(4),key=lambda j: (-(scores[j]+bias[j]),j))[:2]
+                chosen = sorted(range(len(scores)),key=lambda j: (-(scores[j]+bias[j]),j))[:2]
                 for expert in chosen:
                     a = scores[expert]*2**.5/sum(scores[j] for j in chosen)
                     v = norm(ffn("_exps",expert),vec(p+"ffn_post_exp_norm.weight")[expert*8:(expert+1)*8])
@@ -336,6 +349,18 @@ def main():
         assert r.returncode and "budget does not cover reserve" in r.stderr, r
         r = run("--plan","--gpu-budget-mib","2048","--max-context","65")
         assert r.returncode and "context outside model limit" in r.stderr, r
+        for bad, msg in (("compact-count-size","one integer per layer"),
+                         ("compact-topk","expert_count at layer 1"),
+                         ("compact-shape","blk.2.ffn_gate_inp.weight")):
+            fixture(parts,compact=(0,4,7),bad=bad)
+            r=run("--check")
+            assert r.returncode and msg in r.stderr,r
+        fixture(parts,compact=(0,4,7),iq2=16,mixed_q2=True)
+        r=run("--check")
+        assert r.returncode==0 and "11 routed experts" in r.stdout,r
+        r=run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--layer-split","2,1")
+        assert r.returncode==0 and "non-resident routed weights=0" in r.stdout,r
+        weights=fixture(parts)
         for value in ("0","33"):
             r = run("--check","--prefill-batch",value)
             assert r.returncode and "--prefill-batch" in r.stderr,r
@@ -684,6 +709,41 @@ def main():
                 fused.append(([row for row in rows if row.startswith("T ")],struct.unpack("<8f",bin_logits.read_bytes())))
             assert fused[0][0]==fused[1][0] and len(fused[0][0])==3,fused
             assert fused[0][1]==fused[1][1],fused
+
+            # Compact has unequal router widths and may mix IQ2_XXS with Q2_K.
+            compact_ids="1,2,3,4,5,6,1,2,3"
+            compact_weights=fixture(parts,compact=(0,4,7))
+            compact_args_gpu={**args_gpu,"env":{**args_gpu["env"],"MAYA_ERGO_TG_PROFILE_EVERY":"1"}}
+            compact_trace=Path(work)/"compact-trace.txt"
+            compare=["--serve","--max-context","16","--layer-split","2,1","--logits-out",str(bin_logits)]
+            for batch in ("1","4"):
+                r=run(*compare,"--prefill-batch",batch,"--trace",str(compact_trace),
+                      input=f"GEN 0 {compact_ids}\n",**compact_args_gpu)
+                assert r.returncode==0 and "ERR " not in r.stdout,r
+                expected=reference(compact_weights,list(map(int,compact_ids.split(","))))
+                actual=struct.unpack("<8f",bin_logits.read_bytes())
+                assert max(abs(a-b) for a,b in zip(actual,expected)) < 5e-5,(actual,expected)
+                routes=[line.split() for line in compact_trace.read_text().splitlines() if line.startswith("route ")]
+                assert len(routes)==18 and all(int(e.split(":")[0]) < (4 if row[2]=="1" else 7)
+                                               for row in routes for e in row[3:]),routes
+            fixture(parts,compact=(0,4,7),head_dim=128,iq2=16,mixed_q2=True)
+            learned_compact=Path(work)/"compact-hot.txt"
+            split_compact=Path(work)/"compact-split.txt"
+            r=run(*compare,"--prefill-batch","4","--prefill-experts","grouped","--expert-profile-save",str(learned_compact),
+                  "--tg-split-record",str(split_compact),input=f"GEN 2 {compact_ids}\n",**compact_args_gpu)
+            assert r.returncode==0 and "ERR " not in r.stdout and "routed_experts=11" in r.stdout,r
+            assert all(map(math.isfinite,struct.unpack("<8f",bin_logits.read_bytes()))),r
+            s=run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--layer-split","2,1",
+                  "--expert-profile",str(learned_compact),"--expert-residency","profile","--tg-split-profile",str(split_compact))
+            assert s.returncode==0 and "TG split baseline 2,1" in s.stdout,s
+            f=split_compact.read_text().splitlines()
+            row=f[6].split()
+            assert len(row)==6 and row[:2]==["-1","-1"],row
+            row[2]="4"  # within the maximum but invalid for the first routed layer
+            f[6]=" ".join(row)
+            split_compact.write_text("\n".join(f)+"\n")
+            s=run("--plan","--gpu-budget-mib","2048,2048","--max-context","16","--tg-split-profile",str(split_compact))
+            assert s.returncode and "invalid routed expert index" in s.stderr,s
 
             # A normalized IQ2 fixture with both routed layers on one device.
             # Saturate one layer's saved counts so the planner has a clear,

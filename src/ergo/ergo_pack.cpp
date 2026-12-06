@@ -44,7 +44,7 @@ uint64_t mul(uint64_t a, uint64_t b, const std::string& name) {
 }
 bool matrix_type(int t) {
     switch (t) {
-        case 0: case 1: case 8: case 12: case 13: case 14: case 16: case 18: case 22: case 30:
+        case 0: case 1: case 8: case 10: case 12: case 13: case 14: case 16: case 18: case 22: case 30:
         case magnitude_fp8_type: return true;
         default: return false;
     }
@@ -169,7 +169,8 @@ Pack::Pack(const fs::path& first, const fs::path& basis_path) {
     heads = dim(root, "attention.head_count", 1, 1024);
     kv_heads = dim(root, "attention.head_count_kv", 1, heads);
     head_dim = dim(root, "attention.key_length", 2, 1024);
-    if (head_dim != dim(root, "attention.value_length") || heads % kv_heads != 0)
+    if ((root.get("ergo.attention.value_length") && head_dim != dim(root, "attention.value_length")) ||
+        heads % kv_heads != 0)
         throw std::runtime_error("Ergo requires matching K/V widths and integral GQA groups");
     rope_dim = root.get("ergo.rope.dimension_count") ? dim(root, "rope.dimension_count", 2, head_dim) : head_dim;
     if (rope_dim % 2) throw std::runtime_error("RoPE dimension must be even");
@@ -180,8 +181,35 @@ Pack::Pack(const fs::path& first, const fs::path& basis_path) {
     dense_ff = dim(root, "feed_forward_length");
     expert_ff = dim(root, "expert_feed_forward_length");
     shared_ff = dim(root, "expert_shared_feed_forward_length");
-    experts = dim(root, "expert_count", 1, 4096);
-    top_k = dim(root, "expert_used_count", 1, experts);
+    // A scalar broadcasts for the original Ergo GGUFs. Compact stores an
+    // exact routed expert count per layer, including the leading dense layer.
+    std::vector<int> layer_experts(size_t(n),0);
+    const std::string count_key_name = "ergo.expert_count";
+    if (const auto& values = meta(root,count_key_name); values.type == MT::ARRAY) {
+        if (values.count != uint64_t(n))
+            throw std::runtime_error("ergo.expert_count must have one integer per layer");
+        maya::MetaValue full;
+        root.get_full(count_key_name,full);
+        for (int i = 0; i < n; ++i) {
+            const auto count = unsigned_value(full.items[size_t(i)],count_key_name);
+            if (count > 4096) throw std::runtime_error("unsupported value for ergo.expert_count at layer "+std::to_string(i));
+            if (i >= dense_lead) {
+                layer_experts[size_t(i)] = int(count);
+                experts = std::max(experts,int(count));
+            }
+        }
+    } else {
+        experts = dim(root,"expert_count",1,4096);
+        std::fill(layer_experts.begin()+dense_lead,layer_experts.end(),experts);
+    }
+    top_k = dim(root,"expert_used_count",1,4096);
+    for (int i = dense_lead; i < n; ++i) {
+        const int count = layer_experts[size_t(i)];
+        if (count < top_k)
+            throw std::runtime_error("ergo.expert_used_count exceeds ergo.expert_count at layer "+std::to_string(i));
+        routed_experts += size_t(count);
+    }
+    if (top_k > experts) throw std::runtime_error("unsupported value for ergo.expert_used_count");
     expert_scale = number(root, "expert_weights_scale");
     const auto& norm = meta(root, "ergo.expert_weights_norm");
     if (norm.type != MT::BOOL) throw std::runtime_error("ergo.expert_weights_norm must be a bool");
@@ -209,9 +237,10 @@ Pack::Pack(const fs::path& first, const fs::path& basis_path) {
 
     const uint64_t e = uint64_t(embd), head = uint64_t(head_dim);
     const uint64_t q = uint64_t(heads) * head, kv = uint64_t(kv_heads) * head;
-    const uint64_t n_exp = uint64_t(experts), ff = uint64_t(expert_ff), sh = uint64_t(shared_ff);
+    const uint64_t ff = uint64_t(expert_ff), sh = uint64_t(shared_ff);
     for (int i = 0; i < n; ++i) {
         Layer l;
+        l.experts = layer_experts[size_t(i)];
         const std::string p = "blk." + std::to_string(i) + ".";
         const auto get = [&](std::string_view suffix, std::initializer_list<uint64_t> shape, bool vec = false,
                              std::string_view alternate = {}) {
@@ -244,6 +273,7 @@ Pack::Pack(const fs::path& first, const fs::path& basis_path) {
             l.up = get("ffn_up.weight", {e, uint64_t(dense_ff)});
             l.down = get("ffn_down.weight", {uint64_t(dense_ff), e});
         } else {
+            const uint64_t n_exp = uint64_t(l.experts);
             l.router = get("ffn_gate_inp.weight", {e, n_exp});
             l.bias = get("exp_probs_b.bias", {n_exp}, true);
             const auto routed = [&](std::string role, std::initializer_list<uint64_t> shape) -> const Tensor* {

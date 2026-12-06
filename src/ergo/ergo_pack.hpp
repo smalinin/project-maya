@@ -39,6 +39,7 @@ struct Layer {
     const Tensor *attn_norm{}, *attn_post{}, *attn_resid{}, *qkv{}, *q{}, *k{}, *v{}, *attn_out{};
     const Tensor *q_norm{}, *k_norm{}, *ffn_norm{}, *ffn_post{}, *ffn_resid{};
     const Tensor *up{}, *down{}, *router{}, *bias{}, *exp_norm{}, *up_exps{}, *down_exps{}, *shared_norm{};
+    int experts{}; // actual router width, zero on a dense layer
     bool swa{}, raw_attn_gate{}, raw_ffn_gate{};
     uint64_t fixed_bytes{}, expert_bytes{};
 };
@@ -48,7 +49,8 @@ struct Pack {
     Pack(const Pack&) = delete;
     Pack& operator=(const Pack&) = delete;
     int max_context{}, embd{}, heads{}, kv_heads{}, head_dim{}, rope_dim{}, vocab{}, window{};
-    int experts{}, top_k{}, dense_lead{}, dense_ff{}, expert_ff{}, shared_ff{};
+    int experts{}, top_k{}, dense_lead{}, dense_ff{}, expert_ff{}, shared_ff{}; // experts is the scratch stride
+    size_t routed_experts{};
     float epsilon{}, rope_base{}, expert_scale{};
     bool expert_normalize{}, uses_mxfp8{}, uses_rht256{};
     uint64_t rht_seed{};

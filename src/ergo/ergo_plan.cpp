@@ -23,7 +23,7 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
     for (size_t j = 0; j < n; ++j) {
         weights[j+1] = weights[j] + p.layers[j].fixed_bytes;
         kv[j+1] = kv[j] + p.layer_kv_bytes(j, ctx);
-        experts[j+1] = experts[j] + p.layers[j].expert_bytes * uint64_t(p.experts);
+        experts[j+1] = experts[j] + p.layers[j].expert_bytes * uint64_t(p.layers[j].experts);
         global[j+1] = global[j] + int(!p.layers[j].swa);
         grouped[j+1] = grouped[j] + int(grouped_experts && grouped_experts_supported(p.layers[j]));
     }
@@ -111,7 +111,7 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
             bool added = false;
             for (size_t j = v.begin; j < v.end; ++j) {
                 const auto bytes = p.layers[j].expert_bytes;
-                if (bytes && bytes <= left) {
+                if (pass < p.layers[j].experts && bytes <= left) {
                     left -= bytes;
                     v.resident += bytes;
                     out.cold -= bytes;
