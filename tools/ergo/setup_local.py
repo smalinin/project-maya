@@ -218,7 +218,7 @@ def setup(api, a, prev):
     except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error) as error:
         api.fail(str(error))
     compact = isinstance(metadata.get("ergo.expert_count"), list)
-    if compact and not old:
+    if compact and api.flag_value(args, "--prefill-batch") is None:
         api.set_arg(command, "--prefill-batch", "256")
     if (basis or compact) and not (
             api.flag_value(command,"--expert-profile") or api.flag_value(command,"--expert-profile-save")):
@@ -239,7 +239,7 @@ def setup(api, a, prev):
             command += ["--prefill-attention","batched"]
         if (len(ids) > 1 and not active_draft
                 and api.flag_value(command,"--prefill-pipeline") is None):
-            command += ["--prefill-pipeline","2"]
+            command += ["--prefill-pipeline","8" if compact else "2"]
         if api.flag_value(command,"--prefill-experts") is None:
             command += ["--prefill-experts","grouped"]
         if basis and api.flag_value(command,"--prefill-mxfp8") is None:

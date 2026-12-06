@@ -86,7 +86,7 @@ struct Request {
             }
             else if (key == "prefill_pipeline") {
                 r.pipeline = integer<int>(v);
-                if (*r.pipeline!=1 && *r.pipeline!=2) throw std::runtime_error("prefill_pipeline must be 1 or 2");
+                if (*r.pipeline<1 || *r.pipeline>8) throw std::runtime_error("prefill_pipeline must be in [1,8]");
             }
         }
         if (r.tokens.empty() || r.length < 0 || r.length > context - int(r.tokens.size()))
@@ -110,7 +110,7 @@ struct Session {
     bool batch_verify;
     float min_confidence;
     PrefillAttention attention_default, attention_active;
-    PrefillExperts expert_default;
+    PrefillExperts expert_default, expert_active;
     PrefillMxfp8 mxfp8_default, mxfp8_active;
     std::vector<int> history;
     std::vector<float> logits;
@@ -119,12 +119,17 @@ struct Session {
         const auto r = Request::parse(line,pack.vocab,context);
         model.set_decode_expert_up_reuse(r.reuse_expert_up);
         const int pipeline = r.pipeline.value_or(pipeline_default);
-        if (pipeline==2 && !model.has_prefill_pipeline())
-            throw std::runtime_error("prefill_pipeline=2 needs an active multi-GPU pipeline at launch");
+        if (pipeline>1 && !model.has_prefill_pipeline())
+            throw std::runtime_error("prefill_pipeline overlap needs an active multi-GPU pipeline at launch");
         const auto expert_mode = r.experts.value_or(expert_default);
         if (expert_mode==PrefillExperts::grouped && expert_default==PrefillExperts::reference)
             throw std::runtime_error("grouped prefill experts need workspace reserved at launch");
-        model.set_prefill_experts(expert_mode);
+        if (expert_mode!=expert_active) {
+            // Device-side sigmoid rounding can change the materialized prefix.
+            if (prefill_gpu_router_requested()) history.clear();
+            expert_active=expert_mode;
+            model.set_prefill_experts(expert_mode);
+        }
         const auto mxfp8 = r.mxfp8.value_or(mxfp8_default);
         if (mxfp8==PrefillMxfp8::grouped && mxfp8_default==PrefillMxfp8::reference)
             throw std::runtime_error("grouped prefill MXFP8 needs workspace reserved at launch");
@@ -155,13 +160,13 @@ struct Session {
         model.set_expert_phase(false);
         int pairs = 0;
         for (int i = int(reuse); i < n && !cancel.load();) {
-            const bool pair = pipeline==2 && n-i>=2*prefill_batch;
-            const int count = pair ? 2*prefill_batch : std::min(prefill_batch,n-i);
+            const int chunks=std::min(pipeline,(n-i)/prefill_batch);
+            const int count = chunks>=2 ? chunks*prefill_batch : std::min(prefill_batch,n-i);
             auto result = i+count == n ? std::span(logits) : std::span<float>{};
             const auto next = std::span(r.tokens).subspan(i,count);
-            if (pair) {
-                model.prefill_pair(next,i,result);
-                ++pairs;
+            if (chunks>=2) {
+                model.prefill_wave(next,i,result);
+                pairs+=chunks/2;
             } else if (count > 1) {
                 model.eval_batch(next,i,result,false,trace);
                 model.commit_batch(count);
@@ -180,7 +185,7 @@ struct Session {
         const auto before = model.stats();
         const auto before_gpu = model.stats_by_device();
         const double pp = elapsed(start);
-        if (pipeline==2) std::cout << "PP_PIPELINE pairs=" << pairs << std::endl;
+        if (pipeline>1) std::cout << "PP_PIPELINE pairs=" << pairs << std::endl;
         const auto begin = Clock::now();
         model.set_expert_phase(true);
         const uint64_t seed = r.seed ? *r.seed : (uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
@@ -334,6 +339,12 @@ struct Session {
             << " pp_expert_mib=" << double(after.bytes-start.bytes)/MiB
             << " pp_cache_hits=" << after.pp_cache_hits-start.pp_cache_hits
             << " pp_mxfp8_batches=" << after.pp_mxfp8_batches-start.pp_mxfp8_batches
+            << " pp_route_checked=" << after.pp_route_checked-start.pp_route_checked
+            << " pp_route_id_diffs=" << after.pp_route_id_diffs-start.pp_route_id_diffs
+            << " pp_route_gain_diffs=" << after.pp_route_gain_diffs-start.pp_route_gain_diffs
+            << " pp_swa_batches=" << after.pp_swa_batches-start.pp_swa_batches
+            << " pp_tiled_batches=" << after.pp_tiled_batches-start.pp_tiled_batches
+            << " pp_device_routes=" << after.pp_device_routes-start.pp_device_routes
             << " pp_quant_batches=" << after.pp_quant_batches-start.pp_quant_batches
             << " pp_pipeline_pairs=" << pairs
             << " pp_group_calls=" << after.pp_group_calls-start.pp_group_calls
@@ -367,6 +378,9 @@ struct Session {
                       << " tg_gpu" << i << "_upload_host_ms=" << double(g.stage_host_ns-tg.stage_host_ns)/1.e6
                       << " tg_gpu" << i << "_step_ms=" << double(g.decode_device_ns-tg.decode_device_ns)/1.e6
                       << " tg_gpu" << i << "_kv_split=" << g.tg_kv_split-tg.tg_kv_split
+                      << " tg_gpu" << i << "_kv_tiled=" << g.tg_kv_tiled-tg.tg_kv_tiled
+                      << " tg_gpu" << i << "_graph_layers=" << g.tg_graph_layers-tg.tg_graph_layers
+                      << " tg_gpu" << i << "_shared_ffn_layers=" << g.tg_shared_ffn_layers-tg.tg_shared_ffn_layers
                       << " pp_gpu" << i << "_uploads=" << tg.uploads-pp.uploads
                       << " pp_gpu" << i << "_h2d_mib=" << double(tg.bytes-pp.bytes)/MiB;
             if (const auto samples=g.tg_samples-tg.tg_samples; samples) {
@@ -406,13 +420,13 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
     }
     prefill_batch = std::min(prefill_batch,context);
     Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),
-                profile,cache_slots,prefill_cache_slots,attention,pipeline==2 && !trace.is_open(),experts,mxfp8,
+                profile,cache_slots,prefill_cache_slots,attention,pipeline>1 && !trace.is_open(),experts,mxfp8,
                 profile_residency,!split_record.empty());
-    const int active_pipeline = model.has_prefill_pipeline() ? 2 : 1;
+    const int active_pipeline = model.has_prefill_pipeline() ? pipeline : 1;
     if (pipeline!=active_pipeline)
         std::cout << "NOTE Ergo prefill pipeline needs multiple GPUs and is disabled by DSpark or tracing" << std::endl;
     Session session{p,model,profile,context,trace.is_open() ? &trace : nullptr,logits_out.is_open() ? &logits_out : nullptr,split_record,
-                    draft ? draft_max : 0,prefill_batch,active_pipeline,batch_verify,min_confidence,attention,attention,experts,mxfp8,mxfp8,
+                    draft ? draft_max : 0,prefill_batch,active_pipeline,batch_verify,min_confidence,attention,attention,experts,experts,mxfp8,mxfp8,
                     {},std::vector<float>(size_t(p.vocab))};
     const auto& placement = model.placement();
     std::cout << "INFO engine_kind=ergo kv=f16 drafting=" << (draft ? "dspark" : "off")

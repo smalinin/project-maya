@@ -1578,19 +1578,8 @@ static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
 // mv_kernel for H jobs alike but for their offsets (a 3D matrix's heads: grid y = the head): head h's job is b0 with w,
 // xq, xd and y moved h strides - one launch for every head where mv's take kMaxJobs a launch.  A row's arithmetic is
 // mv_kernel's, line for line: the same bits.
-template <int T, int NC, bool WIDE = false>
-__global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size_t w_st, size_t xq_st, size_t xd_st,
-                                                            size_t y_st, const int* ids) {
-    pdl_wait();
-    pdl_trigger();
-    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
-    load_tab<T>(tab);
-    __syncthreads();
-    MvJob b = b0;
-    b.w += (size_t) (ids ? ids[blockIdx.y] : blockIdx.y) * w_st;
-    b.xq += (size_t) blockIdx.y * xq_st;
-    b.xd += (size_t) blockIdx.y * xd_st;
-    b.y += (size_t) blockIdx.y * y_st;
+template <int T, int NC, bool WIDE>
+__device__ __forceinline__ void mv_head_dot(const MvJob& b, const uint32_t* tab) {
     const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= b.n) return;
     const uint8_t* w = b.w + (size_t) row * b.ld;
@@ -1616,6 +1605,41 @@ __global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
+
+template <int T, int NC, bool WIDE = false>
+__global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size_t w_st, size_t xq_st, size_t xd_st,
+                                                            size_t y_st, const int* ids) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    load_tab<T>(tab);
+    __syncthreads();
+    MvJob b = b0;
+    b.w += (size_t) (ids ? ids[blockIdx.y] : blockIdx.y) * w_st;
+    b.xq += (size_t) blockIdx.y * xq_st;
+    b.xd += (size_t) blockIdx.y * xd_st;
+    b.y += (size_t) blockIdx.y * y_st;
+    mv_head_dot<T,NC,WIDE>(b,tab);
+}
+
+template<int T>
+__global__ void __launch_bounds__(kThreads) mv_expert_tile_kernel(MvJob job, size_t stride,
+                                               const ExpertTile* tiles, const int* tile_count) {
+    if (blockIdx.y >= *tile_count) return;
+    __shared__ uint32_t table[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    load_tab<T>(table);
+    __syncthreads();
+    const ExpertTile tile=tiles[blockIdx.y];
+    job.w+=size_t(tile.expert)*stride;
+    job.xq+=size_t(tile.first)*job.k;
+    job.xd+=size_t(tile.first)*(job.k/32);
+    job.y+=size_t(tile.first)*job.ycs;
+    job.ncol=tile.rows;
+    mv_head_dot<T,8,false>(job,table);
+}
+
+
+
 
 #if !defined(MAYA_USE_HIP)
 // Q8_0 GEMVs with the activations in registers (mv_reg; MAYA_IQ_MV_REG=0: mv_kernel / mv_heads_kernel, as before).
@@ -3281,6 +3305,17 @@ bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t x
 #define MVH_(T) mv_heads_nc<T>(b, H, w_stride, xq_stride, xd_stride, y_stride, s, wide)
     DS4_IQ_SWITCH_MV(b.type, MVH_)
 #undef MVH_
+    return true;
+}
+
+bool mv_expert_tiles(const MvJob& job, size_t weight_stride, const ExpertTile* tiles,
+                     const int* tile_count, int capacity, cudaStream_t stream) {
+    const dim3 grid((job.n+kWarps-1)/kWarps,capacity);
+    switch (job.type) {
+        case kQ2_K: mv_expert_tile_kernel<kQ2_K><<<grid,kThreads,0,stream>>>(job,weight_stride,tiles,tile_count); break;
+        case kIQ2_XXS: mv_expert_tile_kernel<kIQ2_XXS><<<grid,kThreads,0,stream>>>(job,weight_stride,tiles,tile_count); break;
+        default: return false;
+    }
     return true;
 }
 

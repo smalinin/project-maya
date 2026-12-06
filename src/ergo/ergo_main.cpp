@@ -82,8 +82,8 @@ int main(int argc, char** argv) {
                              "  --layer-split <auto|list>         contiguous layer counts\n"
                              "  --prefill-batch <1.." << max_prefill_batch
                           << ">          group expert uploads across prompt tokens (default 1)\n"
-                             "  --prefill-attention <reference|batched>  global attention (default reference)\n"
-                             "  --prefill-pipeline <1|2>         overlap two prompt batches on multiple GPUs (default 1)\n"
+                             "  --prefill-attention <reference|global-batched|batched|tiled>  prompt attention (default reference)\n"
+                             "  --prefill-pipeline <1..8>        overlap prompt microbatches on multiple GPUs (default 1)\n"
                              "  --prefill-experts <reference|grouped>    IQ2_S and IQ2_XXS multi-token experts (default reference)\n"
                              "  --prefill-mxfp8 <reference|grouped>   reuse MXFP8 weights across prompt rows (default reference)\n"
                              "  --rht-basis <file>                verified sign basis for Magnitude RHT256\n"
@@ -157,9 +157,9 @@ int main(int argc, char** argv) {
             throw std::runtime_error("--tg-split-record needs --serve without DSpark or --trace, and its own output file");
         if (prefill_batch < 1 || prefill_batch > max_prefill_batch)
             throw std::runtime_error("--prefill-batch must be in [1,"+std::to_string(max_prefill_batch)+"]");
-        if (pipeline!=1 && pipeline!=2) throw std::runtime_error("--prefill-pipeline must be 1 or 2");
-        if (pipeline==2 && prefill_batch<2)
-            throw std::runtime_error("--prefill-pipeline 2 requires --prefill-batch of at least 2");
+        if (pipeline<1 || pipeline>8) throw std::runtime_error("--prefill-pipeline must be in [1,8]");
+        if (pipeline>1 && prefill_batch<2)
+            throw std::runtime_error("--prefill-pipeline >1 requires --prefill-batch of at least 2");
         if (experts==PrefillExperts::grouped && prefill_batch<2)
             throw std::runtime_error("--prefill-experts grouped requires --prefill-batch of at least 2");
         if (cache_slots > max_expert_cache_slots) throw std::runtime_error("--expert-cache-slots must be in [0,128]");

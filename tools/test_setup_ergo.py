@@ -120,10 +120,12 @@ class ErgoSetup(unittest.TestCase):
 
     def test_reconfiguration_preserves_explicit_reference_modes(self):
         old = ["--prefill-attention", "reference", "--prefill-pipeline", "1", "--prefill-experts", "reference"]
-        args = self.configure(old)
-        for flag, expected in zip(old[::2],old[1::2]):
-            self.assertEqual(args.count(flag), 1)
-            self.assertEqual(maya.flag_value(args, flag), expected)
+        for compact in (False, True):
+            with self.subTest(compact=compact):
+                args = self.configure(old, compact=compact)
+                for flag, expected in zip(old[::2],old[1::2]):
+                    self.assertEqual(args.count(flag), 1)
+                    self.assertEqual(maya.flag_value(args, flag), expected)
 
     def test_batch_one_does_not_get_batched_modes(self):
         args = self.configure(["--prefill-batch", "1"])
@@ -138,12 +140,18 @@ class ErgoSetup(unittest.TestCase):
         self.assertEqual(self.configure([], old_env={key:"0"}, env=(f"{key}=16384",),
                                         return_profile=True)["env"][key], "16384")
 
-    def test_new_compact_uses_batch_256_and_model_specific_expert_learning(self):
-        cfg = self.configure(compact=True, return_profile=True)
-        self.assertEqual(maya.flag_value(cfg["args"], "--prefill-batch"), "256")
-        self.assertEqual(Path(maya.flag_value(cfg["args"], "--expert-profile-save")).name, "ergo-expert-hot.txt")
-        self.assertEqual(maya.flag_value(cfg["args"], "--expert-cache-slots"), "96")
-        self.assertEqual(cfg["env"]["MAYA_ERGO_TG_KV_SPLIT_MIN"], "8192")
+    def test_compact_prefill_defaults_and_expert_learning(self):
+        for old_args in (None, []):
+            with self.subTest(old_args=old_args):
+                cfg = self.configure(old_args, compact=True, return_profile=True)
+                args = cfg["args"]
+                for flag, value in (("--prefill-batch", "256"), ("--prefill-attention", "batched"),
+                                    ("--prefill-pipeline", "8")):
+                    self.assertEqual(args.count(flag), 1)
+                    self.assertEqual(maya.flag_value(args, flag), value)
+                self.assertEqual(Path(maya.flag_value(args, "--expert-profile-save")).name, "ergo-expert-hot.txt")
+                self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "96")
+                self.assertEqual(cfg["env"]["MAYA_ERGO_TG_KV_SPLIT_MIN"], "8192")
 
     def test_attention_default_requires_supported_head_width(self):
         args = self.configure(head_dim=64)

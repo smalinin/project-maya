@@ -29,6 +29,7 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
         global[j+1] = global[j] + int(!p.layers[j].swa);
         grouped[j+1] = grouped[j] + int(grouped_experts && grouped_experts_supported(p.layers[j]));
     }
+    const bool device_routes=grouped_experts && prefill_gpu_router_requested();
     const auto segment = [&](size_t gpu, size_t a, size_t b) {
         DevicePlan v;
         v.begin = a; v.end = b;
@@ -61,12 +62,16 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
                         v.prefill_quant_ffn=std::max(v.prefill_quant_ffn,int(l.up->info->shape[1]));
                 }
             }
+            if (device_routes) {
+                for (size_t l=a;l<b;++l) v.prefill_router |= prefill_gpu_layer(p.layers[l],p.top_k);
+                if (v.prefill_router) v.batch+=prefill_router_workspace(p,batch);
+            }
             const int ffn = std::max(v.prefill_mxfp8_ffn,v.prefill_quant_ffn);
             if (ffn) v.batch += prefill_mxfp8_workspace(p,batch,ffn);
             if (v.prefill_quant_ffn) v.batch += prefill_quant_workspace(p,batch,v.prefill_quant_ffn);
-            if (prefill_attention && global[a]!=global[b])
+            if (prefill_attention)
                 v.batch += sizeof(float)*(2*uint64_t(batch)*p.heads*p.head_dim+
-                                           prefill_attention_scores(batch,p.heads,ctx));
+                                           prefill_attention_scores(batch,p.heads,global[a]!=global[b] ? ctx : std::min(ctx,p.window),p.window));
         }
         return v;
     };

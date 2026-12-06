@@ -21,9 +21,10 @@ static_assert(tg_phase_names.size()==size_t(TgPhase::count));
 
 struct ExpertStats {
     uint64_t hit{}, staged{}, bytes{}, uploads{}, cache_hits{}, pp_cache_hits{};
-    uint64_t pp_mxfp8_batches{}, pp_quant_batches{}, pp_group_calls{}, pp_group_rows{};
+    uint64_t pp_mxfp8_batches{}, pp_quant_batches{}, pp_device_routes{}, pp_swa_batches{}, pp_tiled_batches{}, pp_group_calls{}, pp_group_rows{};
+    uint64_t pp_route_checked{}, pp_route_id_diffs{}, pp_route_gain_diffs{};
     uint64_t stage_host_ns{}, decode_device_ns{}, decode_up_reused{}, gpu_routed_layers{};
-    uint64_t tg_samples{}, tg_kv_split{};
+    uint64_t tg_samples{}, tg_kv_split{}, tg_kv_tiled{}, tg_graph_layers{}, tg_shared_ffn_layers{};
     std::array<double,tg_phase_names.size()> tg_sample_ms{};
 };
 
@@ -46,8 +47,8 @@ public:
                     bool all_logits, std::ostream* trace = nullptr);
     void commit_batch(int prefix);
     bool has_prefill_pipeline() const;
-    // Prefill exactly two full batches, committing KV in layer order on each GPU.
-    void prefill_pair(std::span<const int> tokens, int position, std::span<float> logits);
+    // Prefill a wave of two to eight full batches, committing KV in layer order on each GPU.
+    void prefill_wave(std::span<const int> tokens, int position, std::span<float> logits);
     void set_expert_phase(bool decode);
     void set_prefill_attention(PrefillAttention mode);
     void set_prefill_experts(PrefillExperts mode);

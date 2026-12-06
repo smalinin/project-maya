@@ -385,7 +385,7 @@ def main():
         assert r.returncode and "--prefill-attention" in r.stderr,r
         r = run("--check","--prefill-batch","4","--prefill-attention","batched")
         assert r.returncode and "128-wide heads" in r.stderr,r
-        for value in ("0","3"):
+        for value in ("0","9"):
             r = run("--check","--prefill-batch","4","--prefill-pipeline",value)
             assert r.returncode and "--prefill-pipeline" in r.stderr,r
         r = run("--check","--prefill-pipeline","2")
@@ -740,6 +740,15 @@ def main():
             assert r.returncode==0 and "ERR " not in r.stdout,r
             assert list(struct.iter_unpack("<8f",bin_logits.read_bytes()))==[a],r
 
+            # Causal, partial and wrapped tiles with a nonempty committed prefix.
+            r=run(*modes,"--prefill-batch","32","--prefill-pipeline","8","--logits-out",str(bin_logits),
+                  input="".join(f"WRAP\nGEN 0 {large} prefill_attention={mode}\n"
+                                for mode in ("global-batched","batched","tiled")),**args_gpu)
+            assert r.returncode==0 and "ERR " not in r.stdout,r
+            legacy,window,tile=struct.iter_unpack("<8f",bin_logits.read_bytes())
+            assert legacy==window==a,(legacy,window,a)
+            assert all(math.isclose(x,y,abs_tol=1e-4,rel_tol=1e-4) for x,y in zip(window,tile)),(window,tile)
+
             # With DSpark, both projection paths must feed the same captured
             # layer inputs into the draft ring, not only produce the same target logits.
             draft_fixture(draft,width=256,context_sensitive=True)
@@ -755,16 +764,21 @@ def main():
             assert a==b and all(map(math.isfinite,a)),r
 
             fused=[]
-            for minimum in ("0","1024"):
+            for split, tiled in (("0","0"),("1024","0"),("1024","1024")):
                 r=run(*modes,"--prefill-batch","512","--layer-split","1,1","--logits-out",str(bin_logits),
-                      input=f"GEN 3 {large}\n",env={**args_gpu["env"],"MAYA_ERGO_TG_KV_SPLIT_MIN":minimum})
+                      input=f"GEN 3 {large}\n",env={**args_gpu["env"],"MAYA_ERGO_TG_KV_SPLIT_MIN":split,
+                                                    "MAYA_ERGO_TG_KV_TILE_MIN":tiled})
                 assert r.returncode==0 and "ERR " not in r.stdout,r
                 rows=r.stdout.splitlines()
-                stat=next(row for row in reversed(rows) if row.startswith("STAT "))
-                assert "tg_gpu0_kv_split=0" in stat and f"tg_gpu1_kv_split={3 if minimum=='1024' else 0}" in stat,r
+                stat=dict(field.split("=") for field in next(
+                    row for row in reversed(rows) if row.startswith("STAT ")).split()[1:])
+                assert int(stat["tg_gpu0_kv_split"])==int(stat["tg_gpu0_kv_tiled"])==0,stat
+                assert int(stat["tg_gpu1_kv_split"])==(3 if split=="1024" and tiled=="0" else 0),stat
+                assert int(stat["tg_gpu1_kv_tiled"])==(3 if tiled=="1024" else 0),stat
                 fused.append(([row for row in rows if row.startswith("T ")],struct.unpack("<8f",bin_logits.read_bytes())))
-            assert fused[0][0]==fused[1][0] and len(fused[0][0])==3,fused
+            assert fused[0][0]==fused[1][0]==fused[2][0] and len(fused[0][0])==3,fused
             assert fused[0][1]==fused[1][1],fused
+            assert all(math.isclose(a,b,abs_tol=1e-5,rel_tol=1e-5) for a,b in zip(fused[0][1],fused[2][1])),fused
 
             # Compact has unequal router widths and may mix IQ2_XXS with Q2_K.
             compact_ids="1,2,3,4,5,6,1,2,3"
@@ -826,6 +840,62 @@ def main():
             assert outputs[0][0]==outputs[1][0] and len(outputs[0][0])==3,outputs
             assert all(math.isclose(a,b,abs_tol=1e-5,rel_tol=1e-5) for a,b in zip(outputs[0][1],outputs[1][1])),outputs
             assert profiles[0]==profiles[1],profiles
+
+            # Compare the selected experts saved per layer, as well as output
+            # logits. Small chunks exercise deep waves, leftovers and local KV commits.
+            route_modes=[]
+            for router,depth in (("0",2),("check",4),("1",6),("1",8)):
+                hot=Path(work)/f"prompt-{router}-{depth}.profile"
+                r=run("--serve","--max-context","32","--layer-split","2,1","--prefill-batch","2",
+                      "--prefill-pipeline",str(depth),"--prefill-experts","grouped",
+                      "--expert-profile-save",str(hot),"--logits-out",str(bin_logits),
+                      input=f"GEN 3 {compact_prompt}\n",env={**args_gpu["env"],"MAYA_ERGO_PREFILL_GPU_ROUTER":router})
+                assert r.returncode==0 and "ERR " not in r.stdout,r
+                last=next(line for line in reversed(r.stdout.splitlines()) if line.startswith("STAT "))
+                stat=dict(field.split("=") for field in last.split()[1:])
+                assert int(stat["pp_device_routes"])==22*int(router!="0"),stat
+                if router=="check":
+                    assert int(stat["pp_route_checked"])==22*2*8 and int(stat["pp_route_id_diffs"])==0,stat
+                route_modes.append((hot.read_bytes(),[line for line in r.stdout.splitlines() if line.startswith("T ")],
+                                    struct.unpack("<8f",bin_logits.read_bytes())))
+            # Selecting a different prompt router rebuilds a cached prefix. GPU
+            # prompt routing also works when decode uses the CPU router.
+            r=run("--serve","--max-context","32","--prefill-batch","2","--prefill-experts","grouped",
+                  input=f"GEN 0 {compact_prompt}\nGEN 0 {compact_prompt} prefill_experts=reference\n",
+                  env={**args_gpu["env"],"MAYA_ERGO_PREFILL_GPU_ROUTER":"1","MAYA_ERGO_GPU_ROUTER":"0"})
+            assert r.returncode==0 and "ERR " not in r.stdout,r
+            assert [int(s.split()[8]) for s in r.stdout.splitlines() if s.startswith("DONE ")]==[0,0],r
+            prompt_stats=[dict(f.split("=") for f in s.split()[1:]) for s in r.stdout.splitlines() if s.startswith("STAT ")]
+            assert [int(s["pp_device_routes"]) for s in prompt_stats]==[22,0],r
+            for hot,tokens,logits in route_modes[1:]:
+                assert (hot,tokens)==route_modes[0][:2],route_modes
+                assert all(math.isclose(x,y,abs_tol=1e-5,rel_tol=1e-5)
+                           for x,y in zip(logits,route_modes[0][2])),route_modes
+
+            env={**args_gpu["env"],"MAYA_ERGO_GPU_ROUTER":"1","MAYA_ERGO_PREFILL_PROJECTIONS":"1"}
+            decode_modes=("--serve","--max-context","32","--layer-split","2,1","--prefill-batch","10",
+                          "--prefill-pipeline","2","--prefill-experts","grouped","--logits-out",str(bin_logits))
+            base_vram=0
+            for graph, remote, graphs, remotes in (("1","",6,0),("0","0:2",0,3),("1","0:2",3,3)):
+                r=run(*decode_modes,input=f"GEN 3 {compact_prompt}\n",
+                      env={**env,"MAYA_ERGO_TG_GRAPHS":graph,"MAYA_ERGO_TG_SHARED_FFN":remote})
+                assert r.returncode==0 and "ERR " not in r.stdout,r
+                rows=r.stdout.splitlines()
+                stat=dict(field.split("=") for field in next(
+                    row for row in reversed(rows) if row.startswith("STAT ")).split()[1:])
+                assert sum(int(stat[f"tg_gpu{i}_graph_layers"]) for i in (0,1))==graphs,stat
+                assert int(stat["tg_gpu0_shared_ffn_layers"])==0 and int(stat["tg_gpu1_shared_ffn_layers"])==remotes,stat
+                tokens=[s for s in rows if s.startswith("T ")]
+                assert (tokens,struct.unpack("<8f",bin_logits.read_bytes()))==outputs[1],r
+                vram=dict(field.split("=") for field in next(
+                    row for row in rows if row.startswith("VRAM dev=0 ")).split()[1:])
+                weights=int(vram["weights"])
+                if remote:
+                    assert 0<base_vram<weights,vram
+                else:
+                    base_vram=weights
+            r=run(*decode_modes,input="",env={**env,"MAYA_ERGO_TG_SHARED_FFN":"1:2"})
+            assert r.returncode and "needs fully resident MoE layers on other GPUs" in r.stderr,r
 
             # A normalized IQ2 fixture with both routed layers on one device.
             # Saturate one layer's saved counts so the planner has a clear,

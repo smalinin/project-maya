@@ -176,6 +176,10 @@ bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t x
 /// One activation per output, with matrix indices supplied by a device router.
 bool mv_selected(const MvJob& b, int count, const int* ids, size_t weight_stride,
                  size_t xq_stride, size_t scale_stride, size_t out_stride, cudaStream_t s);
+// A tile covers up to eight adjacent slots in expert-sorted activation buffers.
+struct ExpertTile { int expert, first, rows; };
+bool mv_expert_tiles(const MvJob& job, size_t weight_stride, const ExpertTile* tiles,
+                     const int* tile_count, int capacity, cudaStream_t stream);
 /// (tests) mv_heads's short-row form (MAYA_IQ_MV_RW: rows of at most 16 sub-blocks packed 2 or 4 a warp, the same
 /// bits): 1 / 0 on / off whatever the environment, -1 back to MAYA_IQ_MV_RW (default: on with gfx1100)
 void set_mv_rows(int on);

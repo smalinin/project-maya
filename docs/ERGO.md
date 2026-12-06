@@ -118,8 +118,8 @@ Benchmark it against `--draft-verify serial` and no drafter on your workload.
 
 ## Batched prefill
 
-Setup uses `--prefill-batch 256` for new Compact profiles and 32 for
-other new Ergo profiles. Reconfiguration preserves the configured batch size.
+Setup defaults to `--prefill-batch 256` for Compact profiles and 32 for
+other Ergo profiles. Reconfiguration preserves the configured batch size.
 A run profile can use batches up to 512. Larger batches reserve more VRAM for provisional KV and
 batched projections, which can displace resident experts. Check `--plan`
 for both workspace and non-resident weights. The setting controls prompt
@@ -127,8 +127,9 @@ processing, not the number of draft tokens verified in decode.
 
 For new profiles and missing
 options during reconfiguration, it also sets `--prefill-attention batched`
-on 128-wide heads, `--prefill-experts grouped`, and `--prefill-pipeline 2`
-on multiple GPUs without DSpark. Magnitude profiles also default to
+on 128-wide heads and `--prefill-experts grouped`. On multiple GPUs without
+DSpark, setup selects `--prefill-pipeline 8` for Compact and 2 for other
+Ergo profiles. Magnitude profiles also default to
 `--prefill-mxfp8 grouped`. Setup leaves
 these options off if the batch size is explicitly `1`, and preserves explicit
 choices such as `reference` or pipeline depth `1`. Existing profiles are not
@@ -140,32 +141,38 @@ original route order. A direct invocation of the standalone engine without
 these flags keeps the serial reference defaults. `--plan` reports GPU
 workspace under `batch`.
 
-`--prefill-attention batched` applies to global layers with a head
-dimension of 128. It shares F16 K/V reads across up to four
-queries while retaining the reference per-query reduction order and F32
-arithmetic. SWA, single-token decode and speculative verification keep
-their current paths. `--plan` includes the additional workspace.
+`--prefill-attention batched` shares K/V reads across four global queries and
+launches window attention for up to 16 queries together. SWA reads the committed
+ring and the current batch in chronological order. Both use the reference F32
+reduction order and F16 K/V. `global-batched` selects row-wise SWA with the
+same grouped global attention for comparisons. `tiled` uses batched SWA and,
+from 1024 visible keys on SM80+ with 128-wide heads, a causal WMMA global kernel
+with F32 accumulation and partial softmax merging. Its different arithmetic can
+change logits and generated tokens. `pp_swa_batches` and `pp_tiled_batches`
+count layer invocations.
 
-`--prefill-pipeline 2` optionally overlaps two full batches on a layer
-split spanning multiple GPUs. Each GPU commits its own KV rows before
-starting the next batch. Short prompts, leftovers, and decode keep the
-serial path. No extra VRAM is reserved, but boundaries
-without GPU peer access use one extra pinned host activation buffer each.
-DSpark and tracing disable overlap between GPUs. Learning or loading an
+`--prefill-pipeline N` supports depths 1 through 8. Each wave advances up to N
+full microbatches through consecutive GPU layer partitions, then commits any
+partial tail. Depth 1 is serial. Each GPU commits its local KV before processing
+the next chunk. The same activation buffer per link is reused at every depth.
+Boundaries without peer access transfer through pinned host memory.
+DSpark and tracing disable pipeline overlap. Learning or loading an
 expert profile and using the prefill expert cache are compatible.
 Setup preserves the flag. On an engine launched with the pipeline active,
-native `GEN` can set `prefill_pipeline=1` or `2` without invalidating the
+native `GEN` can set `prefill_pipeline=1..8` without invalidating the
 prefix. `PP_PIPELINE pairs=N` reports the number of overlapped pairs.
 
 `--prefill-experts grouped` shares IQ2_S or IQ2_XXS expert weights across several
 prompt tokens in one projection. It retains the scalar path for single
 routed rows, other quant formats, decode and speculative verification.
+Compact layers with IQ2_XXS up and Q2_K down also use grouped projections.
 This mode requires `--prefill-batch` of at least 2. Affected
 GPUs reserve up to 16 rows of scratch counted in `--plan` (about 0.9 MiB
 per GPU for Ergo IQ2_S at batch 32). RHT256 additionally reserves rotation
 scratch. Expert cache and pipeline policies
 are unchanged. With grouped workspace reserved, native `GEN` may select either mode
-with `prefill_experts=reference|grouped` without rebuilding the prefix.
+with `prefill_experts=reference|grouped`. Changing this setting with the device-side
+router enabled rebuilds the prefix.
 `pp_group_rows` and `pp_group_calls` count grouped work. This setting also
 batches Q8_0 attention projections with Q4_K or Q8_0 feed-forward
 projections, as used in Compact. The plan includes the extra workspace for
@@ -176,8 +183,20 @@ reserved, `prefill_mxfp8=reference|grouped` selects the MXFP8 projection path
 and rebuilds the prefix on a mode change. `pp_mxfp8_batches` counts layers
 and batches processed by that path.
 
+With `--prefill-experts grouped`, `MAYA_ERGO_PREFILL_GPU_ROUTER=1` opts into
+device-side top-8 selection, expert bucketing and tiled up/down projections on
+fully resident Compact MoE layers. Results are summed in the original top-8
+order. Profile learning copies selected IDs asynchronously for the usual
+per-layer commit. Other routed layers keep their CPU dispatch. The planner
+includes scratch for sorted rows and projections. `pp_device_routes` counts
+eligible prompt-layer invocations. The GPU uses the resident router's sigmoid
+rounding, which can differ from the CPU prefill path. Set the same variable to
+`check` to compare ordered expert IDs and gains against the CPU on identical
+scores. `pp_route_checked`, `pp_route_id_diffs` and `pp_route_gain_diffs` give
+the counts. This diagnostic synchronizes each checked layer. The default is off.
+
 With the workspace provisioned at launch, native `GEN` requests can select
-`prefill_attention=reference|batched` at the same placement. A mode change
+`prefill_attention=reference|global-batched|batched|tiled` at the same placement. A mode change
 rebuilds the prompt prefix.
 
 The engine reports cold expert references in `pp_staged`, actual uploads in
@@ -234,6 +253,34 @@ K/V storage remains F16. The fused kernel keeps the reference softmax
 and value accumulation order, with no extra device workspace. Setup enables
 it for 128-wide heads. The standalone engine defaults to off, and a profile
 can explicitly disable it with `MAYA_ERGO_TG_KV_SPLIT_MIN=0`.
+
+Three optional paths target the latency of a single response without DSpark.
+Set them in the profile's `env`. They are off by default.
+
+- `MAYA_ERGO_TG_GRAPHS=1` captures the shared and routed FFN of each fully
+  resident MoE layer that uses the GPU router. Capture is lazy and subsequent
+  tokens replay the graph. Attention and KV writes stay outside the graph.
+  Sampled profiling steps and layers running the remote FFN use eager kernels.
+  If CUDA cannot capture or instantiate the graph, that GPU falls back to
+  eager launches.
+- `MAYA_ERGO_TG_SHARED_FFN=1:31,32,33` runs the shared FFN of layers 31–33
+  on CUDA-visible GPU 1 while the owning GPU computes the routed experts.
+  GPU and layer numbers are zero-based. Only fully resident MoE layers on
+  other GPUs are accepted. Transfers use pinned host buffers, without
+  requiring PCIe peer access. The helper needs an extra copy of those
+  shared weights. The runtime checks free VRAM on startup, and the helper's
+  VRAM report includes those weights. The `--plan` output describes the
+  base model placement without that extra copy.
+- `MAYA_ERGO_TG_KV_TILE_MIN=8192` uses tiled score/softmax/value kernels for
+  ordinary global decode when the layer has at least 8192 KV entries. It
+  takes precedence over `MAYA_ERGO_TG_KV_SPLIT_MIN` when eligible. It uses
+  the same F16 KV and accumulates in F32, but the reduction order changes
+  so results are not bitwise identical. It requires 128-wide heads, at
+  most eight query heads per KV head and a configured context no greater
+  than 131072. SWA, prefill and DSpark keep their existing paths.
+
+`STAT` exposes the layers using these paths as
+`tg_gpuN_graph_layers`, `tg_gpuN_shared_ffn_layers` and `tg_gpuN_kv_tiled`.
 
 ## Monitor
 
