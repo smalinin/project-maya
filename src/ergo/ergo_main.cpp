@@ -15,7 +15,7 @@ namespace ergo {
 int serve(const Pack&, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace, std::string_view logits_out,
           const DraftPack* draft, int draft_max, float min_confidence, int prefill_batch, bool batch_verify,
           ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, int pipeline,
-          PrefillExperts experts, PrefillMxfp8 mxfp8);
+          PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency);
 std::vector<uint64_t> cuda_budgets();
 #endif
 namespace {
@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
         PrefillAttention attention=PrefillAttention::reference;
         PrefillExperts experts=PrefillExperts::reference;
         PrefillMxfp8 mxfp8=PrefillMxfp8::reference;
-        bool batch_verify = false;
+        bool batch_verify = false, profile_residency = false;
         float min_confidence = 0.f;
         std::vector<uint64_t> budgets;
         std::vector<int> split;
@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
                              "  --rht-basis <file>                verified sign basis for Magnitude RHT256\n"
                              "  --expert-profile <file>          preload experts from a saved profile\n"
                              "  --expert-profile-save <file>     resume and save expert counts after each request\n"
+                             "  --expert-residency <balanced|profile>   allocate resident slots across layers (default balanced)\n"
                              "  --expert-cache-slots <0..128>    total dynamic slots per GPU from the existing weight budget\n"
                              "  --prefill-expert-cache-slots N  reserve N of those slots for prefill (default 0)\n"
                              "  --trace <path>                    write per-token diagnostics in serve mode\n"
@@ -111,6 +112,12 @@ int main(int argc, char** argv) {
             else if (a == "--rht-basis") basis = arg();
             else if (a == "--expert-profile") profile_in = arg();
             else if (a == "--expert-profile-save") profile_out = arg();
+            else if (a == "--expert-residency") {
+                const auto mode = arg();
+                if (mode!="balanced" && mode!="profile")
+                    throw std::runtime_error("--expert-residency needs balanced or profile");
+                profile_residency = mode=="profile";
+            }
             else if (a == "--expert-cache-slots") cache_slots = int_option(arg());
             else if (a == "--prefill-expert-cache-slots") prefill_cache_slots = int_option(arg());
             else if (a == "--dspark") drafter = arg();
@@ -151,6 +158,8 @@ int main(int argc, char** argv) {
         Pack p(model,basis);
         if (attention!=PrefillAttention::reference && (prefill_batch<2 || p.head_dim!=prefill_attention_head_dim))
             throw std::runtime_error("batched --prefill-attention needs a prompt batch of at least two and 128-wide heads");
+        if (profile_residency && profile_in.empty() && profile_out.empty())
+            throw std::runtime_error("--expert-residency profile needs --expert-profile or --expert-profile-save");
         auto profile = (profile_in.empty() && profile_out.empty()) ? nullptr :
             std::make_unique<ExpertProfile>(p,profile_in,profile_out);
         const auto draft = drafter.empty() ? nullptr : std::make_unique<DraftPack>(p,drafter);
@@ -160,7 +169,7 @@ int main(int argc, char** argv) {
         if (server) {
 #ifdef MAYA_ERGO_CUDA
             return serve(p,context,reserve,split,trace,logits_out,draft.get(),draft_max,min_confidence,prefill_batch,
-                         batch_verify,profile.get(),cache_slots,prefill_cache_slots,attention,pipeline,experts,mxfp8);
+                         batch_verify,profile.get(),cache_slots,prefill_cache_slots,attention,pipeline,experts,mxfp8,profile_residency);
 #else
             throw std::runtime_error("serve requires the CUDA build of maya-ergo");
 #endif
@@ -169,10 +178,15 @@ int main(int argc, char** argv) {
 #ifdef MAYA_ERGO_CUDA
             if (budgets.empty()) budgets = cuda_budgets();
 #endif
-            const auto fit = place(p,context,budgets_for_draft(budgets,draft.get(),context),reserve,split,
+            auto fit = place(p,context,budgets_for_draft(budgets,draft.get(),context),reserve,split,
                                    std::max(prefill_batch,batch_verify ? draft_max+1 : 1),cache_slots,
                                    attention!=PrefillAttention::reference,experts==PrefillExperts::grouped,
                                    mxfp8==PrefillMxfp8::grouped);
+            std::vector<int> balanced;
+            if (profile_residency && profile->loaded()) {
+                balanced = fit.residents;
+                profile->redistribute(fit);
+            }
             std::cout << std::fixed << std::setprecision(1);
             for (size_t i = 0; i < fit.devices.size(); ++i) {
                 const auto& d = fit.devices[i];
@@ -194,6 +208,7 @@ int main(int argc, char** argv) {
                           << double(draft->reserve_bytes(context))/GiB << " GiB reserved total\n";
             std::cout << "non-resident routed weights=" << double(fit.cold) / GiB << " GiB\n";
             if (profile && profile->loaded()) profile->report(std::cout,fit);
+            if (!balanced.empty()) profile->report_redistribution(std::cout,fit,balanced);
             return 0;
         }
         std::cout << std::fixed << std::setprecision(3) << "Ergo GGUF OK: " << p.paths.size() << " shards, "

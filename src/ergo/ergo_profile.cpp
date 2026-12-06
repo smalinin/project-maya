@@ -4,6 +4,7 @@
 #include <chrono>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <numeric>
 #include <random>
 #include <tuple>
@@ -77,6 +78,65 @@ std::vector<int> ExpertProfile::ranked(size_t layer, int slots) const {
     });
     ids.resize(size_t(slots));
     return ids;
+}
+
+void ExpertProfile::redistribute(Placement& placement) const {
+    if (!loaded_) return;
+    struct Candidate { size_t layer, key; bool was_resident; };
+    for (const auto& device : placement.devices) {
+        // Never trade a large weight for a small one (or vice versa). Each
+        // pool keeps the same bytes and count, even with mixed expert types.
+        std::map<uint64_t,std::vector<size_t>> pools;
+        for (size_t l=device.begin; l<device.end; ++l)
+            if (const auto bytes=pack_.layers[l].expert_bytes; bytes)
+                pools[bytes].push_back(l);
+        for (const auto& [bytes,layers] : pools) {
+            if (layers.size()<2) continue;
+            size_t slots = 0;
+            for (const size_t l : layers) slots += size_t(placement.residents[l]);
+            if (slots==0 || slots==layers.size()*size_t(pack_.experts)) continue;
+            std::vector<Candidate> candidates;
+            candidates.reserve(layers.size()*size_t(pack_.experts));
+            for (const size_t l : layers) {
+                const auto ids = ranked(l,pack_.experts);
+                for (int j=0; j<pack_.experts; ++j)
+                    candidates.push_back({l,l*size_t(pack_.experts)+size_t(ids[j]),j<placement.residents[l]});
+                placement.residents[l] = 0;
+            }
+            const auto prefer = [&](const Candidate& a, const Candidate& b) {
+                const auto score = [&](const Candidate& c) {
+                    return std::tuple(decode_[c.key],prefill_[c.key],c.was_resident);
+                };
+                return score(a)!=score(b) ? score(a)>score(b) : a.key<b.key;
+            };
+            const auto end = candidates.begin()+std::ptrdiff_t(slots);
+            std::partial_sort(candidates.begin(),end,candidates.end(),prefer);
+            for (auto it=candidates.begin(); it!=end; ++it) ++placement.residents[it->layer];
+        }
+    }
+}
+
+void ExpertProfile::report_redistribution(std::ostream& out, const Placement& placement,
+                                         std::span<const int> before) const {
+    for (size_t i=0; i<placement.devices.size(); ++i) {
+        const auto& d = placement.devices[i];
+        long double tg[2]{}, pp[2]{};
+        int moved = 0;
+        for (size_t l=d.begin; l<d.end; ++l) {
+            if (!pack_.layers[l].expert_bytes) continue;
+            const auto ids = ranked(l,pack_.experts);
+            const int a = before[l], b = placement.residents[l];
+            moved += std::max(0,b-a);
+            for (int j=std::min(a,b); j<pack_.experts; ++j) {
+                const size_t key = l*size_t(pack_.experts)+size_t(ids[j]);
+                if (j>=a) { tg[0] += decode_[key]; pp[0] += prefill_[key]; }
+                if (j>=b) { tg[1] += decode_[key]; pp[1] += prefill_[key]; }
+            }
+        }
+        out << "Ergo residency GPU " << i << " moved_slots=" << moved
+            << " decode_nonresident=" << tg[0] << "->" << tg[1]
+            << " prefill_nonresident=" << pp[0] << "->" << pp[1] << '\n';
+    }
 }
 
 void ExpertProfile::observe(size_t layer, std::span<const int> ids, bool decode) {

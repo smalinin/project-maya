@@ -851,13 +851,15 @@ struct Model::Impl {
 
     Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
          int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots,
-         PrefillAttention attention, bool provision_pipeline, PrefillExperts expert_mode, PrefillMxfp8 mx_mode)
+         PrefillAttention attention, bool provision_pipeline, PrefillExperts expert_mode, PrefillMxfp8 mx_mode,
+         bool profile_residency)
         : p(pack), ctx(context), batch(width_batch),
           layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots,
                        attention!=PrefillAttention::reference,expert_mode==PrefillExperts::grouped,mx_mode==PrefillMxfp8::grouped)),
           w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false),
           profile(expert_profile), prefill_attention(attention), prefill_experts(expert_mode), prefill_mxfp8(mx_mode),
           learning(profile && profile->learning()) {
+        if (profile_residency && profile) profile->redistribute(layout);
         const int q = p.heads * p.head_dim, kv = p.kv_heads * p.head_dim;
         const int wide = std::max({p.embd, p.dense_ff, p.expert_ff, p.shared_ff, q});
         if (batch > 1 && learning) batch_routes.resize(w.size()*batch*p.top_k);
@@ -1703,9 +1705,9 @@ struct Model::Impl {
 
 Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
              ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, bool provision_pipeline,
-             PrefillExperts experts, PrefillMxfp8 mxfp8)
+             PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency)
     : impl_(std::make_unique<Impl>(p,ctx,reserve,s,draft,batch,profile,cache_slots,prefill_cache_slots,attention,
-                                  provision_pipeline,experts,mxfp8)) {}
+                                  provision_pipeline,experts,mxfp8,profile_residency)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
 void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {

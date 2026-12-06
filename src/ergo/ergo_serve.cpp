@@ -330,7 +330,7 @@ struct Session {
 int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& split, std::string_view trace_path,
           std::string_view logits_path, const DraftPack* draft, int draft_max, float min_confidence,
           int prefill_batch, bool batch_verify, ExpertProfile* profile, int cache_slots, int prefill_cache_slots,
-          PrefillAttention attention, int pipeline, PrefillExperts experts, PrefillMxfp8 mxfp8) {
+          PrefillAttention attention, int pipeline, PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency) {
     std::ofstream trace, logits_out;
     if (!trace_path.empty()) {
         trace.open(std::string(trace_path));
@@ -342,7 +342,7 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
         if (!logits_out) throw std::runtime_error("cannot open Ergo logits output");
     }
     Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),
-                profile,cache_slots,prefill_cache_slots,attention,pipeline==2 && !trace.is_open(),experts,mxfp8);
+                profile,cache_slots,prefill_cache_slots,attention,pipeline==2 && !trace.is_open(),experts,mxfp8,profile_residency);
     const int active_pipeline = model.has_prefill_pipeline() ? 2 : 1;
     if (pipeline!=active_pipeline)
         std::cout << "NOTE Ergo prefill pipeline needs multiple GPUs and is disabled by DSpark or tracing" << std::endl;
@@ -356,6 +356,7 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
               << " prefill_batch=" << prefill_batch
               << " expert_profile=" << (profile && profile->loaded() ? "loaded" : "off")
               << " expert_learning=" << int(profile && profile->learning())
+              << " expert_residency=" << (profile_residency && profile && profile->loaded() ? "profile" : "balanced")
               << " expert_cache_slots=" << cache_slots << " prefill_cache_slots=" << prefill_cache_slots;
     std::cout << " prefill_attention=" << prefill_attention_name(attention) << " prefill_pipeline=" << active_pipeline
               << " prefill_experts=" << prefill_experts_name(experts) << " prefill_mxfp8=" << prefill_mxfp8_name(mxfp8);

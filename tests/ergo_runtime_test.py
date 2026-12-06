@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 
 
-def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, magnitude=None, basis=None):
+def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, magnitude=None, basis=None,
+            context=64, both_routed=False):
     rng = random.Random(871901)
     width, hidden = (256,256) if iq2 or magnitude else (8,12)
     expert_n, vocab = 4, 8
@@ -88,7 +89,7 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
         else:
             weight(p+"attn_qkv.weight",[width,4*head_dim])
         weight(p+"attn_output.weight",[2*head_dim,width])
-        if layer == 0:
+        if layer == 0 and not both_routed:
             weight(p+"ffn_up.weight",[width,hidden])
             weight(p+"ffn_down.weight",[hidden,width])
         else:
@@ -133,9 +134,9 @@ def fixture(parts, *, bad=None, constant_output=None, head_dim=4, iq2=False, mag
     def entry(key, type_, payload):
         return text(key)+struct.pack("<I",type_)+payload
 
-    vals = {"block_count":2,"context_length":64,"embedding_length":width,"feed_forward_length":hidden,
+    vals = {"block_count":2,"context_length":context,"embedding_length":width,"feed_forward_length":hidden,
             "attention.head_count":2,"attention.head_count_kv":1,"attention.key_length":head_dim,
-            "attention.value_length":head_dim,"attention.sliding_window":3,"leading_dense_block_count":1,
+            "attention.value_length":head_dim,"attention.sliding_window":3,"leading_dense_block_count":int(not both_routed),
             "expert_count":expert_n,"expert_used_count":2,"expert_gating_func":2,
             "expert_shared_count":1,"expert_feed_forward_length":hidden,"expert_shared_feed_forward_length":hidden}
     for i, (part, tensors) in enumerate(zip(parts,tensor_maps)):
@@ -371,6 +372,10 @@ def main():
         assert r.returncode and "invalid header" in r.stderr and invalid.read_text()=="unrelated data\n",r
         r = run("--check","--expert-profile",str(profile))
         assert r.returncode and "not a readable file" in r.stderr,r
+        r = run("--check","--expert-residency","profile")
+        assert r.returncode and "needs --expert-profile" in r.stderr,r
+        r = run("--check","--expert-residency","other")
+        assert r.returncode and "--expert-residency needs balanced or profile" in r.stderr,r
         r = run("--plan","--gpu-budget-mib","2048","--max-context","16","--expert-profile-save",str(profile))
         assert r.returncode==0 and not profile.exists(),r
         draft = Path(work)/"draft.gguf"
@@ -630,6 +635,28 @@ def main():
                   input=f"GEN 2 {ids17}\n",**args_gpu)
             assert d.returncode==0 and "expert_profile=loaded expert_learning=1" in d.stdout,d
             assert list(struct.iter_unpack("<8f",bin_logits.read_bytes()))==out[:1],d
+
+            # A normalized IQ2 fixture with both routed layers on one device.
+            # Saturate one layer's saved counts so the planner has a clear,
+            # deterministic reason to move slots without changing the budget.
+            fixture(parts,head_dim=128,iq2=True,context=4096,both_routed=True)
+            placement_profile=Path(work)/"residency.profile"
+            r=run("--serve","--max-context","16","--expert-profile-save",str(placement_profile),
+                  input=f"GEN 2 {ids}\n",**args_gpu)
+            assert r.returncode==0 and "ERR " not in r.stdout,r
+            data=placement_profile.read_text().split()
+            assert data[2:4]==["2","4"]
+            placement_profile.write_text(" ".join([*data[:12],"1","1","1","1","100","90","80","70"])+"\n")
+            options=("--plan","--gpu-budget-mib","1027","--max-context","512",
+                     "--expert-profile",str(placement_profile),"--expert-residency")
+            balanced=run(*options,"balanced")
+            ranked=run(*options,"profile")
+            assert balanced.returncode==ranked.returncode==0,(balanced,ranked)
+            assert balanced.stdout.splitlines()[0]==ranked.stdout.splitlines()[0],(balanced,ranked)
+            line=next(l for l in ranked.stdout.splitlines() if l.startswith("Ergo residency GPU 0 "))
+            fields=dict(w.split("=") for w in line.split()[4:])
+            before,after=map(float,fields["decode_nonresident"].split("->"))
+            assert int(fields["moved_slots"])>0 and after<before,line
     print("Ergo GGUF check, planner" + (" and two-GPU CUDA serve" if args.gpu else "") + " passed")
 
 

@@ -15,6 +15,9 @@ public:
     bool loaded() const { return loaded_; }
     bool learning() const { return !output_.empty(); }
     std::vector<int> ranked(size_t layer, int slots) const;
+    // Redistribute existing resident bytes only within a GPU and expert size.
+    void redistribute(Placement&) const;
+    void report_redistribution(std::ostream&, const Placement&, std::span<const int> before) const;
     void observe(size_t layer, std::span<const int> ids, bool decode);
     void save();
     void report(std::ostream&, const Placement&) const;

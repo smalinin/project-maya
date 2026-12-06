@@ -124,6 +124,10 @@ class ErgoSetup(unittest.TestCase):
         args = self.configure(["--expert-profile", "frozen.profile"])
         self.assertEqual(maya.flag_value(args, "--prefill-pipeline"), "2")
 
+    def test_explicit_expert_residency_is_preserved(self):
+        args = self.configure(["--expert-profile", "frozen.profile", "--expert-residency", "profile"])
+        self.assertEqual(maya.flag_value(args, "--expert-residency"), "profile")
+
     def test_reconfiguration_preserves_explicit_cache_size(self):
         for value in ("0", "32", "128"):
             with self.subTest(value=value):

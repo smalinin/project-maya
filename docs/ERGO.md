@@ -161,12 +161,17 @@ default. Existing explicit flags survive reconfiguration in setup.
 
 Ranking gives priority to committed decode counts, breaking ties with
 prefill counts and then expert ID. Rejected DSpark target rows do not train
-the profile. The profile only changes which experts occupy the existing
-per-layer slots on the next launch. It does not move weights between cards
-or increase the VRAM budget. A model fingerprint prevents reusing unrelated
-weights and the same profile can follow its GGUF through a symlink or a
-different GPU split. `--plan` reports the predicted hit rate on the data
-in a loaded profile, not a held-out benchmark.
+the profile. By default (`--expert-residency balanced`), a loaded profile
+chooses the experts but does not change the even distribution of slots
+across layers. With `--expert-residency profile`, equally sized expert
+slots on each GPU go to the highest-ranked experts across its layers.
+Without saved counts, placement stays balanced. Neither mode changes
+the device split, cache size, or resident bytes per device.
+A model fingerprint prevents reusing unrelated weights and the same
+profile can follow its GGUF through a symlink or a different GPU split.
+`--plan` reports estimated non-resident references before and after the
+redistribution on the saved data. They are not actual uploads and do not
+account for the LRU cache or unseen prompts.
 
 Setup configures `--expert-cache-slots 64` by default, reserving up to
 64 LRU slots per GPU for

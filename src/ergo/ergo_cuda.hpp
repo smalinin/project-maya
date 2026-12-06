@@ -22,7 +22,8 @@ public:
           const DraftPack* draft = nullptr, int batch = 1, ExpertProfile* profile = nullptr,
           int cache_slots = 0, int prefill_cache_slots = 0,
           PrefillAttention attention = PrefillAttention::reference, bool provision_pipeline = false,
-          PrefillExperts experts = PrefillExperts::reference, PrefillMxfp8 mxfp8 = PrefillMxfp8::reference);
+          PrefillExperts experts = PrefillExperts::reference, PrefillMxfp8 mxfp8 = PrefillMxfp8::reference,
+          bool profile_residency = false);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;

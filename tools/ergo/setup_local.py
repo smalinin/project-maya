@@ -135,7 +135,7 @@ def setup(api, a, prev):
     api.keep_args(args,command,("--reserve-mib","--layer-split","--prefill-batch","--draft-verify",
                                 "--draft-max","--draft-min-confidence","--expert-profile","--expert-profile-save",
                                 "--expert-cache-slots","--prefill-expert-cache-slots","--prefill-attention","--prefill-pipeline",
-                                "--prefill-experts","--prefill-mxfp8","--rht-basis"))
+                                "--prefill-experts","--prefill-mxfp8","--rht-basis","--expert-residency"))
     if api.flag_value(command,"--rht-basis") and not (
             api.flag_value(command,"--expert-profile") or api.flag_value(command,"--expert-profile-save")):
         command += ["--expert-profile-save",str(folder/"ergo-expert-hot.txt")]
