@@ -10557,7 +10557,7 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     #  has them: a kept --vision on without a tower in the pack dropped)
     # (--tp: the config before's for the same GPUs only, else worked out again below from the GPUs chosen now - #436)
     keep = ("--chunk", "--staging", "--cpu-threads", "--reserve-gb", "--resident-cap", "--kv-cache", "--kv-streaming",
-            "--kv-resident", "--dspark", "--dspark-conf", "--vision-gpu", "--parallel", "--suffix-draft") + \
+            "--kv-resident", "--dspark", "--dspark-conf", "--dspark-adaptive", "--vision-gpu", "--parallel", "--suffix-draft") + \
         (() if gguf else (("--tp",) if tp_keepable(old, pc) else ()) + ("--cache-gb",))
     kept = keep_args(old.get("args") or [], args, keep)
     if getattr(a, "parallel", None):   # given now: written, and a later setup keeps it
@@ -10568,7 +10568,7 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         i = args.index("--vision")
         del args[i:i + 2]
     has_draft = "dspark.num_hidden_layers" in (pack / "mm3.txt").read_text(encoding="utf-8")
-    for k in ("--dspark", "--dspark-conf"):
+    for k in ("--dspark", "--dspark-conf", "--dspark-adaptive"):
         if k in args[:-1] and not has_draft:
             i = args.index(k)
             del args[i:i + 2]
@@ -10592,13 +10592,18 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     # it would answer alone - about 1.6x the decode on the 3090 + 8x 5060 Ti it was measured on, but where most experts
     # run on the CPU the drafts' windows cost more than they save (DeepSeek's lesson): off until this PC's speed
     # calibration (tools/calibrate_ds4.py, as DeepSeek's) or the user's choice says it pays (set_up_mm3)
-    if "--dspark" not in args[:-1] and "dspark.num_hidden_layers" in (pack / "mm3.txt").read_text(encoding="utf-8"):
+    if "--dspark" not in args[:-1] and has_draft:
         args += ["--dspark", "off"]
     # prompt lookup (--suffix-draft 3): on for one GPU, where it measured faster on code and tool calls; on several GPUs
     # (with DSpark) it gained ~2% and the greedy answers repeated less often run to run, so there it is the user's
     # choice (a kept --suffix-draft stays)
     if "--suffix-draft" not in args[:-1] and n == 1:
         args += ["--suffix-draft", "3"]
+    # Adaptive DSpark takes effect once drafting is enabled, for single-request serving without suffix lookup.
+    # Preserve the measured single-GPU lookup default and any explicit adaptive choice from the previous config.
+    if has_draft and par <= 1 and flag_value(args, "--suffix-draft") in (None, "0", 0) and \
+            "--dspark-adaptive" not in args[:-1]:
+        args += ["--dspark-adaptive", "on"]
     # pictures, ON by default: the pack's vision tower in the engine (in RAM, on a GPU only during a picture) - a setup
     # again turns them on (a config's --vision off is not kept); --no-vision frees it for experts
     if getattr(a, "no_vision", False):

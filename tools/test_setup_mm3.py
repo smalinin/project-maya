@@ -240,10 +240,30 @@ class Config(unittest.TestCase):
         self.assertEqual((c["sampling"], c["reasoning_effort"]), ({"temperature": 1.0, "top_p": 0.95}, "auto"))
         self.assertEqual(a[a.index("--vision") + 1], "on")                # (pictures on by default)
         self.assertEqual(a[a.index("--dspark") + 1], "off")             # (until this PC's speed calibration)
+        self.assertEqual(maya.flag_value(a, "--dspark-adaptive"), "on")
+        calibrated = maya.CDS.with_dspark(c, "on")["args"]
+        self.assertEqual(maya.flag_value(calibrated, "--dspark"), "on")
+        self.assertEqual(maya.flag_value(calibrated, "--dspark-adaptive"), "on")
         self.assertEqual(a[a.index("--kv-streaming") + 1], "on")
         self.assertEqual(a[a.index("--max-context") + 1], "131072")
         self.assertEqual(c["model_name"], "minimax-m3.1-flash")
         self.assertEqual(maya.config_family(c), "minimax")
+
+    def test_adaptive_dspark_setup_again(self):
+        a = self.write(args(), old={"args": ["--dspark", "on"]})["args"]
+        self.assertEqual(maya.flag_value(a, "--dspark"), "on")
+        self.assertEqual(maya.flag_value(a, "--dspark-adaptive"), "on")
+        old = {"args": ["--dspark", "on", "--dspark-adaptive", "off"]}
+        a = self.write(args(), old=old)["args"]
+        self.assertEqual(a.count("--dspark-adaptive"), 1)
+        self.assertEqual(maya.flag_value(a, "--dspark-adaptive"), "off")
+
+    def test_adaptive_dspark_skips_missing_drafter(self):
+        (self.pack / "mm3.txt").write_text("hidden_size 6144\n")
+        old = {"args": ["--dspark", "on", "--dspark-adaptive", "on"]}
+        a = self.write(args(), old=old)["args"]
+        self.assertNotIn("--dspark", a)
+        self.assertNotIn("--dspark-adaptive", a)
 
     def test_no_vision(self):
         a = self.write(args(no_vision=True))["args"]
@@ -253,11 +273,15 @@ class Config(unittest.TestCase):
         """Prompt lookup (--suffix-draft 3) is written for one GPU; on several GPUs it is the user's choice (not written,
         the engine's default is off), and a --suffix-draft in the config before is kept."""
         self.assertNotIn("--suffix-draft", self.write(args(), gpus=3)["args"])
-        a = self.write(args(), gpus=1)["args"]
+        a = self.write(args(), old={}, gpus=1)["args"]
         self.assertEqual(a[a.index("--suffix-draft") + 1], "3")
+        self.assertNotIn("--dspark-adaptive", a)
         old = {"installer": {"family": "minimax"}, "args": ["--pack", "/p", "--suffix-draft", "3"]}
         a = self.write(args(), old=old, gpus=3)["args"]
         self.assertEqual(a[a.index("--suffix-draft") + 1], "3")
+        self.assertNotIn("--dspark-adaptive", a)
+        a = self.write(args(), old={"args": ["--suffix-draft", "0"]}, gpus=1)["args"]
+        self.assertEqual(maya.flag_value(a, "--dspark-adaptive"), "on")
 
     def test_parallel_written_kept_and_given_back(self):
         """--parallel N is written and kept by a setup again; with N above 1 a new config does not ask for KV streaming
@@ -265,6 +289,7 @@ class Config(unittest.TestCase):
         a = self.write(args(parallel=4))["args"]
         self.assertEqual(a[a.index("--parallel") + 1], "4")
         self.assertNotIn("--kv-streaming", a)
+        self.assertNotIn("--dspark-adaptive", a)
         a = self.write(args())["args"]                                         # (a setup again: kept)
         self.assertEqual((a.count("--parallel"), a[a.index("--parallel") + 1]), (1, "4"))
         self.assertNotIn("--kv-streaming", a)
@@ -273,6 +298,7 @@ class Config(unittest.TestCase):
         a = self.write(args(parallel=1))["args"]
         self.assertEqual(a[a.index("--parallel") + 1], "1")
         self.assertEqual(a[a.index("--kv-streaming") + 1], "on")
+        self.assertEqual(maya.flag_value(a, "--dspark-adaptive"), "on")
         old = {"args": ["--pack", "/old", "--kv-streaming", "on", "--kv-resident", "16384"]}
         a = self.write(args(parallel=4), old)["args"]                         # (a streaming config kept as chosen)
         self.assertEqual((a[a.index("--kv-streaming") + 1], a[a.index("--parallel") + 1]), ("on", "4"))

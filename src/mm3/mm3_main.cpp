@@ -50,6 +50,7 @@
 
 #include "mm3_cands.hpp"
 #include "mm3_cpu.hpp"
+#include "mm3_draft_gate.hpp"
 #include "mm3_env.hpp"
 #include "mm3_kernels.cuh"
 #include "mm3_lane_plan.hpp"
@@ -299,6 +300,7 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_budget") r.think_budget = std::atoll(v.c_str());
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
+        else if (k == "dspark_adaptive") r.draft_adaptive = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "suffix_draft") r.lookup = std::atoi(v.c_str()) != 0;
         else if (k == "lookup_trust") r.trust = std::atoi(v.c_str()) != 0;
@@ -364,7 +366,7 @@ struct Lookup {
 };
 
 int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, float conf_floor, float draft_cost,
-          const std::string& kv_fmt, const std::string& profile_out, int suffix_draft) {
+          const std::string& kv_fmt, const std::string& profile_out, int suffix_draft, bool dspark_adaptive) {
     serve_header(m, spec_on, kv_fmt);
     // (the prompt lookup: one policy over every request of this run)
     std::unique_ptr<Lookup> lk;
@@ -566,6 +568,9 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         ds.min_p = r.min_p;
         ds.top_k = r.top_k > 0 ? std::min(r.top_k, 64) : 64;
         Lookup* L = sampled ? nullptr : lookup_for(r);   // (the prompt lookup: its history the state, then each token)
+        // Keep the existing combined lookup policy unchanged. Compare DSpark against the plain target alone.
+        const bool adapt = spec && L == nullptr && (r.draft_adaptive < 0 ? dspark_adaptive : r.draft_adaptive != 0);
+        mm3::DraftGate gate;
         if (L != nullptr) {
             L->sfx.reset();
             L->sfx.append(state.data(), state.size());
@@ -614,18 +619,20 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             if (in_think) room = std::min<long long>(room, r.think_budget - produced);
             if (in_think && in.wrap.load()) room = 0;
             int klk = 0, match = 0;   // the lookup's proposal (Lookup, above)
-            bool from_lk = false, trusted = false;
+            bool from_lk = false, trusted = false, called_draft = false;
+            const bool try_spec = spec && (!adapt || gate.wants_draft());
             if (L != nullptr && room > 0) {
                 klk = L->sfx.propose((int) std::min<long long>(room, Lookup::kMaxT - 1), L->buf.data());
                 match = L->sfx.last_match();
             }
-            if (spec && klk > 0 && (r.trust < 0 ? trust_on : r.trust != 0) && L->draft_ms > 0.0 &&
+            if (try_spec && klk > 0 && (r.trust < 0 ? trust_on : r.trust != 0) && L->draft_ms > 0.0 &&
                 L->policy.trust(L->t_mtp, klk, match)) {
                 k = L->policy.choose(L->t_mtp, klk, match).t - 1;   // (trusted: verified alone, no draft)
                 drafts.assign(L->buf.begin(), L->buf.begin() + k);
                 from_lk = trusted = true;
-            } else if (spec) {
+            } else if (try_spec) {
                 if (room > 0) {
+                    called_draft = true;
                     const double td = now() * 1e3;
                     if (sampled) {
                         for (float& u : draws) u = (float) std::uniform_real_distribution<double>(0.0, 1.0)(rng);
@@ -672,6 +679,7 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
                 use_c = !full_env && cands_for(r, state, more, cd);
             }
             if (k == 0) {
+                const double t_plain = adapt && called_draft ? now() * 1e3 : t_round;
                 if (!(use_c ? m.forward_cands(&tok, 1, pos, 1, cd, err)
                             : m.forward(&tok, 1, pos, 1, lgw.empty() ? lg.data() : lgw.data(), err))) {
                     fail = err;
@@ -680,6 +688,11 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
                 state.push_back(tok);
                 tok = draw(use_c ? row_dist(0, state)
                                  : dist(lgw.empty() ? lg.data() : lgw.data(), m.vocab(), r, state), rng);
+                if (adapt) {
+                    const double end = now() * 1e3;
+                    gate.plain(end - t_plain, !called_draft);
+                    if (called_draft) gate.draft(end - t_round, 1);
+                }
                 if (L != nullptr) L->policy.observe(false, 1, 0, match, now() * 1e3 - t_round);
                 continue;
             }
@@ -723,6 +736,7 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
                 more = emit(x);
                 state.push_back(x);
             }
+            if (adapt && called_draft) gate.draft(now() * 1e3 - t_round, 1 + (int) (d_acc - acc0));
             if (L != nullptr) {   // (the round's window, its kept drafts and its time; a trusted one's as if drafted)
                 const int acc = (int) (d_acc - acc0);
                 L->policy.observe(from_lk, k + 1, acc, match, now() * 1e3 - t_round + (trusted ? L->draft_ms : 0.0));
@@ -751,6 +765,9 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         }
         stat_line();
         const double t2 = now() * 1e3;
+        if (adapt)
+            std::fprintf(stderr, "maya mm3 serve: DSpark adaptive calls=%d plain=%d pauses=%d plain_ms=%.2f draft_ms_per_token=%.2f\n",
+                         gate.calls(), gate.skipped(), gate.pauses(), gate.plain_ms(), gate.last_cost());
         const auto& se = m.stats();
         const long long look = se.profiled - s_dec.profiled, cpu = se.cpu_experts - s_dec.cpu_experts;
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", produced, r.ids.size(), t1 - t0, t2 - t1,
@@ -1651,6 +1668,7 @@ int usage() {
                  "                [--tp 1|2|4] [--cache-gb X] [--kv-cache F|K,V (bf16 int8 fp8 fp4; default int8)]\n"
                  "                [--kv-rot on|off] [--kv-streaming on|off] [--expert-profile FILE]\n"
                  "                [--score REF [--write-ref OUT]] [--cpu-threads N] [--dspark on|off]\n"
+                 "                [--dspark-adaptive on|off (--serve, single request, without suffix lookup)]\n"
                  "                [--kv-resident N] [--tp-chunk N] [--tp-ffn-rows N] [--dspark-cost X] [--suffix-draft N]\n"
                  "                [--prefill-gemm blas|hipblaslt|auto] [--prefill-tune FILE] [--no-prefill-tune]\n"
                  "                [--calibrate-prefill OUT.json [--ids @prompt]] [--calibrate-decode OUT.json] [--verbose]\n"
@@ -1685,7 +1703,7 @@ int main(int argc, char** argv) {
     mm3::Options o;
     std::string ids_arg, dump, profile_out, batch, eos_arg, images, enc_rgb, enc_size, enc_out, score_path, ref_out, learned;
     std::string calib_out, calib_dec;
-    bool serve_mode = false;
+    bool serve_mode = false, dspark_adaptive = false;
     int kv_stream = -1;   // (--kv-streaming: -1 not given)
     int gen = 0, last = 1, ppl = 0, rows_steps = 0;
     float dspark_conf = 0.7f;   // the drafts' confidence floor: a round verifies the drafts before the first below it
@@ -1791,6 +1809,11 @@ int main(int argc, char** argv) {
         else if (a == "--encode-image") enc_rgb = val();
         else if (a == "--size") enc_size = val();
         else if (a == "--dump-image") enc_out = val();
+        else if (a == "--dspark-adaptive") {
+            const std::string v = val();
+            if (v != "on" && v != "off") return usage();
+            dspark_adaptive = v == "on";
+        }
         else if (a == "--dspark-conf") dspark_conf = (float) std::atof(val().c_str());
         else if (a == "--dspark-cost") dspark_cost = (float) std::atof(val().c_str());
         else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val().c_str()));
@@ -1934,7 +1957,7 @@ int main(int argc, char** argv) {
         const std::string kvf = o.kv_k == o.kv_v ? std::string(mm3::k::kv_name(o.kv_k))
                                                  : std::string(mm3::k::kv_name(o.kv_k)) + "," + mm3::k::kv_name(o.kv_v);
         if (m.seqs() > 1) return serve_multi(m, eos, o.chunk, kvf, profile_out);
-        return serve(m, eos, o.chunk, o.dspark, dspark_conf, dspark_cost, kvf, profile_out, suffix_draft);
+        return serve(m, eos, o.chunk, o.dspark, dspark_conf, dspark_cost, kvf, profile_out, suffix_draft, dspark_adaptive);
     }
     const auto& st = m.stats();
     std::fprintf(stderr, "maya-mm3: loaded in %.1f s, %ld of %ld experts in VRAM, %.1f GB pinned pool\n", st.load_s,
