@@ -4,6 +4,7 @@
 #include "ergo_prefill_experts.hpp"
 #include "ergo_prefill_mxfp8.hpp"
 #include "ergo_profile.hpp"
+#include "ergo_shared_ffn.hpp"
 #include "ergo_split_tg.hpp"
 
 #include <charconv>
@@ -186,9 +187,11 @@ int main(int argc, char** argv) {
                          attention!=PrefillAttention::reference,experts==PrefillExperts::grouped,
                          mxfp8==PrefillMxfp8::grouped);
         };
+        const auto remote=SharedFfnConfig::from_env();
         const auto tuned_plan=[&](const std::vector<int>& cuts) {
             auto candidate=compile_plan(cuts);
             if (profile_residency) profile->redistribute(candidate);
+            remote.validate_routes(p,candidate,prefill_cache_slots,bool(draft));
             return candidate;
         };
         if (server) {
@@ -225,6 +228,7 @@ int main(int argc, char** argv) {
                 balanced = fit.residents;
                 profile->redistribute(fit);
             }
+            remote.validate_routes(p,fit,prefill_cache_slots,bool(draft));
             std::cout << std::fixed << std::setprecision(1);
             for (size_t i = 0; i < fit.devices.size(); ++i) {
                 const auto& d = fit.devices[i];
@@ -236,7 +240,7 @@ int main(int argc, char** argv) {
                           << " expert_group_rows=" << d.prefill_expert_rows
                           << " mxfp8_ffn=" << d.prefill_mxfp8_ffn
                           << " quant_ffn=" << d.prefill_quant_ffn
-                          << " resident=" << mb(d.resident) << " expert_cache=" << mb(d.expert_cache)
+                          << " shared_ffn=" << mb(d.shared_ffn) << " resident=" << mb(d.resident) << " expert_cache=" << mb(d.expert_cache)
                           << " cache_slots=" << d.cache_slots << " prefill_slots=" << pp_slots
                           << " decode_slots=" << d.cache_slots-pp_slots << " budget=" << mb(d.budget) << " MiB\n";
             }

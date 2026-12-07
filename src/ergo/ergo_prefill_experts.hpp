@@ -42,7 +42,18 @@ inline bool prefill_gpu_router_requested() {
 
 inline bool prefill_gpu_layer(const Layer& layer,int top) {
     return grouped_experts_supported(layer) && layer.up_exps->type()==iq2_xxs_type &&
-           !layer.up_exps->rht256 && !layer.down_exps->rht256 && layer.experts<=256 && top==8;
+           layer.experts<=256 && top==8;
+}
+
+inline bool decode_gpu_layer(const Layer& layer,int top,int residents,int decode_slots) {
+    // All selected addresses must survive until both batched projections finish.
+    return prefill_gpu_layer(layer,top) && (residents==layer.experts ||
+           ((layer.up_exps->rht256 || layer.down_exps->rht256) && decode_slots>=top));
+}
+
+inline bool decode_gpu_router_enabled() {
+    const auto* value=std::getenv("MAYA_ERGO_GPU_ROUTER");
+    return !value || std::string_view(value)!="0";
 }
 
 // One up/down pass over the routed rows, with expert-sorted quantized inputs.

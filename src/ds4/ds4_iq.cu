@@ -1606,16 +1606,19 @@ __device__ __forceinline__ void mv_head_dot(const MvJob& b, const uint32_t* tab)
         }
 }
 
-template <int T, int NC, bool WIDE = false>
+template <int T, int NC, bool WIDE = false, typename Index = int>
 __global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size_t w_st, size_t xq_st, size_t xd_st,
-                                                            size_t y_st, const int* ids) {
+                                                            size_t y_st, const Index* ids) {
     pdl_wait();
     pdl_trigger();
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
     load_tab<T>(tab);
     __syncthreads();
     MvJob b = b0;
-    b.w += (size_t) (ids ? ids[blockIdx.y] : blockIdx.y) * w_st;
+    if constexpr (std::is_same_v<Index,int>)
+        b.w += (size_t) (ids ? ids[blockIdx.y] : blockIdx.y) * w_st;
+    else
+        b.w = ids[blockIdx.y]+w_st; // selected pair address plus the up/down projection offset
     b.xq += (size_t) blockIdx.y * xq_st;
     b.xd += (size_t) blockIdx.y * xd_st;
     b.y += (size_t) blockIdx.y * y_st;
@@ -3320,10 +3323,13 @@ bool mv_expert_tiles(const MvJob& job, size_t weight_stride, const ExpertTile* t
 }
 
 bool mv_selected(const MvJob& b, int count, const int* ids, size_t weight_stride,
-                 size_t xq_stride, size_t scale_stride, size_t out_stride, cudaStream_t s) {
-    if (count < 1 || b.n < 1 || b.k < 1 || b.k % 256 || b.ncol != 1 || !ids) return false;
+                 size_t xq_stride, size_t scale_stride, size_t out_stride, cudaStream_t s, const uint8_t* const* pairs) {
+    if (count < 1 || b.n < 1 || b.k < 1 || b.k % 256 || b.ncol != 1 || (!ids && !pairs)) return false;
     const dim3 grid((b.n+kWarps-1)/kWarps,count);
-#define MVS_(T) pdl_launch(mv_heads_kernel<T,1>, grid, kThreads, 0, s, b, weight_stride, xq_stride, scale_stride, out_stride, ids)
+#define MVS_(T) do { \
+    if (pairs) pdl_launch(mv_heads_kernel<T,1,false,const uint8_t*>, grid, kThreads, 0, s, b, weight_stride, xq_stride, scale_stride, out_stride, pairs); \
+    else pdl_launch(mv_heads_kernel<T,1>, grid, kThreads, 0, s, b, weight_stride, xq_stride, scale_stride, out_stride, ids); \
+} while (false)
     switch (b.type) {
         case kIQ2_XXS: MVS_(kIQ2_XXS); break;
         case kQ2_K: MVS_(kQ2_K); break;

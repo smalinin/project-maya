@@ -1,5 +1,6 @@
 #include "ergo_cuda.hpp"
 #include "ergo_prefill_attention.cuh"
+#include "ergo_shared_ffn.hpp"
 #include <cub/block/block_scan.cuh>
 #include "ergo_expert_cache.hpp"
 #include "ergo_split_tg.hpp"
@@ -67,37 +68,6 @@ bool tg_graphs_requested() {
     const auto* value=std::getenv("MAYA_ERGO_TG_GRAPHS");
     return value && std::string_view(value)=="1";
 }
-
-struct SharedFfnConfig {
-    int gpu{-1};
-    std::vector<int> layers;
-    static SharedFfnConfig from_env() {
-        SharedFfnConfig cfg;
-        const auto* value=std::getenv("MAYA_ERGO_TG_SHARED_FFN");
-        if (!value || !*value) return cfg;
-        const std::string_view text(value);
-        auto fail=[] { throw std::runtime_error("MAYA_ERGO_TG_SHARED_FFN needs GPU:LAYER[,LAYER...] (zero based)"); };
-        auto number=[&](std::string_view token) {
-            int v{};
-            const auto [end,error]=std::from_chars(token.data(),token.data()+token.size(),v);
-            if (error!=std::errc{} || end!=token.data()+token.size() || v<0) fail();
-            return v;
-        };
-        const auto sep=text.find(':');
-        if (sep==text.npos) fail();
-        cfg.gpu=number(text.substr(0,sep));
-        auto list=text.substr(sep+1);
-        while (true) {
-            const auto comma=list.find(',');
-            cfg.layers.push_back(number(list.substr(0,comma)));
-            if (comma==list.npos) break;
-            list.remove_prefix(comma+1);
-        }
-        std::ranges::sort(cfg.layers);
-        if (std::adjacent_find(cfg.layers.begin(),cfg.layers.end())!=cfg.layers.end()) fail();
-        return cfg;
-    }
-};
 
 // Bound the event pool up front. On a sampled step, enqueue markers on the
 // existing stream and read their timing only after its usual end-of-GPU wait.
@@ -524,12 +494,6 @@ __global__ void sum_experts(float* dst, const float* results, const float* gains
 constexpr int resident_route_experts = 256;
 constexpr int resident_route_top = 8;
 
-bool resident_gpu_supported(const Layer& l, int slots, int top) {
-    if (!l.router || l.experts!=slots || l.experts>resident_route_experts || top!=resident_route_top) return false;
-    return l.up_exps->type()==iq::kIQ2_XXS && !l.up_exps->rht256 && !l.down_exps->rht256 &&
-           (l.down_exps->type()==iq::kIQ2_XXS || l.down_exps->type()==iq::kQ2_K);
-}
-
 // Use the same FP32 rounding boundaries on both sides of the resident
 // route. A different expf can shift a gain by one ULP and later move an
 // activation across an INT8 rounding boundary.
@@ -922,6 +886,8 @@ struct Dev {
     float *resident_hidden{}, *resident_down{}, *resident_norm{}, *resident_scale{}, *resident_gain{};
     int8_t* resident_q8{};
     int* resident_picks{};
+    const uint8_t** selected_weights{};
+    std::array<const uint8_t*,resident_route_top> host_weights{};
     std::vector<int> resident_readback;
     float *group_hidden{}, *group_down{}, *group_scale{}, *rotated{}, *rht_batch_up{}, *rht_group_down{};
     int8_t* group_q8{};
@@ -953,6 +919,7 @@ struct Weights {
     const uint8_t *an{}, *ap{}, *ar{}, *qkv{}, *q{}, *k{}, *v{}, *ao{}, *qn{}, *kn{};
     const uint8_t *fn{}, *fp{}, *fr{}, *up{}, *down{}, *router{}, *expn{}, *sharedn{}, *route_bias{}, *prompt_bias{};
     uint8_t* resident{};
+    bool indirect_decode{}; // expert IDs need a lookup in static slots or the decode LRU
     const uint8_t *rht_up{}, *rht_down{};
     __half *keys{}, *vals{};
     __half *batch_keys{}, *batch_vals{};
@@ -1324,7 +1291,7 @@ struct Model::Impl {
     size_t shared_ffn_weight_bytes{};
     std::unique_ptr<float,PinnedFree> shared_input, shared_output;
     const bool check_prompt_routes{prefill_gpu_router_mode()=="check"};
-    const bool gpu_router{enabled("MAYA_ERGO_GPU_ROUTER")};
+    const bool gpu_router{decode_gpu_router_enabled()};
     const bool quant_projections{enabled("MAYA_ERGO_PREFILL_PROJECTIONS")};
     static constexpr size_t split_limit=256;
     TgSplitTrace split_trace;
@@ -1348,6 +1315,8 @@ struct Model::Impl {
           learning(profile && profile->learning()),
           tg_profile_every([&] { const unsigned n=tg_sample_interval(); return !n && record_split ? 8u : n; }()) {
         if (profile_residency && profile) profile->redistribute(layout);
+        const auto remote=SharedFfnConfig::from_env();
+        remote.validate_routes(p,layout,prefill_cache_slots,draft_pack!=nullptr);
         if (record_split) {
             split_trace.context=ctx;
             split_trace.device_keys=tg_split_device_keys();
@@ -1513,10 +1482,15 @@ struct Model::Impl {
                 const auto slots = layout.residents[l];
                 z.resident = d->alloc(size_t(slots) * t.expert_bytes);
                 if (!t.router) continue;
-                const bool resident_routes=resident_gpu_supported(t,slots,p.top_k);
-                const bool decode_routes=resident_routes && gpu_router && !draft_pack;
-                if (resident_routes && d->prompt_picks) z.prompt_bias=d->weight(t.bias,reader);
+                const bool supported=prefill_gpu_layer(t,p.top_k);
+                const bool fully_resident=slots==t.experts;
+                const bool decode_routes=gpu_router && !draft_pack &&
+                    decode_gpu_layer(t,p.top_k,slots,a.cache_slots-d->prefill_slots);
+                z.indirect_decode=decode_routes && !fully_resident;
+                if (supported && fully_resident && d->prompt_picks) z.prompt_bias=d->weight(t.bias,reader);
                 if (decode_routes) {
+                    if (z.indirect_decode && !d->selected_weights)
+                        d->selected_weights=d->alloc<const uint8_t*>(p.top_k);
                     z.route_bias=z.prompt_bias ? z.prompt_bias : d->weight(t.bias,reader);
                     if (!d->resident_picks) {
                         const size_t top=p.top_k;
@@ -1559,8 +1533,7 @@ struct Model::Impl {
             }
             dev.push_back(std::move(d));
         }
-        const auto remote=SharedFfnConfig::from_env();
-        if (remote.gpu>=0) configure_shared_ffn(remote,reserve,reader,draft_pack!=nullptr);
+        if (remote.gpu>=0) configure_shared_ffn(remote,reader);
         if (draft_pack) {
             draft = std::make_unique<DraftCuda>(*draft_pack,*dev.back(),ctx);
             capture_at.assign(p.layers.size(),-1);
@@ -1606,14 +1579,10 @@ struct Model::Impl {
         return p.head_dim==tg_head_width && p.heads/p.kv_heads<=8 && ctx<=tg_tiled_max_context;
     }
 
-    void configure_shared_ffn(const SharedFfnConfig& remote,uint64_t reserve,StartupReader& reader,bool drafting) {
-        if (drafting || size_t(remote.gpu)>=dev.size())
-            throw std::runtime_error("Ergo remote shared FFN requires a valid CUDA GPU and generation without DSpark");
+    void configure_shared_ffn(const SharedFfnConfig& remote,StartupReader& reader) {
         size_t bytes=0;
         int widest=p.embd;
         for (int l : remote.layers) {
-            if (size_t(l)>=w.size() || layout.owner[l]==remote.gpu || !w[l].route_bias)
-                throw std::runtime_error("Ergo remote shared FFN needs fully resident MoE layers on other GPUs");
             const auto& t=p.layers[l];
             bytes+=t.up->stored_bytes()+t.down->stored_bytes()+t.shared_norm->stored_bytes();
             widest=std::max(widest,int(t.up->info->shape[1]));
@@ -1622,9 +1591,8 @@ struct Model::Impl {
         shared_worker=std::make_unique<Dev>(remote.gpu);
         size_t free{}, total{};
         ck(cudaMemGetInfo(&free,&total),"query free Ergo shared FFN memory");
-        bytes+=size_t(widest)*(sizeof(float)+sizeof(int8_t))+
-               (size_t((widest+31)/32)+size_t(p.embd)*2)*sizeof(float);
-        if (free<bytes+reserve) throw std::runtime_error("insufficient free VRAM for Ergo remote shared FFN");
+        bytes=remote.workspace(p); // already reserved before the static expert slots were assigned
+        if (free<bytes) throw std::runtime_error("insufficient free VRAM for Ergo remote shared FFN");
         shared_worker->x=shared_worker->alloc<float>(p.embd);
         shared_worker->branch=shared_worker->alloc<float>(p.embd);
         shared_worker->hidden=shared_worker->alloc<float>(widest);
@@ -1806,23 +1774,54 @@ struct Model::Impl {
         return z.route_bias && decode && decode_up_reuse && !trace;
     }
 
-    void route_resident(Dev& d, const Layer& t, const Weights& z, size_t l) {
+    void select_decode_routes(Dev& d,const Layer& t,const Weights& z,size_t l) {
+        auto* picks=d.resident_picks+(l-layout.devices[d.id].begin)*p.top_k;
+        select_resident_experts<<<1,resident_route_experts,0,d.stream>>>(d.router,f32(z.route_bias),t.experts,
+                p.expert_normalize,p.expert_scale,picks,d.resident_gain);
+    }
+
+    void resolve_selected_weights(Dev& d,const Layer& t,const Weights& z,size_t l) {
+        if (!z.indirect_decode) return;
+        const auto* picks=d.resident_picks+(l-layout.devices[d.id].begin)*p.top_k;
+        ck(cudaMemcpyAsync(d.selected.data(),picks,p.top_k*sizeof(int),cudaMemcpyDeviceToHost,d.stream),
+           "read Ergo expert IDs for cache lookup");
+        d.sync();
+        for (int j=0;j<p.top_k;++j)
+            d.host_weights[j]=expert_weights(d,t,z,l,d.selected[j],1,ExpertUse::decode);
+        ck(cudaMemcpyAsync(d.selected_weights,d.host_weights.data(),p.top_k*sizeof(*d.selected_weights),
+                           cudaMemcpyHostToDevice,d.stream),"publish Ergo expert addresses");
+    }
+
+    void quantize_selected_down(Dev& d,const Weights& z,float* hidden,int rows,
+                                int8_t* q8,float* scale) {
+        const int ff=p.expert_ff;
+        if (z.rht_down) {
+            relu_sq<<<(rows*ff+255)/256,256,0,d.stream>>>(hidden,rows*ff);
+            // Each block owns disjoint 256-element input/output coordinates.
+            ergo_rht256<<<dim3(ff/256,rows),256,0,d.stream>>>(hidden,hidden,z.rht_down,ff);
+            quantize<<<rows*(ff/32),32,0,d.stream>>>(hidden,q8,scale);
+        } else {
+            quantize_relu_sq<<<rows*(ff/32),32,0,d.stream>>>(hidden,q8,scale);
+        }
+    }
+
+    void selected_experts(Dev& d,const Layer& t,const Weights& z,size_t l) {
         const int n=p.embd, ff=p.expert_ff, top=p.top_k;
         const auto s=d.stream;
-        auto* picks=d.resident_picks+(l-layout.devices[d.id].begin)*top;
-        select_resident_experts<<<1,resident_route_experts,0,s>>>(d.router,f32(z.route_bias),t.experts,
-                                                               p.expert_normalize,p.expert_scale,picks,d.resident_gain);
+        const auto* picks=d.resident_picks+(l-layout.devices[d.id].begin)*top;
+        const auto* table=z.indirect_decode ? d.selected_weights : nullptr;
         d.timeline.mark(TgPhase::experts,s);
-        quantize<<<n/32,32,0,s>>>(d.x,d.decode_up_q8,d.decode_up_scale);
+        prepare_decode_up(d,z);
         const iq::MvJob up{z.resident,size_t(t.up_exps->row_bytes),t.up_exps->type(),n,ff,1,
                            d.decode_up_q8,d.decode_up_scale,d.resident_hidden,size_t(ff)};
-        if (!iq::mv_selected(up,top,picks,t.expert_bytes,0,0,ff,s))
-            throw std::runtime_error("unsupported Ergo resident up projection");
-        quantize_relu_sq<<<top*(ff/32),32,0,s>>>(d.resident_hidden,d.resident_q8,d.resident_scale);
-        const iq::MvJob down{z.resident+t.up_exps->expert_bytes(),size_t(t.down_exps->row_bytes),
-                             t.down_exps->type(),ff,n,1,d.resident_q8,d.resident_scale,d.resident_down,size_t(n)};
-        if (!iq::mv_selected(down,top,picks,t.expert_bytes,ff,ff/32,n,s))
-            throw std::runtime_error("unsupported Ergo resident down projection");
+        if (!iq::mv_selected(up,top,picks,table ? 0 : t.expert_bytes,0,0,ff,s,table))
+            throw std::runtime_error("unsupported Ergo selected up projection");
+        quantize_selected_down(d,z,d.resident_hidden,top,d.resident_q8,d.resident_scale);
+        const size_t down_offset=t.up_exps->expert_bytes();
+        const iq::MvJob down{table ? nullptr : z.resident+down_offset,size_t(t.down_exps->row_bytes),
+                            t.down_exps->type(),ff,n,1,d.resident_q8,d.resident_scale,d.resident_down,size_t(n)};
+        if (!iq::mv_selected(down,top,picks,table ? down_offset : t.expert_bytes,ff,ff/32,n,s,table))
+            throw std::runtime_error("unsupported Ergo selected down projection");
         normalize_resident_experts<<<top,256,0,s>>>(d.resident_norm,d.resident_down,f32(z.expn),picks,n,p.epsilon);
         sum_experts<<<(n+255)/256,256,0,s>>>(d.sum,d.resident_norm,d.resident_gain,n,top);
     }
@@ -1842,7 +1841,7 @@ struct Model::Impl {
            "read Ergo shared FFN input");
         mv(owner,*t.router,z.router,owner.x,owner.router);
         owner.timeline.mark(TgPhase::routing,owner.stream);
-        route_resident(owner,t,z,l);
+        select_decode_routes(owner,t,z,l);
         ck(cudaStreamSynchronize(owner.shared_copy),"finish Ergo shared FFN input copy");
 
         auto& helper=*shared_worker;
@@ -1852,6 +1851,10 @@ struct Model::Impl {
         shared_ffn(helper,t,z.remote_ffn,helper.x,helper.branch);
         ck(cudaMemcpyAsync(shared_output.get(),helper.branch,bytes,cudaMemcpyDeviceToHost,helper.stream),
            "read Ergo shared FFN output");
+        owner.select();
+        resolve_selected_weights(owner,t,z,l);
+        selected_experts(owner,t,z,l);
+        helper.select();
         helper.sync();
         owner.select();
         ck(cudaMemcpyAsync(owner.branch,shared_output.get(),bytes,cudaMemcpyHostToDevice,owner.stream),
@@ -1907,16 +1910,26 @@ struct Model::Impl {
             ffn_input(d,t,z,d.attn,d.state,d.x,d.branch);
             if (z.remote_ffn.up) remote_shared_ffn(d,t,z,l);
             else {
-                const auto launch=[&] {
-                    shared_ffn(d,t,{z.up,z.down,z.sharedn},d.x,d.branch);
+                const auto select=[&] {
                     mv(d,*t.router,z.router,d.x,d.router);
                     d.timeline.mark(TgPhase::routing,s);
-                    route_resident(d,t,z,l);
+                    select_decode_routes(d,t,z,l);
+                };
+                // On a cache-backed layer the host must resolve weight addresses
+                // before replay. The shared FFN is independent of that lookup.
+                if (z.indirect_decode) {
+                    select();
+                    resolve_selected_weights(d,t,z,l);
+                }
+                const auto launch=[&] {
+                    shared_ffn(d,t,{z.up,z.down,z.sharedn},d.x,d.branch);
+                    if (!z.indirect_decode) select();
+                    selected_experts(d,t,z,l);
                     add_routed_ffn(d,z);
                 };
                 if (!launch_resident_graph(d,l,launch)) launch();
             }
-            d.stat.hit+=p.top_k;
+            if (!z.indirect_decode) d.stat.hit+=p.top_k;
             ++d.stat.decode_up_reused;
             ++d.stat.gpu_routed_layers;
         } else {
@@ -2050,6 +2063,16 @@ struct Model::Impl {
         d.stat.pp_group_rows += count;
     }
 
+    void prepare_decode_up(Dev& d,const Weights& z) {
+        const int n=p.embd;
+        const float* input=d.x;
+        if (z.rht_up) {
+            ergo_rht256<<<n/256,256,0,d.stream>>>(input,d.rotated,z.rht_up,n);
+            input=d.rotated;
+        }
+        quantize<<<n/32,32,0,d.stream>>>(input,d.decode_up_q8,d.decode_up_scale);
+    }
+
     void route(Dev& d, const Layer& t, const Weights& z, size_t l, std::ostream* trace, int pos) {
         const auto& selected = d.selected;
         const auto& probabilities = d.probabilities;
@@ -2066,12 +2089,7 @@ struct Model::Impl {
         if (prepared_up) {
             // All top-k up projections share this input and the tensor's up mask.
             // Keep it separate from the per-expert down projection's scratch.
-            const float* input = d.x;
-            if (z.rht_up) {
-                ergo_rht256<<<n/256,256,0,d.stream>>>(input,d.rotated,z.rht_up,n);
-                input = d.rotated;
-            }
-            quantize<<<n/32,32,0,d.stream>>>(input,d.decode_up_q8,d.decode_up_scale);
+            prepare_decode_up(d,z);
             ++d.stat.decode_up_reused;
         }
         if (trace) *trace << "route " << pos << ' ' << l;
@@ -2262,12 +2280,17 @@ struct Model::Impl {
         if (learning)
             ck(cudaMemcpyAsync(route_history()+layer*d.experts.size(),d.prompt_picks,pairs*sizeof(int),
                                cudaMemcpyDeviceToHost,stream),"record Ergo prompt routes");
-        quantize_expert_tile<<<dim3(n/32,pairs),32,0,stream>>>(d.batch_x,d.prompt_q8,d.prompt_scales,n,d.batch_order,p.top_k);
+        const float* inputs=d.batch_x;
+        if (z.rht_up) {
+            ergo_rht256<<<dim3(n/256,count),256,0,stream>>>(inputs,d.rht_batch_up,z.rht_up,n);
+            inputs=d.rht_batch_up;
+        }
+        quantize_expert_tile<<<dim3(n/32,pairs),32,0,stream>>>(inputs,d.prompt_q8,d.prompt_scales,n,d.batch_order,p.top_k);
         const iq::MvJob up{z.resident,size_t(t.up_exps->row_bytes),t.up_exps->type(),n,ff,1,
                            d.prompt_q8,d.prompt_scales,d.prompt_hidden,size_t(ff)};
         if (!iq::mv_expert_tiles(up,t.expert_bytes,d.expert_tiles,d.tile_count,capacity,stream))
             throw std::runtime_error("unsupported Ergo prompt up projection");
-        quantize_relu_sq<<<pairs*(ff/32),32,0,stream>>>(d.prompt_hidden,d.prompt_q8,d.prompt_scales);
+        quantize_selected_down(d,z,d.prompt_hidden,pairs,d.prompt_q8,d.prompt_scales);
         const iq::MvJob down{z.resident+t.up_exps->expert_bytes(),size_t(t.down_exps->row_bytes),
                             t.down_exps->type(),ff,n,1,d.prompt_q8,d.prompt_scales,d.batch_results,size_t(n)};
         if (!iq::mv_expert_tiles(down,t.expert_bytes,d.expert_tiles,d.tile_count,capacity,stream))

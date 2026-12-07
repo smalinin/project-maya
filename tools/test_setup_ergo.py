@@ -16,7 +16,7 @@ from ergo import setup_local
 
 class ErgoSetup(unittest.TestCase):
     def configure(self, old_args=None, *, gpus=6, head_dim=128, drafting=None, assets=None,
-                  compact=False, old_env=None, env=(), return_profile=False):
+                  compact=False, file_type=None, old_env=None, env=(), return_profile=False):
         with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
             root = Path(work)
             folder = root / "Ergo-local-IQ2_S"
@@ -48,6 +48,8 @@ class ErgoSetup(unittest.TestCase):
             write = stack.enter_context(patch.object(setup_local, "write"))
             check_export = stack.enter_context(patch.object(setup_local, "check_export"))
             metadata = {"ergo.attention.key_length": head_dim}
+            if file_type is not None:
+                metadata["general.file_type"] = file_type
             if compact:
                 metadata["ergo.expert_count"] = [0,8,12]
             if assets:
@@ -83,6 +85,8 @@ class ErgoSetup(unittest.TestCase):
                 at = preflight.index("--tg-split-profile")
                 del preflight[at:at+2]
             self.assertEqual(plan.call_args.args[0], [str(exe), *preflight, "--plan"])
+            for key, value in cfg["env"].items():
+                self.assertEqual(plan.call_args.kwargs["env"][key], value)
             self.assertEqual(cfg["args"].count("--expert-cache-slots"), 1)
             self.assertEqual(cfg["args"].count("--prefill-batch"), 1)
             self.assertEqual("--dspark" in cfg["args"], drafting == "on")
@@ -139,6 +143,29 @@ class ErgoSetup(unittest.TestCase):
         self.assertEqual(self.configure([], old_env={key:"0"}, return_profile=True)["env"][key], "0")
         self.assertEqual(self.configure([], old_env={key:"0"}, env=(f"{key}=16384",),
                                         return_profile=True)["env"][key], "16384")
+
+    def test_iq2_xxs_decode_defaults_and_reconfiguration(self):
+        router, graphs, helper = "MAYA_ERGO_GPU_ROUTER", "MAYA_ERGO_TG_GRAPHS", "MAYA_ERGO_TG_SHARED_FFN"
+        for old_args in (None, []):
+            with self.subTest(old_args=old_args):
+                env = self.configure(old_args, file_type=19, old_env={helper: "1:31,32,33"},
+                                     return_profile=True)["env"]
+                self.assertEqual((env[router], env[graphs]), ("1", "1"))
+                self.assertNotIn(helper, env)
+        env = self.configure([], file_type=19, old_env={router: "0", graphs: "0", "CUSTOM": "kept"},
+                             env=(f"{graphs}=1", f"{helper}=0:1"), return_profile=True)["env"]
+        self.assertEqual((env[router], env[graphs], env[helper], env["CUSTOM"]), ("0", "1", "0:1", "kept"))
+
+    def test_iq2_xxs_defaults_are_specific_to_the_full_model(self):
+        for compact, file_type in ((True, None), (True, 19), (False, 28)):
+            with self.subTest(compact=compact, file_type=file_type):
+                env = self.configure(compact=compact, file_type=file_type, return_profile=True)["env"]
+                self.assertNotIn("MAYA_ERGO_GPU_ROUTER", env)
+                self.assertNotIn("MAYA_ERGO_TG_GRAPHS", env)
+                saved = {"MAYA_ERGO_TG_SHARED_FFN": "0:12"}
+                env = self.configure([], compact=compact, file_type=file_type,
+                                     old_env=saved, return_profile=True)["env"]
+                self.assertEqual(env["MAYA_ERGO_TG_SHARED_FFN"], "0:12")
 
     def test_compact_prefill_defaults_and_expert_learning(self):
         for old_args in (None, []):

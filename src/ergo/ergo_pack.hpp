@@ -68,7 +68,7 @@ struct Pack {
 
 struct DevicePlan {
     size_t begin{}, end{};
-    uint64_t fixed{}, kv{}, staging{}, batch{}, resident{}, budget{}, expert_cache{};
+    uint64_t fixed{}, kv{}, staging{}, batch{}, resident{}, budget{}, expert_cache{}, shared_ffn{};
     bool prefill_router{};
     int cache_slots{}, prefill_expert_rows{}, prefill_mxfp8_ffn{}, prefill_quant_ffn{};
 };

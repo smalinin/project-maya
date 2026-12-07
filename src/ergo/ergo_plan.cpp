@@ -1,4 +1,5 @@
 #include "ergo_pack.hpp"
+#include "ergo_shared_ffn.hpp"
 #include "ergo_expert_cache.hpp"
 #include "ergo_prefill_attention.hpp"
 #include "ergo_prefill_experts.hpp"
@@ -29,11 +30,17 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
         global[j+1] = global[j] + int(!p.layers[j].swa);
         grouped[j+1] = grouped[j] + int(grouped_experts && grouped_experts_supported(p.layers[j]));
     }
+    const auto remote=SharedFfnConfig::from_env();
+    if (remote.gpu>=int(g)) throw std::runtime_error("Ergo shared FFN helper GPU is outside the split");
+    const auto helper_bytes=remote.workspace(p);
+    if (remote.gpu>=0 && helper_bytes>=budgets[remote.gpu]-reserve)
+        throw std::runtime_error("Ergo shared FFN exceeds the helper GPU budget");
     const bool device_routes=grouped_experts && prefill_gpu_router_requested();
     const auto segment = [&](size_t gpu, size_t a, size_t b) {
         DevicePlan v;
         v.begin = a; v.end = b;
-        v.budget = budgets[gpu] - reserve;
+        v.shared_ffn=gpu==size_t(remote.gpu) ? helper_bytes : 0;
+        v.budget = budgets[gpu] - reserve - v.shared_ffn;
         v.fixed = weights[b] - weights[a];
         if (a == 0) v.fixed += p.embedding->stored_bytes();
         if (b == n) v.fixed += p.output_norm->bytes + p.output->stored_bytes();
@@ -92,6 +99,7 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
         for (size_t i = 0; i < g; ++i) {
             for (size_t b = i + 1; b <= n - (g - i - 1); ++b) {
                 for (size_t a = i; a < b; ++a) {
+                    if (remote.owns_requested(i,a,b)) continue;
                     const auto v = segment(i, a, b);
                     const auto minimum = v.fixed + v.kv + v.staging + v.batch;
                     if (minimum > v.budget) continue;
@@ -113,6 +121,8 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
     out.residents.resize(n);
     out.cold = p.routed_bytes;
     for (size_t i = 0; i < g; ++i) {
+        if (remote.owns_requested(i,cut[i],cut[i+1]))
+            throw std::runtime_error("Ergo remote shared FFN needs GPU-routed MoE layers on other GPUs");
         auto v = segment(i, cut[i], cut[i+1]);
         if (v.fixed + v.kv + v.staging + v.batch > v.budget)
             throw std::runtime_error("fixed weights, KV and workspace exceed the budget for GPU " + std::to_string(i));

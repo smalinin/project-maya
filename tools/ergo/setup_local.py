@@ -12,6 +12,9 @@ from gguf_reader import GGUFFile
 from ergo.tokenizer import check_export, write
 
 
+GGUF_FTYPE_MOSTLY_IQ2_XXS = 19
+
+
 def role(path: Path):
     # Other parts need no tokenizer or architecture metadata.
     import re
@@ -244,7 +247,17 @@ def setup(api, a, prev):
             command += ["--prefill-experts","grouped"]
         if basis and api.flag_value(command,"--prefill-mxfp8") is None:
             command += ["--prefill-mxfp8","grouped"]
-    env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(map(str,ids)))
+    engine_env = dict(old.get("env") or {})
+    if not compact and metadata.get("general.file_type") == GGUF_FTYPE_MOSTLY_IQ2_XXS:
+        engine_env.setdefault("MAYA_ERGO_GPU_ROUTER", "1")
+        engine_env.setdefault("MAYA_ERGO_TG_GRAPHS", "1")
+        # A helper ties the profile to specific layers and GPUs. Enable it by explicit request.
+        engine_env.pop("MAYA_ERGO_TG_SHARED_FFN", None)
+    if metadata.get("ergo.attention.key_length") == 128:
+        engine_env.setdefault("MAYA_ERGO_TG_KV_SPLIT_MIN", "8192")
+    engine_env.update(api.parse_env(a.env))
+    env = {**os.environ, **engine_env, "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+           "CUDA_VISIBLE_DEVICES": ",".join(map(str,ids))}
     result = subprocess.run([str(exe),*command,"--plan"],env=env,capture_output=True,text=True)
     if result.returncode:
         api.fail("Ergo memory preflight failed: "+(result.stderr.strip().splitlines() or ["unknown error"])[-1],
@@ -263,9 +276,6 @@ def setup(api, a, prev):
     api.step(7,"DSpark with serial verification" if active_draft else "text generation without a drafter")
     api.step(8,"the configuration and the start script")
     cfg_path = api.ROOT/f"maya-{folder.name.lower()}.json"
-    engine_env = {**(old.get("env") or {}),**api.parse_env(a.env)}
-    if metadata.get("ergo.attention.key_length") == 128:
-        engine_env.setdefault("MAYA_ERGO_TG_KV_SPLIT_MIN","8192")
     out = {"exe":str(exe),"args":command,"cwd":str(api.ROOT),"tokenizer":str(tokenizer),
            "model_name":folder.name.lower(),"backend":"cuda","gpu":ids,"port":a.port or 8080,
            "log":str(cfg_path.with_suffix(".log")), "sampling":{"temperature":1.0,"top_p":.95,"top_k":0},

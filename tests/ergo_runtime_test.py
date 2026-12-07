@@ -895,7 +895,72 @@ def main():
                 else:
                     base_vram=weights
             r=run(*decode_modes,input="",env={**env,"MAYA_ERGO_TG_SHARED_FFN":"1:2"})
-            assert r.returncode and "needs fully resident MoE layers on other GPUs" in r.stderr,r
+            assert r.returncode and "needs GPU-routed MoE layers on other GPUs" in r.stderr,r
+
+            # The RHT down transform is after the squared ReLU, with a different
+            # sign basis from up. The remote shared MXFP8 FFN uses unrotated x.
+            fixture(parts,magnitude="encoded",basis=basis,head_dim=128,iq2=16,
+                    compact=(0,64,64),top_k=8)
+            rh=("--serve","--max-context","32","--prefill-batch","4","--rht-basis",str(basis),
+                "--prefill-experts","grouped","--prefill-mxfp8","grouped","--logits-out",str(bin_logits))
+            commands=f"GEN 5 {compact_prompt} temperature=0\n"
+            def rht_run(options, env, modes=(), request=commands):
+                r=run(*rh,*options,*modes,input=request,env=env)
+                assert r.returncode==0 and "ERR " not in r.stdout,r
+                lines=r.stdout.splitlines()
+                stat=dict(f.split("=") for f in next(l for l in reversed(lines) if l.startswith("STAT ")).split()[1:])
+                return (struct.unpack("<8f",bin_logits.read_bytes()),[l for l in lines if l.startswith("T ")]),stat
+            def same_rht(actual, expected):
+                assert actual[1]==expected[1] and len(actual[1])==5,(actual,expected)
+                assert all(math.isclose(x,y,rel_tol=1e-5,abs_tol=1e-5)
+                           for x,y in zip(actual[0],expected[0])),(actual,expected)
+            host_env={**args_gpu["env"],"MAYA_ERGO_GPU_ROUTER":"0","MAYA_ERGO_PREFILL_GPU_ROUTER":"0",
+                      "MAYA_ERGO_TG_GRAPHS":"0","MAYA_ERGO_TG_SHARED_FFN":""}
+            gpu_env={**host_env,"MAYA_ERGO_GPU_ROUTER":"1"}
+            full=("--layer-split","2,1")
+            planner=("--plan","--gpu-budget-mib","2048,2048","--max-context","32","--rht-basis",str(basis),*full)
+            helper={**gpu_env,"MAYA_ERGO_TG_SHARED_FFN":"0:2"}
+            layout=run(*planner,env=helper)
+            assert layout.returncode==0,layout
+            card=next(line for line in layout.stdout.splitlines() if line.startswith("GPU 0 layers "))
+            assert float(next(x.split("=")[1] for x in card.split() if x.startswith("shared_ffn=")))>0,card
+            rejected=run(*planner,env={**helper,"MAYA_ERGO_GPU_ROUTER":"0"})
+            assert rejected.returncode and "requires GPU routing" in rejected.stderr,rejected
+            expected,_=rht_run(full,host_env)
+            ref,_=rht_run(full,gpu_env,request=commands.rstrip()+" decode_expert_up=reference\n")
+            for graph,remote in (("0",""),("1",""),("1","0:2")):
+                out,stat=rht_run(full,{**gpu_env,"MAYA_ERGO_TG_GRAPHS":graph,"MAYA_ERGO_TG_SHARED_FFN":remote})
+                same_rht(out,expected)
+                assert out==ref,(out,ref)
+                assert int(stat["gpu_routed_layers"])==10,stat
+                assert int(stat["tg_gpu1_shared_ffn_layers"])==5*bool(remote),stat
+                assert int(stat["tg_gpu0_graph_layers"])+int(stat["tg_gpu1_graph_layers"])==int(graph)*(10-5*bool(remote)),stat
+            out,stat=rht_run(full,{**gpu_env,"MAYA_ERGO_PREFILL_GPU_ROUTER":"check"})
+            same_rht(out,expected)
+            assert int(stat["pp_route_checked"])>0 and int(stat["pp_route_id_diffs"])==0,stat
+
+            # Reserve nearly all free memory on paper. This forces cache misses
+            # in a small fixture without allocating VRAM to simulate a large model.
+            single_env={**gpu_env,"CUDA_VISIBLE_DEVICES":"0","MAYA_ERGO_TG_GRAPHS":"1"}
+            plan=run("--plan","--reserve-mib","0","--max-context","32","--prefill-batch","4",
+                     "--prefill-experts","grouped","--prefill-mxfp8","grouped","--rht-basis",str(basis),env=single_env)
+            assert plan.returncode==0,plan
+            fields=dict(f.split("=") for f in plan.stdout.splitlines()[0].split() if "=" in f)
+            reserve=int(float(fields["budget"])-sum(float(fields[k]) for k in ("fixed","KV","staging","batch"))-1)
+            limited=("--reserve-mib",str(reserve),"--expert-cache-slots","8")
+            profile_path=Path(work)/"limited-rht.hot"
+            def record_rht(env):
+                profile_path.unlink(missing_ok=True)
+                answer,stats=rht_run(limited,env,("--expert-profile-save",str(profile_path)))
+                return answer,stats,profile_path.read_bytes()
+            cpu,_,cpu_profile=record_rht({**single_env,"MAYA_ERGO_GPU_ROUTER":"0"})
+            by_gpu,stat,gpu_profile=record_rht(single_env)
+            same_rht(by_gpu,cpu)
+            assert cpu_profile==gpu_profile and int(stat["gpu_routed_layers"])==10,stat
+            assert int(stat["tg_gpu0_graph_layers"])==10 and int(stat["expert_uploads"])>0,stat
+            small,stat=rht_run(("--reserve-mib",str(reserve),"--expert-cache-slots","7"),single_env)
+            same_rht(small,cpu)
+            assert int(stat["gpu_routed_layers"])==0 and int(stat["tg_gpu0_graph_layers"])==0,stat
 
             # A normalized IQ2 fixture with both routed layers on one device.
             # Saturate one layer's saved counts so the planner has a clear,

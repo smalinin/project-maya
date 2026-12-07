@@ -173,9 +173,11 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s);
 /// xq + h xq_stride, xd + h xd_stride, y + h y_stride; each row's sums as mv's.  false: a type or size mv refuses.
 bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,
               cudaStream_t s);
-/// One activation per output, with matrix indices supplied by a device router.
+/// One activation per output. With pairs, fetch the selected weight pointer from this
+/// device table and use weight_stride as a byte offset within that pair; otherwise index by ids.
 bool mv_selected(const MvJob& b, int count, const int* ids, size_t weight_stride,
-                 size_t xq_stride, size_t scale_stride, size_t out_stride, cudaStream_t s);
+                 size_t xq_stride, size_t scale_stride, size_t out_stride, cudaStream_t s,
+                 const uint8_t* const* pairs = nullptr);
 // A tile covers up to eight adjacent slots in expert-sorted activation buffers.
 struct ExpertTile { int expert, first, rows; };
 bool mv_expert_tiles(const MvJob& job, size_t weight_stride, const ExpertTile* tiles,

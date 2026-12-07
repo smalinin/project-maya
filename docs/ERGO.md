@@ -35,17 +35,23 @@ metadata. Compact's mixed IQ2_XXS and Q2_K expert weights run directly from
 the GGUF. Setup creates a separate hot expert profile for Compact. Do not
 reuse expert counts or a TG split calibration from a different Ergo GGUF.
 
-During ordinary decode, fully resident layers with eight selected experts,
-IQ2_XXS up weights and IQ2_XXS or Q2_K down weights can route and run the
-experts on CUDA without a host synchronization at each layer. Expert results
-are normalized individually and accumulated in route order. Profile learning
-and split recording read those expert IDs back once per GPU. Layers with
-nonresident experts, RHT256, DSpark and tensor tracing use host routing.
-The resident route uses the same FP32 rounding boundaries on CUDA and in
-its host reference. `decode_expert_up=reference` selects that host path for
-a native request. `MAYA_ERGO_GPU_ROUTER=0` disables the new route at startup
-and uses the original host sigmoid. `gpu_routed_layers` counts layers run
-by the CUDA path.
+During ordinary decode, the CUDA router selects the top eight experts on layers
+with IQ2_XXS up weights and IQ2_XXS or Q2_K down weights. Fully resident layers
+keep expert selection and execution on the GPU. On partially resident RHT256
+layers with at least eight decode cache slots, the host reads the selected IDs,
+resolves permanent and cached expert addresses, and uploads any missing weights.
+The GPU projects the eight selected experts together. The up projection uses
+the up rotation, and the down projection applies its own rotation after squared
+ReLU. Expert outputs are normalized individually and summed in route order.
+DSpark, tensor tracing and unsupported placements use the host router.
+
+`gpu_routed_layers` counts CUDA-routed decode layers. `decode_expert_up=reference`
+selects the host reference for a native request. `MAYA_ERGO_GPU_ROUTER=0`
+selects the original host sigmoid at startup. The CUDA router and its host
+reference round the sigmoid at the same FP32 boundaries. The system host
+`expf` can round a gain differently, which can change subsequent quantized
+activations and logits. Profile learning and split recording retain the
+selected expert IDs.
 
 ## Magnitude IQ2_XXS GGUF
 
@@ -185,7 +191,7 @@ and batches processed by that path.
 
 With `--prefill-experts grouped`, `MAYA_ERGO_PREFILL_GPU_ROUTER=1` opts into
 device-side top-8 selection, expert bucketing and tiled up/down projections on
-fully resident Compact MoE layers. Results are summed in the original top-8
+fully resident Compact and Magnitude IQ2_XXS RHT256 MoE layers. Results are summed in the original top-8
 order. Profile learning copies selected IDs asynchronously for the usual
 per-layer commit. Other routed layers keep their CPU dispatch. The planner
 includes scratch for sorted rows and projections. `pp_device_routes` counts
@@ -254,23 +260,31 @@ and value accumulation order, with no extra device workspace. Setup enables
 it for 128-wide heads. The standalone engine defaults to off, and a profile
 can explicitly disable it with `MAYA_ERGO_TG_KV_SPLIT_MIN=0`.
 
-Three optional paths target the latency of a single response without DSpark.
-Set them in the profile's `env`. They are off by default.
+The Ergo setup reads the GGUF metadata to choose profile defaults. For full
+IQ2_XXS models (`general.file_type = 19`), it enables `MAYA_ERGO_GPU_ROUTER=1`
+and `MAYA_ERGO_TG_GRAPHS=1` for ordinary generation. The shared FFN runs on
+the layer's GPU. To choose a helper during setup, pass an explicit
+`--env MAYA_ERGO_TG_SHARED_FFN=GPU:LAYERS`. Compact uses its own defaults
+when `ergo.expert_count` contains per-layer counts.
 
-- `MAYA_ERGO_TG_GRAPHS=1` captures the shared and routed FFN of each fully
-  resident MoE layer that uses the GPU router. Capture is lazy and subsequent
-  tokens replay the graph. Attention and KV writes stay outside the graph.
-  Sampled profiling steps and layers running the remote FFN use eager kernels.
-  If CUDA cannot capture or instantiate the graph, that GPU falls back to
-  eager launches.
+The following options in the profile's `env` control single-response latency
+without DSpark.
+
+- `MAYA_ERGO_TG_GRAPHS=1` lazily captures and replays each eligible MoE
+  layer's decode work. Fully resident layers capture the shared FFN, routing
+  and routed FFN. Partially resident RHT256 layers resolve cache misses before
+  replaying the shared FFN, routed projections and residual using a stable device address
+  table. Attention and KV writes run eagerly. Sampled profiling steps and
+  layers using the remote FFN also run eagerly. A GPU falls back to eager
+  launches if capture or instantiation fails.
 - `MAYA_ERGO_TG_SHARED_FFN=1:31,32,33` runs the shared FFN of layers 31–33
-  on CUDA-visible GPU 1 while the owning GPU computes the routed experts.
-  GPU and layer numbers are zero-based. Only fully resident MoE layers on
-  other GPUs are accepted. Transfers use pinned host buffers, without
-  requiring PCIe peer access. The helper needs an extra copy of those
-  shared weights. The runtime checks free VRAM on startup, and the helper's
-  VRAM report includes those weights. The `--plan` output describes the
-  base model placement without that extra copy.
+  on CUDA-visible GPU 1 while the owner computes routed experts. GPU and layer
+  numbers are zero-based. Each layer must be eligible for CUDA routing on a
+  different GPU. Activations cross via pinned host buffers. On RHT256 models,
+  only the routed experts apply the rotations. The helper computes the original
+  shared FFN using its weights and associated MXFP8 scales. The planner reserves
+  these weights and the helper workspace before assigning resident experts.
+  `--plan` reports the reservation as `shared_ffn` in MiB on the helper GPU.
 - `MAYA_ERGO_TG_KV_TILE_MIN=8192` uses tiled score/softmax/value kernels for
   ordinary global decode when the layer has at least 8192 KV entries. It
   takes precedence over `MAYA_ERGO_TG_KV_SPLIT_MIN` when eligible. It uses
