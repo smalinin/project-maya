@@ -329,6 +329,52 @@ def reference(weights, ids):
     return product("output.weight",norm(x,vec("output_norm.weight")))
 
 
+def check_tail_rewind(parts, run, work, gpu):
+    fixture(parts,head_dim=128,compact=(0,4,7),context=320)
+    draft = Path(work)/"rewind-draft.gguf"
+    draft_fixture(draft,context_sensitive=True)
+    # Force both the 3-row attention window and the 129-row state ring to wrap.
+    rng = random.Random(27631)
+    original = [rng.randrange(8) for _ in range(276)]
+    cut = original[:-65]
+    branch = cut + [(original[len(cut)]+1)%8,2,6]
+    edge = original[:-128]
+    deep = edge[:-1]
+    cases = [(original,0,0), (cut,0,len(cut)), (branch,4,len(cut)),
+             (edge,4,len(edge)), (deep,3,0)]
+    # Keep one known generated token, generate 65 more, then resume at that token.
+    anchor = [(original[0]+1)%8, *original[1:160]]
+    continued = [*anchor, 7]
+    cases.extend([(anchor,1,0), (continued,65,len(continued)), (continued,4,len(continued))])
+
+    def command(ids, length):
+        return f"GEN {length} "+",".join(map(str,ids))+" temperature=0.8 seed=32 think_budget=0 think_end=7\n"
+
+    for label, opts in (
+        ("serial", ("--prefill-batch","1")),
+        ("pipeline", ("--prefill-batch","64","--prefill-attention","batched","--prefill-pipeline","2")),
+        ("dspark", ("--prefill-batch","32","--prefill-attention","batched","--dspark",str(draft),
+                    "--draft-verify","batch","--draft-max","3")),
+    ):
+        def execute(cold):
+            logits = Path(work)/f"rewind-{label}-{cold}.bin"
+            trace = Path(work)/f"rewind-{label}-{cold}.trace"
+            extra = ("--trace",str(trace)) if label=="dspark" else ()
+            commands = "".join(("WRAP\n" if cold else "")+command(ids,length) for ids,length,_ in cases)
+            r = run("--serve","--max-context","320",*opts,*extra,"--logits-out",str(logits),input=commands,**gpu)
+            assert r.returncode==0 and "ERR " not in r.stdout,r
+            lines = r.stdout.splitlines()
+            done = [line.split() for line in lines if line.startswith("DONE ")]
+            assert [int(f[8]) for f in done]==[0 if cold else reuse for _,_,reuse in cases],done
+            assert [int(f[1]) for f in done]==[length for _,length,_ in cases],done
+            proposals = [l for l in trace.read_text().splitlines() if l.startswith("draft ")] if extra else []
+            if extra: assert proposals
+            return logits.read_bytes(),[l for l in lines if l.startswith("T ")],proposals
+
+        warm, cold = execute(False), execute(True)
+        assert len(warm[0])==len(cases)*8*4 and warm==cold,label
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("engine")
@@ -472,7 +518,7 @@ def main():
             assert r.returncode == 0 and r.stdout.count("DONE ") == 4 and "ERR " not in r.stdout, r
             assert sum(line.startswith("VRAM ") for line in r.stdout.splitlines()) == 2, r
             done = [line.split() for line in r.stdout.splitlines() if line.startswith("DONE ")]
-            assert [int(t[8]) for t in done] == [0,8,0,0], done
+            assert [int(t[8]) for t in done] == [0,8,0,8], done
             assert int(done[-1][1]) == 3, done
             rows = trace.read_text().splitlines()
             assert any(line.startswith("route 8 1 ") for line in rows)
@@ -973,7 +1019,8 @@ def main():
             data=placement_profile.read_text().split()
             assert data[2:4]==["2","4"]
             placement_profile.write_text(" ".join([*data[:12],"1","1","1","1","100","90","80","70"])+"\n")
-            options=("--plan","--gpu-budget-mib","1027","--max-context","512",
+            # With the rewind rings this context still leaves room for partial residency.
+            options=("--plan","--gpu-budget-mib","1027","--max-context","128",
                      "--expert-profile",str(placement_profile),"--expert-residency")
             balanced=run(*options,"balanced")
             ranked=run(*options,"profile")
@@ -983,6 +1030,7 @@ def main():
             fields=dict(w.split("=") for w in line.split()[4:])
             before,after=map(float,fields["decode_nonresident"].split("->"))
             assert int(fields["moved_slots"])>0 and after<before,line
+            check_tail_rewind(parts,run,work,args_gpu)
     print("Ergo GGUF check, planner" + (" and two-GPU CUDA serve" if args.gpu else "") + " passed")
 
 

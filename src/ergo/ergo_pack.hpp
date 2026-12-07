@@ -2,6 +2,7 @@
 
 #include <maya/artifact/gguf_reader.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -12,6 +13,14 @@ namespace ergo {
 constexpr uint64_t MiB = 1ull << 20;
 constexpr uint64_t GiB = 1ull << 30;
 constexpr int max_prefill_batch = 512;
+constexpr int max_tail_rewind = 128;
+
+// Extra physical rows retain the old window while later tokens are being generated.
+inline int kv_ring_rows(int context, int window) {
+    const int visible = std::min(context, window);
+    return visible + std::min(context-visible, max_tail_rewind);
+}
+inline int tail_state_rows(int context) { return std::min(context, max_tail_rewind+1); }
 // Private to this GGUF dialect: other GGUF implementations assign type 43 differently.
 constexpr int magnitude_fp8_type = 43;
 constexpr int magnitude_scale_type = 24;

@@ -114,6 +114,7 @@ struct Session {
     PrefillMxfp8 mxfp8_default, mxfp8_active;
     std::vector<int> history;
     std::vector<float> logits;
+    size_t high_water{}; // furthest committed end since the last full replay
 
     void run(const std::string& line, const std::atomic<bool>& cancel) {
         const auto r = Request::parse(line,pack.vocab,context);
@@ -146,19 +147,26 @@ struct Session {
             attention_active=attention;
             model.set_prefill_attention(attention);
         }
-        // Rewinding a ring cache can expose overwritten rows. Keep only a prefix which is
-        // still the entire materialized state. Otherwise rebuild from the input.
-        size_t reuse = history.size();
-        if (reuse > r.tokens.size() || !std::equal(history.begin(),history.end(),r.tokens.begin())) {
-            history.clear();
-            reuse = 0;
+        const auto start = Clock::now();
+        // A second rewind must respect rows overwritten before the first rewind.
+        high_water = history.empty() ? 0 : std::max(high_water,history.size());
+        const auto match = std::mismatch(history.begin(),history.end(),r.tokens.begin(),r.tokens.end());
+        size_t reuse = size_t(match.first-history.begin());
+        if (reuse < history.size()) {
+            if (!reuse || high_water-reuse > max_tail_rewind) {
+                reuse = high_water = 0;
+            } else if (reuse == r.tokens.size()) {
+                model.restore_logits(int(reuse)-1,logits);
+            }
+            history.resize(reuse);
         }
         const int n = int(r.tokens.size());
-        const auto start = Clock::now();
         const auto start_pp = model.stats();
         const auto start_pp_gpu = model.stats_by_device();
         model.set_expert_phase(false);
         int pairs = 0;
+        if (reuse == r.tokens.size())
+            std::cout << "PP " << n << ' ' << n << ' ' << elapsed(start) << " 0 " << reuse << std::endl;
         for (int i = int(reuse); i < n && !cancel.load();) {
             const int chunks=std::min(pipeline,(n-i)/prefill_batch);
             const int count = chunks>=2 ? chunks*prefill_batch : std::min(prefill_batch,n-i);

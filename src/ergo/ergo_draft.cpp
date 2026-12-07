@@ -158,7 +158,7 @@ DraftPack::DraftPack(const Pack& target, const std::filesystem::path& f)
 }
 
 uint64_t DraftPack::kv_bytes(int context) const {
-    return uint64_t(capacity(context))*kv_heads*head_dim*layers.size()*(sizeof(uint16_t)+sizeof(float));
+    return uint64_t(kv_ring_rows(context, window))*kv_heads*head_dim*layers.size()*(sizeof(uint16_t)+sizeof(float));
 }
 
 uint64_t DraftPack::reserve_bytes(int context) const {

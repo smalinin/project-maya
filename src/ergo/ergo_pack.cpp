@@ -359,7 +359,7 @@ const Tensor& Pack::require(std::string_view name, std::initializer_list<uint64_
 }
 
 uint64_t Pack::layer_kv_bytes(size_t layer, int context) const {
-    return uint64_t(layers.at(layer).swa ? std::min(context, window) : context) * uint64_t(kv_heads)
+    return uint64_t(layers.at(layer).swa ? kv_ring_rows(context, window) : context) * uint64_t(kv_heads)
         * uint64_t(head_dim) * 2 * 2;
 }
 

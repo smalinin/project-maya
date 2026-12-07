@@ -40,6 +40,7 @@ public:
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
 
+    void restore_logits(int last_position, std::span<float> logits);
     void step(int token, int position, std::span<float> logits = {}, std::ostream* trace = nullptr);
     // Evaluate a contiguous provisional block. An output span may hold only the final
     // row (prefill), all rows (verification), or no rows. Commit one prefix before reuse.

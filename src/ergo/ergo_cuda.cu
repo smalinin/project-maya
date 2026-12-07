@@ -225,13 +225,12 @@ __global__ void kv_write(__half* k, __half* v, const float* key, const float* va
 template <bool Pending = false, bool Contiguous = false, bool WindowBatch = false>
 __global__ void scores(float* dst, const float* q, const __half* k, int head_dim, int kv_heads,
                        int ratio, int cap, int start, int count, const __half* batch = nullptr, int begin = 0) {
-    int stride=count;
+    const int stride=count;
     if constexpr (WindowBatch) {
         const int pos=start+int(blockIdx.z);
-        count=min(pos+1,cap);
+        count=min(pos+1,stride);
         start=pos+1-count;
-        stride=cap;
-        dst+=size_t(blockIdx.z)*gridDim.y*cap;
+        dst+=size_t(blockIdx.z)*gridDim.y*stride;
         q+=size_t(blockIdx.z)*gridDim.y*head_dim;
     }
     const int qh = blockIdx.y, kh = qh / ratio, lane = threadIdx.x & 31;
@@ -387,13 +386,12 @@ __global__ void tiled_attention_merge(float* out,const float* partial,int heads,
 template <bool Pending = false, bool WindowBatch = false>
 __global__ void mix_values(float* dst, const float* attn, const __half* v, int width, int kv_heads,
                            int ratio, int cap, int start, int count, const __half* batch = nullptr, int begin = 0) {
-    int stride=count;
+    const int stride=count;
     if constexpr (WindowBatch) {
         const int pos=start+int(blockIdx.z);
-        count=min(pos+1,cap);
+        count=min(pos+1,stride);
         start=pos+1-count;
-        stride=cap;
-        attn+=size_t(blockIdx.z)*gridDim.y*cap;
+        attn+=size_t(blockIdx.z)*gridDim.y*stride;
         dst+=size_t(blockIdx.z)*gridDim.y*width;
     }
     const int h = blockIdx.y, kh = h / ratio, c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -923,7 +921,7 @@ struct Weights {
     const uint8_t *rht_up{}, *rht_down{};
     __half *keys{}, *vals{};
     __half *batch_keys{}, *batch_vals{};
-    int cap{};
+    int window{}, ring{};
     struct SharedProjection {
         const uint8_t *up{}, *down{}, *norm{};
     } remote_ffn;
@@ -1089,7 +1087,7 @@ struct DraftCuda {
 
     const DraftPack& p;
     Dev& d;
-    const int ring;
+    const int window, ring;
     size_t bytes{};
     const uint8_t *fc{}, *enc_norm{}, *out_norm{}, *markov_row{}, *markov_head{}, *markov_bias{}, *conf{}, *conf_bias{};
     float *features{}, *injected{}, *norm{}, *state{}, *mask{}, *branch{}, *gate{}, *up{};
@@ -1101,7 +1099,7 @@ struct DraftCuda {
     std::vector<Layer> layers;
 
     DraftCuda(const DraftPack& pack, Dev& device, int context)
-        : p(pack), d(device), ring(p.capacity(context)), logits(size_t(p.vocab)) {
+        : p(pack), d(device), window(p.capacity(context)), ring(kv_ring_rows(context,p.window)), logits(size_t(p.vocab)) {
         d.select();
         const size_t start_bytes = d.allocated;
         const int kv = p.kv_heads*p.head_dim, q = p.heads*p.head_dim, n = p.embd, b = p.block;
@@ -1122,7 +1120,7 @@ struct DraftCuda {
         injected = d.alloc<float>(n); norm = d.alloc<float>(n); mask = d.alloc<float>(n);
         state = d.alloc<float>(size_t(n)*b); branch = d.alloc<float>(n);
         gate = d.alloc<float>(p.ff); up = d.alloc<float>(p.ff);
-        qkv = d.alloc<float>(size_t(q+2*kv)*b); scores = d.alloc<float>(size_t(p.heads)*(ring+b));
+        qkv = d.alloc<float>(size_t(q+2*kv)*b); scores = d.alloc<float>(size_t(p.heads)*(window+b));
         mix = d.alloc<float>(q);
         key_scratch = d.alloc<__half>(size_t(kv)*b);
         value_scratch = d.alloc<float>(size_t(kv)*b);
@@ -1175,7 +1173,7 @@ struct DraftCuda {
                 ds_kv_write<<<(kv+255)/256,256,0,s>>>(key_scratch,value_scratch,k,v,kv,j);
             }
             for (int j = 0; j < block; ++j) {
-                const int low = std::max(0,pos+j+1-ring), start = std::min(low,pos), prefix = pos-start;
+                const int low = std::max(0,pos+j+1-window), start = std::min(low,pos), prefix = pos-start;
                 const int first_in_block = low-start, span = prefix+block-first_in_block;
                 const int ratio = p.heads/p.kv_heads;
                 ds_scores<<<dim3((span+7)/8,p.heads),256,0,s>>>(scores,qkv+size_t(j)*stride,a.keys,
@@ -1275,6 +1273,7 @@ struct Model::Impl {
     std::vector<std::vector<int>> resident_slot;
     const uint8_t *emb{}, *out_norm{}, *out{};
     float* transfer{};
+    float* tail_states{};
     std::vector<bool> peer;
     bool pipeline{};
     ExpertProfile* profile;
@@ -1448,6 +1447,7 @@ struct Model::Impl {
             if (i+1 == layout.devices.size()) {
                 out = d->weight(p.output,reader); out_norm = d->weight(p.output_norm,reader);
                 d->logits = d->alloc<float>(size_t(p.vocab));
+                tail_states = d->alloc<float>(size_t(tail_state_rows(ctx))*p.embd);
             }
             if (i != 0) {
                 int access = 0;
@@ -1473,8 +1473,9 @@ struct Model::Impl {
                 d->gated_norm(t.ffn_post,t.ffn_resid,t.raw_ffn_gate,reader,z.fp,z.fr);
                 z.up = d->weight(t.up,reader); z.down = d->weight(t.down,reader); z.router = d->weight(t.router,reader);
                 z.expn = d->weight(t.exp_norm,reader); z.sharedn = d->weight(t.shared_norm,reader);
-                z.cap = t.swa ? std::min(ctx, p.window) : ctx;
-                z.keys = d->alloc<__half>(size_t(z.cap)*kv); z.vals = d->alloc<__half>(size_t(z.cap)*kv);
+                z.window = t.swa ? std::min(ctx, p.window) : ctx;
+                z.ring = kv_ring_rows(ctx,z.window);
+                z.keys = d->alloc<__half>(size_t(z.ring)*kv); z.vals = d->alloc<__half>(size_t(z.ring)*kv);
                 if (batch > 1) {
                     z.batch_keys = d->alloc<__half>(size_t(batch)*kv);
                     z.batch_vals = d->alloc<__half>(size_t(batch)*kv);
@@ -1547,7 +1548,7 @@ struct Model::Impl {
             ck(cudaMemcpy(draft->mask,anchor_row.data(),size_t(p.embd)*sizeof(float),cudaMemcpyHostToDevice),
                "upload Ergo DSpark mask embedding");
             std::cout << "NOTE Ergo DSpark loaded on GPU " << d.id
-                      << " (window " << draft->ring << ", block " << draft_pack->block << ")" << std::endl;
+                      << " (window " << draft->window << ", block " << draft_pack->block << ")" << std::endl;
         }
         const size_t bytes = sizeof(float)*size_t(p.embd)*batch;
         pipeline = provision_pipeline && dev.size()>1 && !draft && batch>1;
@@ -1690,7 +1691,7 @@ struct Model::Impl {
             trace_row(d,*trace,pos,l,"k",k,kv);
         }
         kv_write<<<(kv+255)/256,256,0,s>>>(Pending ? z.batch_keys : z.keys,Pending ? z.batch_vals : z.vals,
-                                           k,v,kv,Pending ? pos-begin : pos%z.cap);
+                                           k,v,kv,Pending ? pos-begin : pos%z.ring);
     }
 
     template <bool Pending>
@@ -1713,7 +1714,7 @@ struct Model::Impl {
     void layer_mix(Dev& d, size_t l, int pos, const float* q, float* attn, int begin) {
         const auto& z = w[l];
         const auto s = d.stream;
-        const int count = std::min(pos + 1, z.cap), start = pos + 1 - count;
+        const int count = std::min(pos + 1, z.window), start = pos + 1 - count;
         const int ratio = p.heads / p.kv_heads;
         if constexpr (!Pending) {
             if (kv_tile_min && decode && !draft && !p.layers[l].swa && count>=kv_tile_min &&
@@ -1728,17 +1729,17 @@ struct Model::Impl {
             if (kv_split_min && decode && !draft && !p.layers[l].swa && p.head_dim==128 &&
                 count>=kv_split_min) {
                 scores<false,true><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,q,z.keys,p.head_dim,p.kv_heads,
-                                                                           ratio,z.cap,start,count);
+                                                                           ratio,z.ring,start,count);
                 softmax_mix_global<<<p.heads,256,0,s>>>(attn,d.score,z.vals,count,p.kv_heads,ratio);
                 ++d.stat.tg_kv_split;
                 return;
             }
         }
         scores<Pending><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,q,z.keys,p.head_dim,p.kv_heads,
-                                                            ratio,z.cap,start,count,z.batch_keys,begin);
+                                                            ratio,z.ring,start,count,z.batch_keys,begin);
         softmax<<<p.heads,256,0,s>>>(d.score,count);
         mix_values<Pending><<<dim3((p.head_dim+127)/128,p.heads),128,0,s>>>(attn,d.score,z.vals,p.head_dim,p.kv_heads,
-                                                                        ratio,z.cap,start,count,z.batch_vals,begin);
+                                                                        ratio,z.ring,start,count,z.batch_vals,begin);
     }
 
     void ffn_input(Dev& d, const Layer& t, const Weights& z, const float* attn,
@@ -2110,14 +2111,14 @@ struct Model::Impl {
             ++d.stat.pp_swa_batches;
             for (int j=0;j<count;j+=prefill_swa_queries) {
                 const int rows=std::min(prefill_swa_queries,count-j);
-                const dim3 grid((z.cap+7)/8,p.heads,rows);
+                const dim3 grid((z.window+7)/8,p.heads,rows);
                 const size_t off=size_t(j)*p.heads*p.head_dim;
                 const int ratio=p.heads/p.kv_heads;
                 scores<true,false,true><<<grid,256,0,d.stream>>>(d.prefill_scores,d.prefill_q+off,z.keys,
-                    p.head_dim,p.kv_heads,ratio,z.cap,pos+j,z.cap,z.batch_keys,pos);
-                swa_prompt_softmax<<<dim3(p.heads,rows),256,0,d.stream>>>(d.prefill_scores,pos+j,p.heads,z.cap);
+                    p.head_dim,p.kv_heads,ratio,z.ring,pos+j,z.window,z.batch_keys,pos);
+                swa_prompt_softmax<<<dim3(p.heads,rows),256,0,d.stream>>>(d.prefill_scores,pos+j,p.heads,z.window);
                 mix_values<true,true><<<dim3(1,p.heads,rows),128,0,d.stream>>>(d.prefill_out+off,d.prefill_scores,z.vals,
-                    p.head_dim,p.kv_heads,ratio,z.cap,pos+j,z.cap,z.batch_vals,pos);
+                    p.head_dim,p.kv_heads,ratio,z.ring,pos+j,z.window,z.batch_vals,pos);
             }
         } else if (prefill_attention==PrefillAttention::tiled && d.flash_capable && pos+count>=1024) {
             ++d.stat.pp_tiled_batches;
@@ -2393,6 +2394,35 @@ struct Model::Impl {
         }
     }
 
+    // Only committed final-layer states enter this ring. A strict truncation
+    // can then re-project the original state without replaying even the last token.
+    void save_tail(Dev& d, int pos, int count, const float* states) {
+        const int rows = tail_state_rows(ctx);
+        for (int j = std::max(0,count-rows); j < count;) {
+            const int slot = (pos+j)%rows, take = std::min(rows-slot,count-j);
+            ck(cudaMemcpyAsync(tail_states+size_t(slot)*p.embd,states+size_t(j)*p.embd,
+                               size_t(take)*p.embd*sizeof(float),cudaMemcpyDeviceToDevice,d.stream),
+               "retain Ergo tail states");
+            j += take;
+        }
+    }
+
+    void project_output(Dev& d, const float* state) {
+        rms<<<1,256,0,d.stream>>>(d.x,state,f32(out_norm),p.embd,p.epsilon,nullptr,nullptr,1,false);
+        mv(d,*p.output,out,d.x,d.logits);
+    }
+
+    void restore_logits(int pos, std::span<float> logits) {
+        if (batch_size || pos<0 || pos>=ctx || logits.size()!=size_t(p.vocab))
+            throw std::runtime_error("invalid Ergo tail position or logits size");
+        auto& d = *dev.back();
+        d.select();
+        project_output(d,tail_states+size_t(pos%tail_state_rows(ctx))*p.embd);
+        ck(cudaMemcpyAsync(logits.data(),d.logits,logits.size_bytes(),cudaMemcpyDeviceToHost,d.stream),
+           "restore Ergo tail logits");
+        d.sync();
+    }
+
     void step(int token, int pos, std::span<float> logits, std::ostream* trace) {
         if (batch_size || token < 0 || token >= p.vocab || pos < 0 || pos >= ctx ||
             (!logits.empty() && logits.size() != size_t(p.vocab)))
@@ -2430,10 +2460,10 @@ struct Model::Impl {
                 d.timeline.leave(TgPhase::edge,d.stream);
                 ck(cudaMemcpyAsync(transfer,d.state,bytes,cudaMemcpyDeviceToHost,d.stream),"download peer activations");
             }
+            if (i+1 == dev.size()) save_tail(d,pos,1,d.state);
             if (i+1 == dev.size() && !logits.empty()) {
                 d.timeline.leave(TgPhase::lm_head,d.stream);
-                rms<<<1,256,0,d.stream>>>(d.x,d.state,f32(out_norm),p.embd,p.epsilon,nullptr,nullptr,1,false);
-                mv(d,*p.output,out,d.x,d.logits);
+                project_output(d,d.state);
                 d.timeline.mark(TgPhase::edge,d.stream);
                 ck(cudaMemcpyAsync(logits.data(),d.logits,logits.size_bytes(),cudaMemcpyDeviceToHost,d.stream),"download Ergo logits");
             }
@@ -2489,8 +2519,7 @@ struct Model::Impl {
         const int first = all ? 0 : count-1;
         for (int j = first; j < count; ++j) {
             const auto* state = d.batch_state+size_t(j)*p.embd;
-            rms<<<1,256,0,d.stream>>>(d.x,state,f32(out_norm),p.embd,p.epsilon,nullptr,nullptr,1,false);
-            mv(d,*p.output,out,d.x,d.logits);
+            project_output(d,state);
             ck(cudaMemcpyAsync(logits.data()+size_t(j-first)*p.vocab,d.logits,
                                size_t(p.vocab)*sizeof(float),cudaMemcpyDeviceToHost,d.stream),"download batch Ergo logits");
         }
@@ -2533,8 +2562,8 @@ struct Model::Impl {
             const auto& z = w[l];
             // In a small SWA window an entire prefix may wrap. Keep only the
             // newest cap rows, copying at most two non-overlapping spans.
-            for (int j = std::max(0,prefix-z.cap); j < prefix;) {
-                const int slot = (pos+j)%z.cap, take = std::min(z.cap-slot,prefix-j);
+            for (int j = std::max(0,prefix-z.ring); j < prefix;) {
+                const int slot = (pos+j)%z.ring, take = std::min(z.ring-slot,prefix-j);
                 const size_t n = size_t(take)*kv*sizeof(__half), src = size_t(j)*kv, dst = size_t(slot)*kv;
                 ck(cudaMemcpyAsync(z.keys+dst,z.batch_keys+src,n,cudaMemcpyDeviceToDevice,d.stream),"commit Ergo K");
                 ck(cudaMemcpyAsync(z.vals+dst,z.batch_vals+src,n,cudaMemcpyDeviceToDevice,d.stream),"commit Ergo V");
@@ -2543,6 +2572,7 @@ struct Model::Impl {
             if (learning && p.layers[l].router)
                 profile->observe(l,std::span(route_history()+l*d.experts.size(),size_t(prefix)*p.top_k),decode);
         }
+        if (i+1 == dev.size()) save_tail(d,pos,prefix,d.batch_state);
         if (i+1 == dev.size() && draft) {
             const size_t stride = size_t(p.embd)*draft->p.taps.size();
             for (int j = std::max(0,prefix-draft->ring); j < prefix; ++j)
@@ -2666,6 +2696,7 @@ Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s
                                   provision_pipeline,experts,mxfp8,profile_residency,record_split)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
+void Model::restore_logits(int pos, std::span<float> logits) { impl_->restore_logits(pos,logits); }
 void Model::eval_batch(std::span<const int> tok, int pos, std::span<float> logits, bool all, std::ostream* trace) {
     impl_->eval_batch(tok,pos,logits,all,trace);
 }

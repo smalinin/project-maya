@@ -45,6 +45,7 @@ Placement place(const Pack& p, int ctx, const std::vector<uint64_t>& budgets,
         if (a == 0) v.fixed += p.embedding->stored_bytes();
         if (b == n) v.fixed += p.output_norm->bytes + p.output->stored_bytes();
         v.kv = kv[b] - kv[a];
+        if (b == n) v.kv += uint64_t(tail_state_rows(ctx))*p.embd*sizeof(float);
         for (size_t i = a; i < b; ++i) v.staging = std::max(v.staging, p.layers[i].expert_bytes);
         if (batch > 1) {
             // Activations, routers, per-expert results, and provisional K/V for each layer.
