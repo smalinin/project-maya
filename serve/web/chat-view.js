@@ -151,7 +151,7 @@ class Answer extends Component {
       const body = d.querySelector(".think__body");
       if (d.open && body.dataset.pending) { body.textContent = this.props.m.reasoning; delete body.dataset.pending; }
     };
-    // the answer's numbers (tokens, speed, the prompt read): behind the info button, a tap or a click shows them
+    // a tap or click on the info button shows the model and the answer's token and timing details
     this.info = (open) => {
       const pop = this.pop, btn = this.infoBtn;
       if (!pop || open === !pop.hidden) return;
@@ -198,7 +198,7 @@ class Answer extends Component {
     if (!this.base) return;
     const streaming = !!S.busy && S.busy.msg === m;
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show].join("|");
+                 m.error, m.meta, m.model, m.stopped, streaming, last, !!S.busy, P.show].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
     const det = this.det;
@@ -232,9 +232,10 @@ class Answer extends Component {
     }
     body.classList.toggle("is-streaming", streaming && !!m.text);
     const acts = this.acts;
-    // (a stop stays in sight; the numbers go behind the info button, a line each)
+    // (a stop stays in sight; the model and the numbers go behind the info button, a line each)
     acts.querySelector(".answer__meta").textContent = !streaming && m.stopped ? "Stopped" : "";
     const lines = streaming ? [] : (m.meta || "").split(" · ").filter(Boolean).map((t) => t[0].toUpperCase() + t.slice(1));
+    if (!streaming && (m.model || lines.length)) lines.unshift(`Model: ${m.model || "Not recorded"}`);
     this.infoBtn.hidden = !lines.length;
     if (!lines.length) this.info(false);
     if (this.pop.dataset.text !== lines.join("\n")) {
@@ -256,7 +257,7 @@ class Answer extends Component {
         <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${regenerate}><${Icon} name="refresh" sm/></button>
         <span class="anchor">
           <button type="button" class="icon-btn icon-btn--sm" data-a="info" ref=${(e) => { this.infoBtn = e; }} hidden aria-label="About this answer"
-            title="Tokens and speed" aria-haspopup="dialog" aria-expanded="false" onClick=${() => this.info(this.pop.hidden)}><${Icon} name="info" sm/></button>
+            title="Model, tokens and speed" aria-haspopup="dialog" aria-expanded="false" onClick=${() => this.info(this.pop.hidden)}><${Icon} name="info" sm/></button>
           <div class="answer__pop" role="dialog" aria-label="About this answer" hidden ref=${(e) => { this.pop = e; }}></div></span>
         <span class="answer__meta"></span></div>
     </article>`;

@@ -463,13 +463,14 @@ function gpuDetail(g, segs, m) {
     weights: "attention, shared experts and the other dense tensors",
     kv: (kvWindow(eng, ctx) ? `${ctxfmt(kvWindow(eng, ctx))} of ${ctxfmt(ctx)} positions here, the rest in RAM` : `${ctxfmt(ctx)} positions`) +
         (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : ""),
-    act: "one token's working buffers",
+    act: eng.engine_kind === "mm3" ? "working buffers for intermediate calculations" : "one token's working buffers",
     prompt: eng.engine_kind === "ergo" ? "workspace for prompt attention and batched projections"
       : "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",
     drafter: ["ik2", "ergo"].includes(eng.engine_kind) ? eng.drafter_name
       : [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
     pool: [g.slots ? `${fmt(g.slots)} expert slots` : "", g.cache_slots != null ? `${fmt(g.cache_slots)} dynamic` : "",
+           eng.engine_kind === "mm3" ? "resident expert weights and upload buffers" : "",
            g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : ""].filter(Boolean).join(" · "),
     helper: "separate helper expert pool; CPU backing available for fallback",
     vision: g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process",

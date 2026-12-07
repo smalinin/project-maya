@@ -494,6 +494,14 @@ class GpuMap(unittest.TestCase):
         self.assertIsNone(self.gm.parse("INFO context=32768"))
         self.assertEqual(self.gm.pci_key("00000000:0A:00.0"), "0000:0a:00")
 
+    def test_minimax_layer_split_expert_pool(self):
+        fixed = f"VRAM dev=0 total={48 * GB} free={2 * GB} weights={2 * GB} kv={GB} slots=1328 tp_n=1 "
+        card = self.gm.view([self.gm.parse(fixed + f"act={2 * GB} pool={40 * GB} prompt=0")], [], engine_pid=100)[0]
+        self.assertEqual({k: card["parts"][k] for k in ("act", "pool", "prompt")},
+                         {"act": 2 * GB, "pool": 40 * GB, "prompt": 0})
+        self.assertEqual(card["free"], 2 * GB)
+        self.assertEqual(sum(card["parts"].values()) + card["free"], card["total"])
+
     def test_hy4_tensor_parallel_lines(self):
         # maya-hy4's VRAM lines (Model::vram_lines): the head's GPU (the output head's share, the MTP block and its
         # scratch as the drafter, a helper's slices of the experts) and eight members of one tensor-parallel group, each
@@ -821,6 +829,64 @@ class PageLogic(unittest.TestCase):
                                encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_answer_persists_the_models_reported_by_live_and_resumed_streams(self):
+        got = self.node(r"""
+const {answer, newChatObj} = await import(web + "/chats.js");
+const {db} = await import(web + "/lib.js");
+const saves = [];
+db.put = async chat => saves.push(chat.messages.at(-1));
+globalThis.requestAnimationFrame = noop;
+const s = st.S;
+s.health.model = "current-model";
+s.current = newChatObj();
+s.current.messages.push({role: "user", text: "What is running?"});
+let used = "model-from-live-stream";
+globalThis.fetch = async path => {
+  if (path === "api/tokens") return Response.json({tokens: 20});
+  const first = {id: "job1", ...(used ? {model: used} : {}), choices: [{delta: {content: "An answer."}}]};
+  return new Response(`data: ${JSON.stringify(first)}\n\ndata: [DONE]\n\n`);
+};
+await answer();
+const live = s.current.messages.at(-1).model;
+const pending = saves.find(m => m.pending).model;
+const saved = saves.at(-1).model;
+s.health.model = "different-current-model";
+s.current.messages.push({role: "assistant", id: "old-answer", pending: true, job: "old-job"});
+used = "model-from-replayed-stream";
+await answer("old-job");
+const replayed = saves.at(-1).model;
+Object.assign(s.current.messages.at(-1), {pending: true, job: "old-job"});
+used = null;
+await answer("old-job");
+console.log(JSON.stringify({live, pending, saved, replayed, resumed: saves.at(-1).model}));
+""")
+        self.assertEqual(got, {"live": "model-from-live-stream", "pending": "model-from-live-stream",
+                               "saved": "model-from-live-stream", "replayed": "model-from-replayed-stream",
+                               "resumed": "model-from-replayed-stream"})
+
+    def test_browser_font_applies_immediately_and_survives_reload(self):
+        got = self.node(r"""
+const {readFileSync} = await import("node:fs");
+const start = new Function(readFileSync(new URL(web + "/index.html"), "utf8").match(/<script>([\s\S]*?)<\/script>/)[1]);
+const values = new Map();
+globalThis.localStorage = {getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, v),
+                           removeItem: k => values.delete(k)};
+const defaultFont = st.fontChoice();
+st.setFont("system");
+const active = [st.fontChoice(), el.dataset.font, values.get("maya.font")];
+delete el.dataset.font;
+start();
+const reloaded = st.fontChoice();
+st.setFont("default");
+start();
+const restored = [st.fontChoice(), el.dataset.font ?? null, values.has("maya.font")];
+localStorage.setItem = () => { throw new Error("storage disabled"); };
+st.setFont("system");
+console.log(JSON.stringify({defaultFont, active, reloaded, restored, noStorage: st.fontChoice()}));
+""")
+        self.assertEqual(got, {"defaultFont": "default", "active": ["system", "system", "system"], "reloaded": "system",
+                               "restored": ["default", None, False], "noStorage": "system"})
 
     def test_ergo_panel_separates_resident_experts_prefill_and_decode(self):
         got = self.node("""

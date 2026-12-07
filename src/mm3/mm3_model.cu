@@ -398,8 +398,8 @@ struct Model::Impl {
     std::vector<std::string> info;
     std::vector<std::string> vram;   // the Monitor's VRAM lines (serve/gpu_map.py), measured at the load's end
     // dalloc's bytes by what they hold, a device id's (the dense weights: upload_mat's / upload_f32's tally)
-    enum { kAW, kAKV, kAAct, kAPool, kADraft, kAN };
-    int acat = kAAct;
+    enum AccountCategory { kAW, kAKV, kAAct, kAPool, kADraft, kAN };
+    AccountCategory acat = kAAct;
     std::map<int, std::array<size_t, kAN>> acct;
     std::map<int, size_t> acct_kvh;
     uint8_t* kv_host = nullptr;      // KV streaming: every layer's whole K / V cache (pinned, mapped)
@@ -576,7 +576,7 @@ struct Model::Impl {
     }
 
     template <class T>
-    bool dalloc(int dev, T*& p, size_t n, std::string& err) {
+    bool dalloc(int dev, T*& p, size_t n, std::string& err, AccountCategory category) {
         void* v = nullptr;
         if (cudaMalloc(&v, std::max<size_t>(n * sizeof(T), 16)) != cudaSuccess) {
             err = "CUDA" + std::to_string(dev) + ": out of device memory (" + std::to_string(n * sizeof(T) >> 20) +
@@ -585,9 +585,13 @@ struct Model::Impl {
         }
         owned.push_back(v);
         owned_dev.push_back(dev);
-        acct[dev][(size_t) acat] += std::max<size_t>(n * sizeof(T), 16);
+        acct[dev][(size_t) category] += std::max<size_t>(n * sizeof(T), 16);
         p = (T*) v;
         return true;
+    }
+    template <class T>
+    bool dalloc(int dev, T*& p, size_t n, std::string& err) {
+        return dalloc(dev, p, n, err, acat);
     }
     void own_since(size_t n0, int dev) {
         while (owned_dev.size() < owned.size()) owned_dev.push_back(dev);
@@ -1654,7 +1658,7 @@ struct Model::Impl {
                 Layer& l = L[(size_t) moe_layers[i]];
                 l.res_slot.assign((size_t) g.n_exp, -1);
                 l.res_ids.clear();
-                if (nres[i] > 0 && !dalloc(d.id, l.res_base, (size_t) nres[i] * l.blob, err)) return false;
+                if (nres[i] > 0 && !dalloc(d.id, l.res_base, (size_t) nres[i] * l.blob, err, kAPool)) return false;
                 for (int sl = 0; sl < nres[i]; ++sl) {
                     const int e = have_prof ? chosen[i][(size_t) sl] : sl;
                     l.res_slot[(size_t) e] = sl;

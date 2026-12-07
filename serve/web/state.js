@@ -132,6 +132,17 @@ export function setScheme(c) {
   emit();
 }
 
+// Appearance's font is set on the root before first paint (index.html), and changed here without a reload.
+export function fontChoice() { return document.documentElement.dataset.font === "system" ? "system" : "default"; }
+export function setFont(choice) {
+  const root = document.documentElement;
+  const system = choice === "system";
+  if (system) root.dataset.font = "system";
+  else delete root.dataset.font;
+  try { if (system) localStorage.setItem("maya.font", "system"); else localStorage.removeItem("maya.font"); } catch (e) { /* this tab only */ }
+  emit();
+}
+
 // ------------------------------------------------------------------ the chat settings (each model keeps its own)
 // thinking: GLM's own levels - none (Off), low, high, max - and DeepSeek's by the same names; MiniMax-M3.1's: Off, Auto
 // (no effort named: its template's default, the default here) and its card's five efforts, each in its template's

@@ -87,6 +87,12 @@
   color-scheme:dark;
 }
 
+/* Use the same sans-serif and code font stacks as the llama.cpp web UI. */
+:root[data-font="system"]{
+  --st-font:ui-sans-serif,system-ui,sans-serif,"Apple Color Emoji","Segoe UI Emoji","Segoe UI Symbol","Noto Color Emoji";
+  --st-font-mono:ui-monospace,SFMono-Regular,"SF Mono",Monaco,"Cascadia Code","Roboto Mono",Consolas,"Liberation Mono",Menlo,monospace;
+}
+
 /* color - light */
 [data-theme="light"]{
   --st-side:#f7f7f9;

@@ -470,6 +470,8 @@ export async function answer(resumeJob = null) {
         let j;
         try { j = JSON.parse(data); } catch (e) { continue; }
         nRecv++;
+        // The server identifies the model that produced this answer, even when replaying it after a model switch.
+        if (!m.model && typeof j.model === "string" && j.model.trim()) m.model = j.model.trim();
         if (j.id && !jobId) {
           jobId = j.id;
           S.busy.job = jobId;
@@ -742,7 +744,10 @@ export async function clearBrowser() {
   if (!ok) return;
   try { await db.clear(); } catch (e) { /* nothing stored there */ }
   try {
-    for (const k of Object.keys(localStorage)) if ((k.startsWith("maya.") || k.startsWith("strata.")) && k !== "maya.theme" && k !== "maya.scheme") localStorage.removeItem(k);
+    const appearance = new Set(["maya.theme", "maya.scheme", "maya.font"]);
+    for (const k of Object.keys(localStorage)) {
+      if ((k.startsWith("maya.") || k.startsWith("strata.")) && !appearance.has(k)) localStorage.removeItem(k);
+    }
   } catch (e) { /* ignore */ }
   location.reload();
 }

@@ -7,8 +7,8 @@
 // on the list of pages and a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
 import {MOD, SUPPORT_URL, api, ctxfmt, fmt, gb, isPhone, modelName, store} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, schemeChoice, setScheme, setTheme,
-        themeChoice, thinkTitles, toast} from "./state.js";
+import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, fontChoice, presetOf, resetPrefs, savePrefs,
+        schemeChoice, setFont, setScheme, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
 import {GLM_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
         budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
@@ -65,6 +65,9 @@ function General() {
     <${Row} label="Colours" sub="Default: neutral greys with violet as the accent. Violet: violet-tinted surfaces and a soft glow.">
       <${Seg} label="Colours" value=${schemeChoice()} onChange=${setScheme}
         options=${[{id: "default", label: "Default"}, {id: "violet", label: "Violet"}]}/><//>
+    <${Row} label="Font" sub="Maya default uses Outfit. System uses your browser's system fonts, like the llama.cpp web UI.">
+      <${Seg} label="Font" value=${fontChoice()} onChange=${setFont}
+        options=${[{id: "default", label: "Maya default"}, {id: "system", label: "System"}]}/><//>
     <${Row} label="Show thinking as it's written" sub="It folds away into “Thought for …” once the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//><//>
     ${isPhone() ? null   /* (a phone: Enter is a new line and there are no shortcuts to list) */
