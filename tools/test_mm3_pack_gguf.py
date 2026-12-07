@@ -19,7 +19,7 @@ PACK = HERE / "mm3" / "pack_gguf.py"
 
 # ggml type -> (values a block, bytes a block)
 BLOCK = {0: (1, 4), 30: (1, 2), 8: (32, 34), 12: (256, 144), 13: (256, 176), 14: (256, 210),
-         16: (256, 66), 19: (256, 50), 40: (64, 36)}
+         16: (256, 66), 19: (256, 50), 39: (32, 17), 40: (64, 36)}
 D, F, FD, E, NL, LEAD, VOCAB = 256, 256, 512, 4, 3, 1, 8
 
 
@@ -284,25 +284,26 @@ class PackGguf(unittest.TestCase):
             p.write_bytes(p.read_bytes()[:g.data_start + 2])
             self.assertIsNotNone(short(Gguf(p)))
 
-    def test_nvfp4_experts_keep_source_bytes_and_scales(self):
+    def test_fp4_experts_keep_source_bytes_and_scales(self):
         from tools.ds4.pack_gguf import Gguf, short
-        with tempfile.TemporaryDirectory() as tmp:
-            m = model(pathlib.Path(tmp), scales=True, metadata_only=True, expert_types=(40, 40, 40))
-            r = run(m, "--text-only")
-            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-            files, ts = tensors(m / "maya-mm3")
-            for layer in range(LEAD, NL):
-                for role, source in (("w1", "gate"), ("w3", "up"), ("w2", "down")):
-                    first = ts[f"language_model.model.layers.{layer}.block_sparse_moe.experts.0.{role}.weight"]
-                    g = Gguf(m / files[first[1]])
-                    self.assertIsNone(short(g))
-                    info = next(t for t in g.tensors if t[0] == f"blk.{layer}.ffn_{source}_exps.weight")
-                    for e in range(E):
-                        prefix = f"language_model.model.layers.{layer}.block_sparse_moe.experts.{e}.{role}"
-                        t, scale = ts[prefix + ".weight"], ts[prefix + ".scale"]
-                        nb = D * F // 64 * 36
-                        self.assertEqual((t[0], t[2], t[3]), ("NVFP4", g.data_start + info[3] + e * nb, nb))
-                        self.assertEqual((scale[0], scale[3], scale[4]), ("F32", 4, [1]))
+        for typ, name, block, size in ((39, "MXFP4", 32, 17), (40, "NVFP4", 64, 36)):
+            with tempfile.TemporaryDirectory() as tmp:
+                m = model(pathlib.Path(tmp), scales=True, metadata_only=True, expert_types=(typ, typ, typ))
+                r = run(m, "--text-only")
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                files, ts = tensors(m / "maya-mm3")
+                for layer in range(LEAD, NL):
+                    for role, source in (("w1", "gate"), ("w3", "up"), ("w2", "down")):
+                        first = ts[f"language_model.model.layers.{layer}.block_sparse_moe.experts.0.{role}.weight"]
+                        g = Gguf(m / files[first[1]])
+                        self.assertIsNone(short(g))
+                        info = next(t for t in g.tensors if t[0] == f"blk.{layer}.ffn_{source}_exps.weight")
+                        for e in range(E):
+                            prefix = f"language_model.model.layers.{layer}.block_sparse_moe.experts.{e}.{role}"
+                            t, scale = ts[prefix + ".weight"], ts[prefix + ".scale"]
+                            nb = D * F // block * size
+                            self.assertEqual((t[0], t[2], t[3]), (name, g.data_start + info[3] + e * nb, nb))
+                            self.assertEqual((scale[0], scale[3], scale[4]), ("F32", 4, [1]))
 
     def test_truncated_nvfp4_data_is_rejected(self):
         from tools.ds4.pack_gguf import Gguf, short

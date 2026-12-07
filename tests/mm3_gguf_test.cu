@@ -122,6 +122,7 @@ std::vector<uint8_t> q_rand(int type, int n, int k) {
     for (size_t o = 0; o < w.size(); o += bb) {
         const float d = 0.001f + 0.002f * std::fabs(frand());
         switch (type) {
+            case iq::kMXFP4: w[o] = (uint8_t) (115 + rng() % 3); break;
             case iq::kNVFP4:
                 for (int i = 0; i < 4; ++i) w[o + i] = (uint8_t) (1 + rng() % 7);
                 break;
@@ -198,6 +199,33 @@ double dot(const float* w, const float* x, int k) {
 
 // ---------------------------------------------------------------- the dense types
 const int kDense[] = {iq::kQ4_K, iq::kQ5_K, iq::kQ6_K, iq::kQ8_0};
+
+// MXFP4 blocks have odd byte strides. Exercise all finite E8M0 exponents, subnormals, and every E2M1 code.
+// High exponents overflow FP16, as they do in ggml; the F32 decoders retain ggml's bit patterns.
+void test_mxfp4_decode(cudaStream_t s) {
+    const int k = 32 * 256, n = 1;
+    std::vector<uint8_t> w(iq::row_bytes(iq::kMXFP4, k));
+    for (int b = 0; b < 256; ++b) {
+        w[b * 17] = (uint8_t) (b % 255);
+        for (int i = 0; i < 16; ++i) w[b * 17 + 1 + i] = (uint8_t) (i | ((15 - i) << 4));
+    }
+    const auto want = deq(iq::kMXFP4, w, k);
+    uint8_t* dw = dev(w);
+    float *dsub = dev(std::vector<float>(k)), *dtile = dev(std::vector<float>(k));
+    uint16_t* d16 = dev(std::vector<uint16_t>(k));
+    const bool decoded = iq::decode_values(iq::kMXFP4, dw, k, n, dsub, dtile, s);
+    const bool half = iq::f16_rows(iq::kMXFP4, dw, k, n, d16, k, s);
+    CU(cudaStreamSynchronize(s));
+    const auto sub = host(dsub, k), tile = host(dtile, k);
+    const auto h16 = host(d16, k);
+    std::vector<uint16_t> want16(k);
+    for (int i = 0; i < k; ++i) want16[i] = f2h(want[i]);
+    if (!decoded || !half) ++g_fail;
+    same("MXFP4 E8M0/E2M1 token decode = ggml", sub.data(), want.data(), k * sizeof(float));
+    same("MXFP4 E8M0/E2M1 prefill decode = ggml", tile.data(), want.data(), k * sizeof(float));
+    same("MXFP4 E8M0/E2M1 FP16 rows = ggml", h16.data(), want16.data(), k * sizeof(uint16_t));
+    cudaFree(dw), cudaFree(dsub), cudaFree(dtile), cudaFree(d16);
+}
 
 // All UE4M3 scale bytes, including zero, subnormals and 0x7f, with every E2M1 code in both nibbles.
 // Check both decoders independently against ggml: generation's packed int8 codes and prefill's FP16 rows.
@@ -852,9 +880,10 @@ void test_experts(int tg, int tu, int td, cudaStream_t s, bool scaled = false) {
             mm3::gg_run(lane, D, F, lim, ex, x.data(), out.data());
             std::vector<double> dref(D);
             for (int d = 0; d < D; ++d) dref[d] = (double) tok[d] - sh[d];
-            const bool nv = tg == iq::kNVFP4 || tu == iq::kNVFP4 || td == iq::kNVFP4;
-            if (nv) {
-                // ggml's NVFP4 CPU dot takes Q8_0 activations; the GPU token path takes Q8_K, as other experts do.
+            const auto fp4 = [](int type) { return type == iq::kMXFP4 || type == iq::kNVFP4; };
+            const bool cpu_q8_0 = fp4(tg) || fp4(tu) || fp4(td);
+            if (cpu_q8_0) {
+                // ggml's FP4 CPU dots take Q8_0 activations; the GPU token path takes Q8_K, as other experts do.
                 // Verify the CPU lane independently on its own rounded activations, with ggml-decoded weights.
                 std::fill(dref.begin(), dref.end(), 0.0);
                 const auto xg = cpu_round(f.act[0], x.data(), D), xu = cpu_round(f.act[1], x.data(), D);
@@ -871,7 +900,7 @@ void test_experts(int tg, int tu, int td, cudaStream_t s, bool scaled = false) {
                         dref[d] += pw[i] * dot(E.row(e, 2, d), hr.data(), F) * E.scale(e, 2);
                 }
             }
-            std::snprintf(what, sizeof what, "%s CPU lane token = %s", name, nv ? "ggml reference" : "the device's");
+            std::snprintf(what, sizeof what, "%s CPU lane token = %s", name, cpu_q8_0 ? "ggml reference" : "the device's");
             expect(what, out.data(), dref.data(), dref.size(), 2e-3);
             // a window: tokens 0..2, each with its own experts (their union), users in slot order
             std::vector<mm3::CpuExpert> wx;
@@ -1003,6 +1032,11 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "--nvfp4") {
         test_nvfp4_decode(s);
         test_experts(iq::kNVFP4, iq::kNVFP4, iq::kNVFP4, s, true);
+    }
+    if (only.empty() || only == "--mxfp4") {
+        test_mxfp4_decode(s);
+        test_experts(iq::kMXFP4, iq::kMXFP4, iq::kMXFP4, s, true);
+        test_experts(iq::kMXFP4, iq::kQ3_K, iq::kMXFP4, s, true);
     }
     if (only.empty() || only == "--float" || only == "--dense") test_float_dense(s);
     if (only.empty() || only == "--dense") test_dense(s);

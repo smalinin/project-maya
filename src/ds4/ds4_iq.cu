@@ -83,9 +83,7 @@ template <> struct Ty<kQ6_K> { static constexpr int B = 210, TAB = 0, MIN = 0; }
 template <> struct Ty<kQ8_0> { static constexpr int B = 34, TAB = 0, MIN = 0; };
 // NVFP4: four UE4M3 scales, each covering 16 E2M1 values (8 packed bytes), 64 values per block.
 template <> struct Ty<kNVFP4> { static constexpr int B = 36, TAB = 0, MIN = 0; };
-// MXFP4 (ds4_gguf.cu's own kernels everywhere else): a block of 32 values, an E8M0 scale then 16 code bytes; the light
-// sets take it too
-constexpr int kMXFP4 = 39;
+// MXFP4: a block of 32 E2M1 values, an E8M0 scale then 16 code bytes.
 template <> struct Ty<kMXFP4> { static constexpr int B = 17, TAB = 0, MIN = 0; };
 template <int T> constexpr int kQK = T == kNVFP4 ? 64 : T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL ? 32 : 256;
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82 && sizeof(block_iq3_xxs) == 98 &&
@@ -93,7 +91,7 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82 && sizeof
                   sizeof(block_q2_K) == 84 && sizeof(block_q3_K) == 110 && sizeof(block_iq1_s) == 50 &&
                   sizeof(block_iq1_m) == 56 && sizeof(block_iq2_xs) == 74 && sizeof(block_q5_K) == 176 &&
                   sizeof(block_q6_K) == 210 && sizeof(block_q8_0) == 34 && sizeof(block_iq4_nl) == 18 &&
-                  sizeof(block_nvfp4) == 36,
+                  sizeof(block_mxfp4) == 17 && sizeof(block_nvfp4) == 36,
               "ggml's block sizes");
 static_assert(IQ1S_DELTA == 0.125f && IQ1M_DELTA == 0.125f, "IQ1's delta: the codes 8 g +- 1 below");
 
@@ -248,6 +246,10 @@ __device__ __forceinline__ void iq1_decode(const Raw1& r, int kb, const uint32_t
     }
     (void) ib;
 }
+// ggml's E8M0_TO_FP32_HALF (the E2M1 lookup values are doubled).
+__device__ __forceinline__ float mxfp4_scale(uint32_t e) {
+    return __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+}
 template <int T, bool CT = false>
 __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, const uint32_t* tab, Sub& s) {
     const int ib = kb & 7;
@@ -261,8 +263,7 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
             s.q[i] = v.x;
             s.q[4 + i] = v.y;
         }
-        const uint32_t e = b[0];   // 2^(e - 128): ggml's GGML_E8M0_TO_FP32_HALF (the codes are the E2M1 values doubled)
-        s.d = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        s.d = mxfp4_scale(b[0]);
         s.s0 = s.s1 = 1;
         (void) ib;
         (void) tab;
@@ -608,7 +609,13 @@ template <int T>
 __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, int p, const uint32_t* tab, float* w) {
     const int ib = kb & 7;
     const uint8_t* b = row + (size_t) (kb / (kQK<T> / 32)) * Ty<T>::B;
-    if constexpr (T == kNVFP4) {
+    if constexpr (T == kMXFP4) {
+        const float d = mxfp4_scale(b[0]);
+        const int shift = 4 * (p >> 1);
+        const uint8_t* q = b + 1 + 8 * (p & 1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = d * (float) kvalues_mxfp4[(q[j] >> shift) & 15];
+    } else if constexpr (T == kNVFP4) {
         const int group = 2 * (kb & 1) + (p >> 1), shift = 4 * (p & 1);
         const float d = nvfp4_scale(b[group]);
 #pragma unroll
@@ -2018,6 +2025,7 @@ bool tc_ok() {
         case kIQ1_S: F(kIQ1_S); break;     \
         case kIQ1_M: F(kIQ1_M); break;     \
         case kIQ4_NL: F(kIQ4_NL); break;   \
+        case kMXFP4: F(kMXFP4); break;     \
         case kNVFP4: F(kNVFP4); break;     \
         default: return false;       \
     }
@@ -2347,8 +2355,7 @@ bool k_whole(int n_embd, int n_ff, int tg, int tu, int td) {
 }
 bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     const int K = gu ? a.n_embd : a.n_ff;
-    if (gu && a.act != kActSwiglu && (a.tg == kMXFP4 || (split_gu(a) && a.graw == nullptr))) return false;
-    if (gu && split_gu(a) && (a.graw == nullptr || a.tg == kMXFP4 || a.tu == kMXFP4)) return false;
+    if (gu && split_gu(a) && a.graw == nullptr) return false;
     LightBuf* b = light_buf(s, K);
     if (b == nullptr) return false;
     const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), (unsigned) (a.n_exp * kLightRows));
@@ -2379,18 +2386,10 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
         return true;
     }
     if (gu) {
-        if (a.tg == kMXFP4) {
-            launch_light<kMXFP4, true>(a, *b, s);
-            return true;
-        }
 #define LG_(T) launch_light<T, true>(a, *b, s)
         DS4_IQ_SWITCH_EXP(a.tg, LG_)
 #undef LG_
     } else {
-        if (a.td == kMXFP4) {
-            launch_light<kMXFP4, false>(a, *b, s);
-            return true;
-        }
 #define LD_(T) launch_light<T, false>(a, *b, s)
         DS4_IQ_SWITCH_EXP(a.td, LD_)
 #undef LD_
@@ -2676,6 +2675,7 @@ int block_bytes(int t) {
         case kIQ1_S: return Ty<kIQ1_S>::B;
         case kIQ1_M: return Ty<kIQ1_M>::B;
         case kIQ4_NL: return Ty<kIQ4_NL>::B;
+        case kMXFP4: return Ty<kMXFP4>::B;
         case kNVFP4: return Ty<kNVFP4>::B;
         default: return 0;
     }
@@ -2698,6 +2698,7 @@ const char* name(int t) {
         case kIQ1_S: return "IQ1_S";
         case kIQ1_M: return "IQ1_M";
         case kIQ4_NL: return "IQ4_NL";
+        case kMXFP4: return "MXFP4";
         case kNVFP4: return "NVFP4";
         default: return "?";
     }

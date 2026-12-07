@@ -25,7 +25,7 @@ engine adds nothing.
 
 A GGUF text set can use separately selected --drafter / --vision GGUFs: MiniMax's DSpark BF16 and vision F32/BF16
 with embedded JSON or standard CLIP metadata. Their weights are indexed in place, including the vision's temporal
-patch slices. NVFP4 experts keep their native 64-value, 36-byte blocks.
+patch slices. NVFP4 and MXFP4 experts keep their native blocks (64 / 36 and 32 / 17 values / bytes).
 The optional per-expert .scale tensors are indexed as one F32 multiplier per expert and matrix.
 
 The native vision tower and DSpark draft also come with the EXL3 repo (Mia-AiLab's, tools/mm3/download.json)

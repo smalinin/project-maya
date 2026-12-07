@@ -357,7 +357,7 @@ int type_of(const std::string& dtype) {
     if (dtype == "F16") return kF16;
     if (dtype == "BF16") return kBF16;
     for (int t : {iq::kQ8_0, iq::kQ2_K, iq::kQ3_K, iq::kQ4_K, iq::kQ5_K, iq::kQ6_K, iq::kIQ2_XXS, iq::kIQ2_XS,
-                  iq::kIQ3_XXS, iq::kIQ1_S, iq::kIQ3_S, iq::kIQ2_S, iq::kIQ4_XS, iq::kIQ1_M, iq::kNVFP4})
+                  iq::kIQ3_XXS, iq::kIQ1_S, iq::kIQ3_S, iq::kIQ2_S, iq::kIQ4_XS, iq::kIQ1_M, iq::kMXFP4, iq::kNVFP4})
         if (dtype == iq::name(t)) return t;
     return -1;
 }
