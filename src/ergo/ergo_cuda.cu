@@ -64,8 +64,8 @@ int tg_kv_min(const char* name) {
     return n;
 }
 
-bool tg_graphs_requested() {
-    const auto* value=std::getenv("MAYA_ERGO_TG_GRAPHS");
+bool requested(const char* name) {
+    const auto* value=std::getenv(name);
     return value && std::string_view(value)=="1";
 }
 
@@ -811,6 +811,10 @@ struct Dev {
         (void)cudaSetDevice(id);
         if (stream) (void)cudaStreamSynchronize(stream);
         if (shared_copy) (void)cudaStreamSynchronize(shared_copy);
+        if (weight_copy) (void)cudaStreamSynchronize(weight_copy);
+        if (routes_ready) (void)cudaEventDestroy(routes_ready);
+        if (weights_ready) (void)cudaEventDestroy(weights_ready);
+        if (weight_copy) (void)cudaStreamDestroy(weight_copy);
         for (auto graph : resident_graphs) if (graph) (void)cudaGraphExecDestroy(graph);
         if (shared_ready) (void)cudaEventDestroy(shared_ready);
         if (shared_copy) (void)cudaStreamDestroy(shared_copy);
@@ -873,6 +877,9 @@ struct Dev {
     cublasHandle_t blas{};
     std::vector<cudaGraphExec_t> resident_graphs;
     bool graph_capture_failed{};
+    cudaStream_t weight_copy{};
+    cudaEvent_t routes_ready{}, weights_ready{};
+    std::unique_ptr<int[],PinnedFree> overlap_picks;
     cudaStream_t shared_copy{};
     cudaEvent_t shared_ready{};
     std::vector<void*> allocations;
@@ -1285,7 +1292,8 @@ struct Model::Impl {
     uint64_t tg_steps{};
     const int kv_split_min{tg_kv_min("MAYA_ERGO_TG_KV_SPLIT_MIN")};
     const int kv_tile_min{tg_kv_min("MAYA_ERGO_TG_KV_TILE_MIN")};
-    const bool graphs_requested{tg_graphs_requested()};
+    const bool graphs_requested{requested("MAYA_ERGO_TG_GRAPHS")};
+    const bool load_overlap{requested("MAYA_ERGO_TG_LOAD_OVERLAP")};
     std::unique_ptr<Dev> shared_worker;
     size_t shared_ffn_weight_bytes{};
     std::unique_ptr<float,PinnedFree> shared_input, shared_output;
@@ -1490,8 +1498,17 @@ struct Model::Impl {
                 z.indirect_decode=decode_routes && !fully_resident;
                 if (supported && fully_resident && d->prompt_picks) z.prompt_bias=d->weight(t.bias,reader);
                 if (decode_routes) {
-                    if (z.indirect_decode && !d->selected_weights)
+                    if (z.indirect_decode && !d->selected_weights) {
                         d->selected_weights=d->alloc<const uint8_t*>(p.top_k);
+                        if (load_overlap) {
+                            ck(cudaStreamCreateWithFlags(&d->weight_copy,cudaStreamNonBlocking),"create Ergo expert copy stream");
+                            ck(cudaEventCreateWithFlags(&d->routes_ready,cudaEventDisableTiming),"create Ergo routes event");
+                            ck(cudaEventCreateWithFlags(&d->weights_ready,cudaEventDisableTiming),"create Ergo weights event");
+                            int* host=nullptr;
+                            ck(cudaMallocHost(&host,p.top_k*sizeof(int)),"allocate Ergo route readback");
+                            d->overlap_picks.reset(host);
+                        }
+                    }
                     z.route_bias=z.prompt_bias ? z.prompt_bias : d->weight(t.bias,reader);
                     if (!d->resident_picks) {
                         const size_t top=p.top_k;
@@ -1781,16 +1798,45 @@ struct Model::Impl {
                 p.expert_normalize,p.expert_scale,picks,d.resident_gain);
     }
 
+    void upload_selected_weights(Dev& d,const Layer& t,const Weights& z,size_t l,
+                                 const int* ids,cudaStream_t stream) {
+        for (int j=0;j<p.top_k;++j)
+            d.host_weights[j]=expert_weights(d,t,z,l,ids[j],1,ExpertUse::decode,stream);
+        ck(cudaMemcpyAsync(d.selected_weights,d.host_weights.data(),p.top_k*sizeof(*d.selected_weights),
+                           cudaMemcpyHostToDevice,stream),"publish Ergo expert addresses");
+    }
+
     void resolve_selected_weights(Dev& d,const Layer& t,const Weights& z,size_t l) {
         if (!z.indirect_decode) return;
         const auto* picks=d.resident_picks+(l-layout.devices[d.id].begin)*p.top_k;
+        d.timeline.mark(TgPhase::h2d,d.stream);
         ck(cudaMemcpyAsync(d.selected.data(),picks,p.top_k*sizeof(int),cudaMemcpyDeviceToHost,d.stream),
            "read Ergo expert IDs for cache lookup");
         d.sync();
-        for (int j=0;j<p.top_k;++j)
-            d.host_weights[j]=expert_weights(d,t,z,l,d.selected[j],1,ExpertUse::decode);
-        ck(cudaMemcpyAsync(d.selected_weights,d.host_weights.data(),p.top_k*sizeof(*d.selected_weights),
-                           cudaMemcpyHostToDevice,d.stream),"publish Ergo expert addresses");
+        upload_selected_weights(d,t,z,l,d.selected.data(),d.stream);
+        d.timeline.mark(TgPhase::dense_ffn,d.stream);
+    }
+
+    void overlap_shared_load(Dev& d,const Layer& t,const Weights& z,size_t l) {
+        const auto* picks=d.resident_picks+(l-layout.devices[d.id].begin)*p.top_k;
+        ck(cudaMemcpyAsync(d.overlap_picks.get(),picks,p.top_k*sizeof(int),cudaMemcpyDeviceToHost,d.stream),
+           "read Ergo expert IDs before shared FFN");
+        ck(cudaEventRecord(d.routes_ready,d.stream),"record Ergo route readback");
+        d.timeline.mark(TgPhase::dense_ffn,d.stream);
+        shared_ffn(d,t,{z.up,z.down,z.sharedn},d.x,d.branch);
+        // Only the wait still exposed after the shared FFN is on the critical path.
+        d.timeline.mark(TgPhase::h2d,d.stream);
+        ck(cudaEventSynchronize(d.routes_ready),"wait for Ergo route IDs");
+        // This readback also follows all prior consumers of LRU slots and the pointer table.
+        try {
+            upload_selected_weights(d,t,z,l,d.overlap_picks.get(),d.weight_copy);
+            ck(cudaEventRecord(d.weights_ready,d.weight_copy),"record Ergo weight uploads");
+            ck(cudaStreamWaitEvent(d.stream,d.weights_ready,0),"join Ergo weight uploads");
+        } catch (...) {
+            (void)cudaStreamSynchronize(d.weight_copy);
+            throw;
+        }
+        ++d.stat.tg_load_overlap_layers;
     }
 
     void quantize_selected_down(Dev& d,const Weights& z,float* hidden,int rows,
@@ -1918,12 +1964,14 @@ struct Model::Impl {
                 };
                 // On a cache-backed layer the host must resolve weight addresses
                 // before replay. The shared FFN is independent of that lookup.
+                const bool overlap=z.indirect_decode && d.weight_copy;
                 if (z.indirect_decode) {
                     select();
-                    resolve_selected_weights(d,t,z,l);
+                    if (overlap) overlap_shared_load(d,t,z,l);
+                    else resolve_selected_weights(d,t,z,l);
                 }
                 const auto launch=[&] {
-                    shared_ffn(d,t,{z.up,z.down,z.sharedn},d.x,d.branch);
+                    if (!overlap) shared_ffn(d,t,{z.up,z.down,z.sharedn},d.x,d.branch);
                     if (!z.indirect_decode) select();
                     selected_experts(d,t,z,l);
                     add_routed_ffn(d,z);
@@ -1971,7 +2019,7 @@ struct Model::Impl {
     }
 
     const uint8_t* expert_weights(Dev& d, const Layer& t, const Weights& z, size_t l, int e, uint64_t rows,
-                                  ExpertUse use) {
+                                  ExpertUse use,cudaStream_t selected_copy=nullptr) {
         const int slot = resident_slot[l][e];
         if (slot >= 0) {
             d.stat.hit += rows;
@@ -2001,14 +2049,15 @@ struct Model::Impl {
             cached = d.prefill_cache->reserve(key);
             if (cached != PrefillExpertCache::miss) dst = d.prefill_weights + cached*d.cache_stride;
         }
-        // An older expert's kernels on this stream finish before its slot is
-        // overwritten. Do not publish a slot if only one of the copies queued.
-        d.timeline.mark(TgPhase::h2d,d.stream);
+        // The selected path fences previous readers at route readback and joins
+        // uploads before replay. Other callers use stream order for both.
+        const auto stream=selected_copy ? selected_copy : d.stream;
+        if (!selected_copy) d.timeline.mark(TgPhase::h2d,d.stream);
         const auto host_start = Clock::now();
-        ck(cudaMemcpyAsync(dst,t.up_exps->expert(e),up,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert up");
-        ck(cudaMemcpyAsync(dst+up,t.down_exps->expert(e),down,cudaMemcpyHostToDevice,d.stream),"stage Ergo expert down");
+        ck(cudaMemcpyAsync(dst,t.up_exps->expert(e),up,cudaMemcpyHostToDevice,stream),"stage Ergo expert up");
+        ck(cudaMemcpyAsync(dst+up,t.down_exps->expert(e),down,cudaMemcpyHostToDevice,stream),"stage Ergo expert down");
         d.stat.stage_host_ns += ns_since(host_start);
-        d.timeline.mark(TgPhase::experts,d.stream);
+        if (!selected_copy) d.timeline.mark(TgPhase::experts,d.stream);
         if (cached != ExpertCache::miss) {
             if (use == ExpertUse::decode) d.cache->publish(cached,key);
             else d.prefill_cache->publish(cached,key);

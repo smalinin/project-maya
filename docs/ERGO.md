@@ -272,11 +272,17 @@ without DSpark.
 
 - `MAYA_ERGO_TG_GRAPHS=1` lazily captures and replays each eligible MoE
   layer's decode work. Fully resident layers capture the shared FFN, routing
-  and routed FFN. Partially resident RHT256 layers resolve cache misses before
-  replaying the shared FFN, routed projections and residual using a stable device address
-  table. Attention and KV writes run eagerly. Sampled profiling steps and
+  and routed FFN. Partially resident RHT256 layers use a stable device address
+  table for routed projections and the residual. With load overlap disabled,
+  their graphs also include the shared FFN. Attention and KV writes run eagerly. Sampled profiling steps and
   layers using the remote FFN also run eagerly. A GPU falls back to eager
   launches if capture or instantiation fails.
+- `MAYA_ERGO_TG_LOAD_OVERLAP=1` lets the local shared FFN run while the host
+  resolves the GPU router's top-8 and uploads missing experts on a copy
+  stream. It applies to cache-backed decode layers. The routed FFN waits for
+  the new weights before reading them. With TG timing enabled, the H2D phase
+  on these layers reports the part of weight lookup and upload still exposed
+  after the shared FFN.
 - `MAYA_ERGO_TG_SHARED_FFN=1:31,32,33` runs the shared FFN of layers 31–33
   on CUDA-visible GPU 1 while the owner computes routed experts. GPU and layer
   numbers are zero-based. Each layer must be eligible for CUDA routing on a
@@ -294,7 +300,7 @@ without DSpark.
   than 131072. SWA, prefill and DSpark keep their existing paths.
 
 `STAT` exposes the layers using these paths as
-`tg_gpuN_graph_layers`, `tg_gpuN_shared_ffn_layers` and `tg_gpuN_kv_tiled`.
+`tg_gpuN_graph_layers`, `tg_gpuN_shared_ffn_layers`, `tg_gpuN_load_overlap_layers` and `tg_gpuN_kv_tiled`.
 
 ## Monitor
 

@@ -24,7 +24,7 @@ struct ExpertStats {
     uint64_t pp_mxfp8_batches{}, pp_quant_batches{}, pp_device_routes{}, pp_swa_batches{}, pp_tiled_batches{}, pp_group_calls{}, pp_group_rows{};
     uint64_t pp_route_checked{}, pp_route_id_diffs{}, pp_route_gain_diffs{};
     uint64_t stage_host_ns{}, decode_device_ns{}, decode_up_reused{}, gpu_routed_layers{};
-    uint64_t tg_samples{}, tg_kv_split{}, tg_kv_tiled{}, tg_graph_layers{}, tg_shared_ffn_layers{};
+    uint64_t tg_samples{}, tg_kv_split{}, tg_kv_tiled{}, tg_graph_layers{}, tg_shared_ffn_layers{}, tg_load_overlap_layers{};
     std::array<double,tg_phase_names.size()> tg_sample_ms{};
 };
 

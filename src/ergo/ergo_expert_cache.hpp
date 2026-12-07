@@ -23,7 +23,7 @@ inline int fit_expert_cache(uint64_t room, uint64_t routed, uint64_t stride, int
 
 // Small, per-device LRU metadata. Keys are local (layer, expert) indices.
 // A caller reserves a slot before overwriting it and publishes only after
-// enqueueing both uploads. Cache data consumers share that CUDA stream.
+// enqueueing both uploads. Consumers must wait for these uploads before reading the slots.
 class ExpertCache {
 public:
     static constexpr size_t miss = size_t(-1);

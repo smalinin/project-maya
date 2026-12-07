@@ -1004,6 +1004,11 @@ def main():
             same_rht(by_gpu,cpu)
             assert cpu_profile==gpu_profile and int(stat["gpu_routed_layers"])==10,stat
             assert int(stat["tg_gpu0_graph_layers"])==10 and int(stat["expert_uploads"])>0,stat
+            for graph in ("0","1"):
+                changed,stats,trained=record_rht({**single_env,"MAYA_ERGO_TG_LOAD_OVERLAP":"1","MAYA_ERGO_TG_GRAPHS":graph})
+                assert changed==by_gpu and trained==gpu_profile,(changed,by_gpu)
+                assert int(stats["tg_gpu0_load_overlap_layers"])>0 and stats["expert_uploads"]==stat["expert_uploads"],stats
+                assert int(stats["tg_gpu0_graph_layers"])==10*int(graph),stats
             small,stat=rht_run(("--reserve-mib",str(reserve),"--expert-cache-slots","7"),single_env)
             same_rht(small,cpu)
             assert int(stat["gpu_routed_layers"])==0 and int(stat["tg_gpu0_graph_layers"])==0,stat

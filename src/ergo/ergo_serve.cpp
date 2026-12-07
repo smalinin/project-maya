@@ -389,6 +389,7 @@ struct Session {
                       << " tg_gpu" << i << "_kv_tiled=" << g.tg_kv_tiled-tg.tg_kv_tiled
                       << " tg_gpu" << i << "_graph_layers=" << g.tg_graph_layers-tg.tg_graph_layers
                       << " tg_gpu" << i << "_shared_ffn_layers=" << g.tg_shared_ffn_layers-tg.tg_shared_ffn_layers
+                      << " tg_gpu" << i << "_load_overlap_layers=" << g.tg_load_overlap_layers-tg.tg_load_overlap_layers
                       << " pp_gpu" << i << "_uploads=" << tg.uploads-pp.uploads
                       << " pp_gpu" << i << "_h2d_mib=" << double(tg.bytes-pp.bytes)/MiB;
             if (const auto samples=g.tg_samples-tg.tg_samples; samples) {
