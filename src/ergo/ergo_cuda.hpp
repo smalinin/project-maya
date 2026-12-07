@@ -35,7 +35,7 @@ public:
           int cache_slots = 0, int prefill_cache_slots = 0,
           PrefillAttention attention = PrefillAttention::reference, bool provision_pipeline = false,
           PrefillExperts experts = PrefillExperts::reference, PrefillMxfp8 mxfp8 = PrefillMxfp8::reference,
-          bool profile_residency = false, bool record_split = false);
+          bool profile_residency = false, bool record_split = false, bool batch_draft_verification = false);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;

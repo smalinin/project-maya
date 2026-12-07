@@ -1309,18 +1309,21 @@ struct Model::Impl {
     std::unique_ptr<DraftCuda> draft;
     std::vector<int> capture_at;
     std::vector<float> tap_rows, anchor_row;
+    size_t tap_width{};
+    const bool fast_target_decode;
 
     Impl(const Pack& pack, int context, uint64_t reserve, const std::vector<int>& split, const DraftPack* draft_pack,
          int width_batch, ExpertProfile* expert_profile, int cache_slots, int prefill_cache_slots,
          PrefillAttention attention, bool provision_pipeline, PrefillExperts expert_mode, PrefillMxfp8 mx_mode,
-         bool profile_residency, bool record_split)
+         bool profile_residency, bool record_split, bool batch_draft_verification)
         : p(pack), ctx(context), batch(std::min(context,width_batch)),
           layout(place(p, ctx, budgets_for_draft(cuda_budgets(),draft_pack,ctx), reserve, split, batch, cache_slots,
                        attention!=PrefillAttention::reference,expert_mode==PrefillExperts::grouped,mx_mode==PrefillMxfp8::grouped)),
           w(p.layers.size()), resident_slot(w.size()), peer(layout.devices.size(), false),
           profile(expert_profile), prefill_attention(attention), prefill_experts(expert_mode), prefill_mxfp8(mx_mode),
           learning(profile && profile->learning()),
-          tg_profile_every([&] { const unsigned n=tg_sample_interval(); return !n && record_split ? 8u : n; }()) {
+          tg_profile_every([&] { const unsigned n=tg_sample_interval(); return !n && record_split ? 8u : n; }()),
+          fast_target_decode(!draft_pack || !batch_draft_verification) {
         if (profile_residency && profile) profile->redistribute(layout);
         const auto remote=SharedFfnConfig::from_env();
         remote.validate_routes(p,layout,prefill_cache_slots,draft_pack!=nullptr);
@@ -1358,11 +1361,11 @@ struct Model::Impl {
             d->qkv = d->alloc<float>(size_t(q + 2 * kv));
             d->attn = d->alloc<float>(size_t(q));
             const size_t score_work=size_t(p.heads)*max_cap;
-            const size_t tiled_work=global && !draft_pack && kv_tile_min && max_cap>=kv_tile_min &&
+            const size_t tiled_work=global && fast_target_decode && kv_tile_min && max_cap>=kv_tile_min &&
                                     supports_tiled_attention()
                                             ? tiled_attention_workspace(p.heads,max_cap) : 0;
             d->score=d->alloc<float>(std::max(score_work,tiled_work));
-            if (graphs_requested && !draft_pack) d->resident_graphs.resize(a.end-a.begin);
+            if (graphs_requested && fast_target_decode) d->resident_graphs.resize(a.end-a.begin);
             d->branch = d->alloc<float>(size_t(p.embd));
             d->hidden = d->alloc<float>(size_t(wide));
             d->router = d->alloc<float>(size_t(p.experts));
@@ -1493,7 +1496,7 @@ struct Model::Impl {
                 if (!t.router) continue;
                 const bool supported=prefill_gpu_layer(t,p.top_k);
                 const bool fully_resident=slots==t.experts;
-                const bool decode_routes=gpu_router && !draft_pack &&
+                const bool decode_routes=gpu_router && fast_target_decode &&
                     decode_gpu_layer(t,p.top_k,slots,a.cache_slots-d->prefill_slots);
                 z.indirect_decode=decode_routes && !fully_resident;
                 if (supported && fully_resident && d->prompt_picks) z.prompt_bias=d->weight(t.bias,reader);
@@ -1557,7 +1560,8 @@ struct Model::Impl {
             capture_at.assign(p.layers.size(),-1);
             for (size_t i = 0; i < draft_pack->taps.size(); ++i)
                 capture_at[size_t(draft_pack->taps[i])] = int(i);
-            tap_rows.resize(size_t(batch)*p.embd*draft_pack->taps.size());
+            tap_width = size_t(p.embd)*draft_pack->taps.size();
+            tap_rows.resize(size_t(batch)*tap_width);
             anchor_row.resize(size_t(p.embd));
             copy_embedding(draft_pack->mask_token);
             auto& d = *dev.back();
@@ -1568,7 +1572,7 @@ struct Model::Impl {
                       << " (window " << draft->window << ", block " << draft_pack->block << ")" << std::endl;
         }
         const size_t bytes = sizeof(float)*size_t(p.embd)*batch;
-        pipeline = provision_pipeline && dev.size()>1 && !draft && batch>1;
+        pipeline = provision_pipeline && dev.size()>1 && batch>1;
         if (pipeline) {
             for (size_t i = 1; i < dev.size(); ++i) {
                 if (peer[i]) continue;
@@ -1734,7 +1738,7 @@ struct Model::Impl {
         const int count = std::min(pos + 1, z.window), start = pos + 1 - count;
         const int ratio = p.heads / p.kv_heads;
         if constexpr (!Pending) {
-            if (kv_tile_min && decode && !draft && !p.layers[l].swa && count>=kv_tile_min &&
+            if (kv_tile_min && decode && fast_target_decode && !p.layers[l].swa && count>=kv_tile_min &&
                 supports_tiled_attention()) {
                 const int tiles=(count+tg_tile-1)/tg_tile;
                 tiled_attention_partials<<<dim3(tiles,p.kv_heads),256,0,s>>>(d.score,q,z.keys,z.vals,count,
@@ -1743,7 +1747,7 @@ struct Model::Impl {
                 ++d.stat.tg_kv_tiled;
                 return;
             }
-            if (kv_split_min && decode && !draft && !p.layers[l].swa && p.head_dim==128 &&
+            if (kv_split_min && decode && fast_target_decode && !p.layers[l].swa && p.head_dim==128 &&
                 count>=kv_split_min) {
                 scores<false,true><<<dim3((count+7)/8,p.heads),256,0,s>>>(d.score,q,z.keys,p.head_dim,p.kv_heads,
                                                                            ratio,z.ring,start,count);
@@ -2351,17 +2355,19 @@ struct Model::Impl {
         ++d.stat.pp_device_routes;
     }
 
-    void run_batch_layer(Dev& d, size_t l, int pos, int count, std::ostream* trace) {
+    void run_batch_layer(Dev& d, size_t l, int pos, int count, std::ostream* trace,
+                         std::span<float> taps) {
         const auto& t = p.layers[l];
         const auto& z = w[l];
         const auto s = d.stream;
         const size_t n = p.embd;
         // DSpark taps are layer inputs, regardless of which projection path
         // executes the rows. Capture them before either path mutates the state.
-        if (draft && capture_at[l] >= 0) {
-            for (int j=0; j<count; ++j) {
-                const auto tap=(size_t(j)*draft->p.taps.size()+capture_at[l])*n;
-                ck(cudaMemcpyAsync(tap_rows.data()+tap,d.batch_state+size_t(j)*n,n*sizeof(float),
+        if (!taps.empty() && capture_at[l] >= 0) {
+            const int first = count-int(taps.size()/tap_width);
+            for (int j=first; j<count; ++j) {
+                const size_t tap = size_t(j-first)*tap_width+size_t(capture_at[l])*n;
+                ck(cudaMemcpyAsync(taps.data()+tap,d.batch_state+size_t(j)*n,n*sizeof(float),
                                    cudaMemcpyDeviceToHost,s),"capture batch Ergo DSpark layer input");
             }
         }
@@ -2557,10 +2563,10 @@ struct Model::Impl {
            "transfer Ergo batch peer activations");
     }
 
-    void batch_layers(Dev& d, size_t i, int pos, int count, std::ostream* trace) {
+    void batch_layers(Dev& d, size_t i, int pos, int count, std::ostream* trace, std::span<float> taps) {
         if (!decode && d.prefill_cache) d.prefill_cache->begin_batch();
         for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l)
-            run_batch_layer(d,l,pos,count,trace);
+            run_batch_layer(d,l,pos,count,trace,taps);
     }
 
     void batch_logits(Dev& d, int count, std::span<float> logits, bool all) {
@@ -2595,7 +2601,7 @@ struct Model::Impl {
             else if (peer[i]) batch_peer(d,*dev[i-1],bytes);
             else ck(cudaMemcpyAsync(d.batch_state,transfer,bytes,cudaMemcpyHostToDevice,d.stream),
                     "upload Ergo batch activations");
-            batch_layers(d,i,pos,count,trace);
+            batch_layers(d,i,pos,count,trace,std::span(tap_rows).first(size_t(count)*tap_width));
             if (i+1 == dev.size()) batch_logits(d,count,logits,all_logits);
             else if (!peer[i+1])
                 ck(cudaMemcpyAsync(transfer,d.batch_state,bytes,cudaMemcpyDeviceToHost,d.stream),"download Ergo batch activations");
@@ -2605,7 +2611,7 @@ struct Model::Impl {
         batch_size = count;
     }
 
-    void commit_device(Dev& d, size_t i, int pos, int prefix) {
+    void commit_device(Dev& d, size_t i, int pos, int prefix, std::span<const float> taps) {
         const size_t kv = size_t(p.kv_heads)*p.head_dim;
         for (size_t l = layout.devices[i].begin; l < layout.devices[i].end; ++l) {
             const auto& z = w[l];
@@ -2622,10 +2628,10 @@ struct Model::Impl {
                 profile->observe(l,std::span(route_history()+l*d.experts.size(),size_t(prefix)*p.top_k),decode);
         }
         if (i+1 == dev.size()) save_tail(d,pos,prefix,d.batch_state);
-        if (i+1 == dev.size() && draft) {
-            const size_t stride = size_t(p.embd)*draft->p.taps.size();
-            for (int j = std::max(0,prefix-draft->ring); j < prefix; ++j)
-                draft->inject(tap_rows.data()+size_t(j)*stride,pos+j);
+        if (i+1 == dev.size() && !taps.empty()) {
+            const int rows = int(taps.size()/tap_width);
+            for (int j = std::max(0,rows-draft->ring); j < rows; ++j)
+                draft->inject(taps.data()+size_t(j)*tap_width,pos+prefix-rows+j);
         }
     }
 
@@ -2637,7 +2643,7 @@ struct Model::Impl {
         for (size_t i = 0; i < dev.size(); ++i) {
             auto& d = *dev[i];
             d.select();
-            commit_device(d,i,batch_pos,prefix);
+            commit_device(d,i,batch_pos,prefix,std::span(tap_rows).first(size_t(prefix)*tap_width));
             d.sync();
         }
     }
@@ -2650,6 +2656,12 @@ struct Model::Impl {
             std::ranges::any_of(tokens,[&](int tok) { return tok<0 || tok>=p.vocab; }))
             throw std::runtime_error("invalid Ergo prefill wave");
         const size_t bytes = size_t(p.embd)*batch*sizeof(float);
+        // Each worker captures its layers of a chunk into disjoint buffer slots.
+        // Drafting resumes after the whole wave, so only retain its final ring rows.
+        const int skipped = draft ? std::max(0,int(tokens.size())-draft->ring) : 0;
+        const size_t tapelements = (tokens.size()-skipped)*tap_width;
+        if (tapelements>tap_rows.size()) tap_rows.resize(tapelements);
+        const auto wave_taps = std::span(tap_rows).first(tapelements);
         PipelineLinks links(dev.size()-1);
         std::vector<std::future<void>> workers;
         workers.reserve(dev.size());
@@ -2676,7 +2688,10 @@ struct Model::Impl {
                                 links.mark(i-1,chunk,false);
                             }
                             const int at = pos+chunk*batch;
-                            batch_layers(d,i,at,batch,nullptr);
+                            const int first = std::max(0,chunk*batch-skipped);
+                            const int end = std::max(0,(chunk+1)*batch-skipped);
+                            const auto taps = wave_taps.subspan(size_t(first)*tap_width,size_t(end-first)*tap_width);
+                            batch_layers(d,i,at,batch,nullptr,taps);
                             if (last && chunk+1==chunks) batch_logits(d,batch,logits,false);
                             if (!last && !peer[i+1]) {
                                 if (chunk && !links.wait(i,chunk-1,false)) return;
@@ -2687,7 +2702,7 @@ struct Model::Impl {
                             if (!last) links.mark(i,chunk,true);
                             // The activation handoff needs no KV from this GPU.
                             // Commit locally before reusing provisional rows.
-                            commit_device(d,i,at,batch);
+                            commit_device(d,i,at,batch,taps);
                             d.sync();
                         }
                     } catch (...) {
@@ -2740,9 +2755,9 @@ struct Model::Impl {
 
 Model::Model(const Pack& p, int ctx, uint64_t reserve, const std::vector<int>& s, const DraftPack* draft, int batch,
              ExpertProfile* profile, int cache_slots, int prefill_cache_slots, PrefillAttention attention, bool provision_pipeline,
-             PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency, bool record_split)
+             PrefillExperts experts, PrefillMxfp8 mxfp8, bool profile_residency, bool record_split, bool batch_draft_verification)
     : impl_(std::make_unique<Impl>(p,ctx,reserve,s,draft,batch,profile,cache_slots,prefill_cache_slots,attention,
-                                  provision_pipeline,experts,mxfp8,profile_residency,record_split)) {}
+                                  provision_pipeline,experts,mxfp8,profile_residency,record_split,batch_draft_verification)) {}
 Model::~Model() = default;
 void Model::step(int tok, int pos, std::span<float> logits, std::ostream* trace) { impl_->step(tok,pos,logits,trace); }
 void Model::restore_logits(int pos, std::span<float> logits) { impl_->restore_logits(pos,logits); }

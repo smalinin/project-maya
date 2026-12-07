@@ -45,7 +45,8 @@ resolves permanent and cached expert addresses, and uploads any missing weights.
 The GPU projects the eight selected experts together. The up projection uses
 the up rotation, and the down projection applies its own rotation after squared
 ReLU. Expert outputs are normalized individually and summed in route order.
-DSpark, tensor tracing and unsupported placements use the host router.
+Batched DSpark verification, tensor tracing and unsupported placements use
+the host router. Serial DSpark retains eligible GPU decode kernels.
 
 `gpu_routed_layers` counts CUDA-routed decode layers. `decode_expert_up=reference`
 selects the host reference for a native request. `MAYA_ERGO_GPU_ROUTER=0`
@@ -108,9 +109,10 @@ explicit `--rht-basis` and tokenizer paths. The format does not supply vision.
 
 ## Optional DSpark
 
-Ergo DSpark Q8_0 and Q4_K_M are separate GGUFs. Select one as **Drafter** when
-linking Ergo, then choose whether to enable it. It is off by default. A linked
-DSpark can also be toggled in the model's settings. In non-interactive setup,
+Ergo DSpark is stored in a separate GGUF. The runtime supports Q8_0 and
+K-quants, including mixed drafters with Q2_K FFN matrices. Select the GGUF
+as **Drafter** when linking Ergo. Drafting is off by default and can also
+be toggled in the model's settings. In non-interactive setup,
 `--drafting on` enables the linked drafter and prefers Q8_0 if there is no
 previous selection. For a hand-edited profile the runtime arguments are
 `--dspark /path/to/Ergo-dspark-Q8_0.gguf --draft-max 3`.
@@ -122,7 +124,10 @@ memory preflight accounts for the drafter's memory. DSpark is optional and its
 default verifier is serial. `--draft-verify batch` evaluates the anchor and
 proposals together, then commits only the verified prefix. It uses the target
 sampler, including the same RNG draw for the replacement after a rejection.
-Benchmark it against `--draft-verify serial` and no drafter on your workload.
+Serial verification keeps GPU routing, CUDA Graphs and fused target attention
+where eligible. Both verifiers can use the multi-GPU prefill pipeline. The
+pipeline captures the retained draft context by microbatch and commits it in
+order on the last GPU. Benchmark both modes and a run without a drafter.
 
 ## Batched prefill
 
@@ -136,8 +141,7 @@ processing, not the number of draft tokens verified in decode.
 
 For new profiles and missing
 options during reconfiguration, it also sets `--prefill-attention batched`
-on 128-wide heads and `--prefill-experts grouped`. On multiple GPUs without
-DSpark, setup selects `--prefill-pipeline 8` for Compact and full IQ2_XXS
+on 128-wide heads and `--prefill-experts grouped`. On multiple GPUs, setup selects `--prefill-pipeline 8` for Compact and full IQ2_XXS
 profiles and 2 for other Ergo profiles. Magnitude profiles also default to
 `--prefill-mxfp8 grouped`. Setup leaves
 these options off if the batch size is explicitly `1`, and preserves explicit
@@ -165,7 +169,7 @@ full microbatches through consecutive GPU layer partitions, then commits any
 partial tail. Depth 1 is serial. Each GPU commits its local KV before processing
 the next chunk. The same activation buffer per link is reused at every depth.
 Boundaries without peer access transfer through pinned host memory.
-DSpark and tracing disable pipeline overlap. Learning or loading an
+Tensor tracing disables pipeline overlap. Learning or loading an
 expert profile and using the prefill expert cache are compatible.
 Setup preserves the flag. On an engine launched with the pipeline active,
 native `GEN` can set `prefill_pipeline=1..8` without invalidating the
@@ -261,7 +265,7 @@ The runtime checks whether the saved calibration matches at startup.
 
 `MAYA_ERGO_TG_KV_SPLIT_MIN=8192` opts into fused softmax/value CUDA attention for
 ordinary 128-wide global decode once that layer reaches 8192 tokens.
-Shorter contexts, SWA, prefill and DSpark retain the reference path.
+Shorter contexts, SWA, prefill and batched DSpark verification retain the reference path.
 K/V storage remains F16. The fused kernel keeps the reference softmax
 and value accumulation order, with no extra device workspace. Setup enables
 it for 128-wide heads. The standalone engine defaults to off, and a profile
@@ -275,7 +279,7 @@ the layer's GPU. To choose a helper during setup, pass an explicit
 when `ergo.expert_count` contains per-layer counts.
 
 The following options in the profile's `env` control single-response latency
-without DSpark.
+for ordinary decode and serial DSpark where supported.
 
 - `MAYA_ERGO_TG_GRAPHS=1` lazily captures and replays each eligible MoE
   layer's decode work. Fully resident layers capture the shared FFN, routing
@@ -304,7 +308,7 @@ without DSpark.
   the same F16 KV and accumulates in F32, but the reduction order changes
   so results are not bitwise identical. It requires 128-wide heads, at
   most eight query heads per KV head and a configured context no greater
-  than 131072. SWA, prefill and DSpark keep their existing paths.
+  than 131072. SWA, prefill and batched DSpark verification use their existing paths.
 
 `STAT` exposes the layers using these paths as
 `tg_gpuN_graph_layers`, `tg_gpuN_shared_ffn_layers`, `tg_gpuN_load_overlap_layers` and `tg_gpuN_kv_tiled`.

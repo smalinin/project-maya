@@ -253,8 +253,7 @@ def setup(api, a, prev):
     if batch > 1:
         if api.flag_value(command,"--prefill-attention") is None and metadata.get("ergo.attention.key_length") == 128:
             command += ["--prefill-attention","batched"]
-        if (len(ids) > 1 and not active_draft
-                and api.flag_value(command,"--prefill-pipeline") is None):
+        if len(ids) > 1 and api.flag_value(command,"--prefill-pipeline") is None:
             command += ["--prefill-pipeline","8" if tuned_placement else "2"]
         if api.flag_value(command,"--prefill-experts") is None:
             command += ["--prefill-experts","grouped"]

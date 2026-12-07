@@ -375,6 +375,49 @@ def check_tail_rewind(parts, run, work, gpu):
         assert len(warm[0])==len(cases)*8*4 and warm==cold,label
 
 
+def check_draft_fast_target(parts, run, work, gpu):
+    fixture(parts,head_dim=128,compact=(0,8,11),iq2=16,mixed_q2=True,top_k=8,context=1200)
+    draft = Path(work)/"fast-target-dspark.gguf"
+    env = {**gpu["env"], "MAYA_ERGO_GPU_ROUTER":"1", "MAYA_ERGO_TG_GRAPHS":"1",
+           "MAYA_ERGO_TG_KV_SPLIT_MIN":"1024", "MAYA_ERGO_TG_KV_TILE_MIN":"0"}
+    rng = random.Random(6215)
+    ids = ",".join(str(rng.randrange(8)) for _ in range(1039))
+    prompt = f"GEN 8 {ids} temperature=0\n"
+
+    def run_mode(depth, draft_mode):
+        logits=Path(work)/f"fast-target-{draft_mode}-{depth}.bin"
+        opts=("--dspark",str(draft),"--draft-verify",draft_mode,"--draft-max","1") if draft_mode else ()
+        r=run("--serve","--max-context","1200","--layer-split","1,2","--prefill-batch","64",
+              "--prefill-attention","batched","--prefill-experts","grouped",
+              "--prefill-pipeline",str(depth),"--logits-out",str(logits),*opts,input=prompt,env=env)
+        assert r.returncode==0 and "ERR " not in r.stdout,r
+        lines=r.stdout.splitlines()
+        stat=dict(v.split("=",1) for v in next(l for l in reversed(lines) if l.startswith("STAT ")).split()[1:])
+        assert len(logits.read_bytes())==8*4
+        tokens=[int(l.split()[1]) for l in lines if l.startswith("T ")]
+        assert len(tokens)==8,r
+        return (tokens,logits.read_bytes()), {k:int(v) for k,v in stat.items() if v.isdigit()}
+
+    base,stat0=run_mode(8,None)
+    draft_fixture(draft,preferred=base[0][1],width=256,context_sensitive=True)
+    eager,stat1=run_mode(1,"serial")
+    pipeline,stat8=run_mode(8,"serial")
+    assert pipeline==eager==base,(pipeline,eager,base)
+    assert stat0["pp_pipeline_pairs"]==stat8["pp_pipeline_pairs"]==8 and stat1["pp_pipeline_pairs"]==0
+    assert 0<stat1["ds_accepted"]==stat8["ds_accepted"]
+    assert stat1["ds_offered"]==stat8["ds_offered"]
+    for stat in (stat0,stat1,stat8):
+        assert stat["gpu_routed_layers"]==stat["tg_gpu1_graph_layers"]==16,stat
+        assert stat["tg_gpu1_kv_split"]>0,stat
+
+    batch1,seq=run_mode(1,"batch")
+    batch8,par=run_mode(8,"batch")
+    assert batch8==batch1
+    assert seq["ds_accepted"]==par["ds_accepted"]
+    assert 0<seq["ds_offered"]==par["ds_offered"]
+    assert par["pp_pipeline_pairs"]==8 and par["gpu_routed_layers"]==par["tg_gpu1_graph_layers"]==0,par
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("engine")
@@ -1036,6 +1079,7 @@ def main():
             before,after=map(float,fields["decode_nonresident"].split("->"))
             assert int(fields["moved_slots"])>0 and after<before,line
             check_tail_rewind(parts,run,work,args_gpu)
+            check_draft_fast_target(parts,run,work,args_gpu)
     print("Ergo GGUF check, planner" + (" and two-GPU CUDA serve" if args.gpu else "") + " passed")
 
 

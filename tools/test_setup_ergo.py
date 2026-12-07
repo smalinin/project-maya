@@ -222,11 +222,11 @@ class ErgoSetup(unittest.TestCase):
         self.assertEqual(maya.flag_value(args, "--prefill-experts"), "grouped")
 
     def test_pipeline_default_requires_compatible_setup(self):
-        for options in ({"gpus": 1}, {"drafting": "on"}):
-            with self.subTest(**options):
-                args = self.configure(**options)
-                self.assertNotIn("--prefill-pipeline", args)
-                self.assertEqual(maya.flag_value(args, "--prefill-experts"), "grouped")
+        args = self.configure(gpus=1)
+        self.assertNotIn("--prefill-pipeline", args)
+        self.assertEqual(maya.flag_value(args, "--prefill-experts"), "grouped")
+        args = self.configure(compact=True, drafting="on")
+        self.assertEqual(maya.flag_value(args, "--prefill-pipeline"), "8")
 
     def test_learning_profile_allows_pipeline(self):
         args = self.configure(["--expert-profile-save", "learn.profile"])

@@ -430,10 +430,10 @@ int serve(const Pack& p, int context, uint64_t reserve, const std::vector<int>& 
     prefill_batch = std::min(prefill_batch,context);
     Model model(p,context,reserve,split,draft,std::max(prefill_batch,batch_verify ? draft_max+1 : 1),
                 profile,cache_slots,prefill_cache_slots,attention,pipeline>1 && !trace.is_open(),experts,mxfp8,
-                profile_residency,!split_record.empty());
+                profile_residency,!split_record.empty(),batch_verify);
     const int active_pipeline = model.has_prefill_pipeline() ? pipeline : 1;
     if (pipeline!=active_pipeline)
-        std::cout << "NOTE Ergo prefill pipeline needs multiple GPUs and is disabled by DSpark or tracing" << std::endl;
+        std::cout << "NOTE Ergo prefill pipeline needs multiple GPUs and is disabled by tracing" << std::endl;
     Session session{p,model,profile,context,trace.is_open() ? &trace : nullptr,logits_out.is_open() ? &logits_out : nullptr,split_record,
                     draft ? draft_max : 0,prefill_batch,active_pipeline,batch_verify,min_confidence,attention,attention,experts,experts,mxfp8,mxfp8,
                     {},std::vector<float>(size_t(p.vocab))};

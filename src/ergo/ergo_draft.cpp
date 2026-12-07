@@ -25,7 +25,7 @@ uint64_t mul(uint64_t a, uint64_t b, const std::string& name) {
 }
 bool matrix(int type) {
     switch (type) {
-        case 0: case 1: case 8: case 12: case 13: case 14: case 30: return true;
+        case 0: case 1: case 8: case 10: case 12: case 13: case 14: case 30: return true;
         default: return false;
     }
 }
