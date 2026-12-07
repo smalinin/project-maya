@@ -10,7 +10,9 @@ weights are staged on demand. No GGUF conversion or weight copy is needed.
 Pick **Ergo**, then **Add downloaded model** and the directory that holds every
 GGUF shard. **Link files** points to those existing files. Setup builds the
 runtime and writes a Maya profile and a launch script. Select the CUDA GPUs
-before choosing the context. Start with 8K on a machine that has not run Ergo.
+before choosing the context. The menu includes 128K, 256K and 512K.
+For a split calibration recorded at 128000 tokens, use `--context 128000`.
+Start with 8K on a machine that has not run Ergo.
 
 For a non-interactive setup with no server start:
 
@@ -135,8 +137,8 @@ processing, not the number of draft tokens verified in decode.
 For new profiles and missing
 options during reconfiguration, it also sets `--prefill-attention batched`
 on 128-wide heads and `--prefill-experts grouped`. On multiple GPUs without
-DSpark, setup selects `--prefill-pipeline 8` for Compact and 2 for other
-Ergo profiles. Magnitude profiles also default to
+DSpark, setup selects `--prefill-pipeline 8` for Compact and full IQ2_XXS
+profiles and 2 for other Ergo profiles. Magnitude profiles also default to
 `--prefill-mxfp8 grouped`. Setup leaves
 these options off if the batch size is explicitly `1`, and preserves explicit
 choices such as `reference` or pipeline depth `1`. Existing profiles are not
@@ -252,6 +254,10 @@ fingerprint, context, ordered CUDA UUIDs and PCIe slots must match. A stale
 or unavailable trace falls back to the memory split, and an explicit
 layer split always takes precedence. The selector does not reload a
 running model or run benchmarks at startup.
+For full IQ2_XXS with auto split on multiple GPUs and without DSpark,
+setup looks for `ergo-tg-split-calibration.tg` in the linked model folder,
+beside the original GGUF and beside the RHT256 basis, in that order.
+The runtime checks whether the saved calibration matches at startup.
 
 `MAYA_ERGO_TG_KV_SPLIT_MIN=8192` opts into fused softmax/value CUDA attention for
 ordinary 128-wide global decode once that layer reaches 8192 tokens.
@@ -315,13 +321,18 @@ distinguish a page-cache hit from a physical disk read.
 
 ## Hot expert placement
 
+For Compact and full IQ2_XXS profiles, setup supplies `--reserve-mib 2048`,
+`--layer-split auto` and `--expert-residency profile`. Reconfiguration fills
+in missing options and preserves values already in the profile. Setup also
+enables `--expert-profile-save` for these profiles by default.
+
 Add `--expert-profile-save /path/to/ergo-expert-hot.profile` to the runtime
 arguments to record routed experts. The file is saved atomically after a
 completed request and, if already present, also used to choose the resident
 experts on startup. Add `--expert-profile /path/to/ergo-expert-hot.profile`
 instead to load an existing profile without updating it. Use a separate
-file per model quant and a single writer per file. Neither flag is on by
-default. Existing explicit flags survive reconfiguration in setup.
+file per model quant and a single writer per file. The runtime defaults to
+no profile file. Existing explicit flags survive reconfiguration in setup.
 
 Ranking gives priority to committed decode counts, breaking ties with
 prefill counts and then expert ID. Rejected DSpark target rows do not train

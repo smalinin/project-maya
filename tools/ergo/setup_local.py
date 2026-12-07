@@ -197,8 +197,12 @@ def setup(api, a, prev):
     a.gpus_before = prev.get("gpu")
     pc = api.check_pc(a,"ergo")
     api.step(2,"your choices")
-    ctx = api.choose_context(a,int(api.flag_value(args,"--max-context") or 0) or None,
-                             (8192,16384,32768,65536,128000,131072),8192)
+    previous_context = int(api.flag_value(args, "--max-context") or 0) or None
+    if a.yes and previous_context == 128000 and not a.context:
+        # Existing 125K profiles may use calibration recorded for 128000 tokens.
+        ctx = previous_context
+    else:
+        ctx = api.choose_context(a, previous_context, (8192, 16384, 32768, 65536, 131072, 262144, 524288), 8192)
     llama = api.tools_step(a)
     build = api.build_step(a,pc,llama,"maya-ergo")
     exe = api.exe_for_target("maya-ergo")
@@ -222,11 +226,17 @@ def setup(api, a, prev):
         api.fail(str(error))
     compact = isinstance(metadata.get("ergo.expert_count"), list)
     iq2_xxs = not compact and metadata.get("general.file_type") == GGUF_FTYPE_MOSTLY_IQ2_XXS
+    tuned_placement = compact or iq2_xxs
     if compact and api.flag_value(args, "--prefill-batch") is None:
         api.set_arg(command, "--prefill-batch", "256")
     elif iq2_xxs and not old:
         api.set_arg(command, "--prefill-batch", "512")
-    if (basis or compact) and not (
+    if tuned_placement:
+        for flag, value in (("--reserve-mib", "2048"), ("--layer-split", "auto"),
+                            ("--expert-residency", "profile")):
+            if api.flag_value(command, flag) is None:
+                command += [flag, value]
+    if (basis or tuned_placement) and not (
             api.flag_value(command,"--expert-profile") or api.flag_value(command,"--expert-profile-save")):
         command += ["--expert-profile-save",str(folder/"ergo-expert-hot.txt")]
     if active_draft:
@@ -245,7 +255,7 @@ def setup(api, a, prev):
             command += ["--prefill-attention","batched"]
         if (len(ids) > 1 and not active_draft
                 and api.flag_value(command,"--prefill-pipeline") is None):
-            command += ["--prefill-pipeline","8" if compact else "2"]
+            command += ["--prefill-pipeline","8" if tuned_placement else "2"]
         if api.flag_value(command,"--prefill-experts") is None:
             command += ["--prefill-experts","grouped"]
         if basis and api.flag_value(command,"--prefill-mxfp8") is None:
@@ -269,6 +279,17 @@ def setup(api, a, prev):
         api.say("  " + line)
     # Keep optional TG calibration for startup, where stale traces fall back safely.
     api.keep_args(args,command,("--tg-split-profile",))
+    if (iq2_xxs and len(ids) > 1 and not active_draft
+            and api.flag_value(command, "--layer-split") == "auto"
+            and api.flag_value(command, "--tg-split-profile") is None):
+        roots = [folder, model.resolve().parent]
+        if basis:
+            roots.append(Path(basis).resolve().parent)
+        for root in roots:
+            calibration = root / "ergo-tg-split-calibration.tg"
+            if calibration.is_file():
+                command += ["--tg-split-profile", str(calibration.resolve())]
+                break
     api.step(6,"the tokenizer and chat template")
     if tokenizer is None:
         tokenizer = folder/"maya-ergo-tokenizer"

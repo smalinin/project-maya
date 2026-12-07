@@ -16,7 +16,8 @@ from ergo import setup_local
 
 class ErgoSetup(unittest.TestCase):
     def configure(self, old_args=None, *, gpus=6, head_dim=128, drafting=None, assets=None,
-                  compact=False, file_type=None, old_env=None, env=(), return_profile=False):
+                  compact=False, file_type=None, old_env=None, env=(), return_profile=False,
+                  calibration=None, context=None, menu_index=0):
         with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
             root = Path(work)
             folder = root / "Ergo-local-IQ2_S"
@@ -25,7 +26,7 @@ class ErgoSetup(unittest.TestCase):
             exe = root / "maya-ergo"
             exe.touch()
             a = SimpleNamespace(yes=old_args is not None, model_dir=None, port=None, env=list(env), host=None, api_key=None,
-                                drafting=drafting)
+                                drafting=drafting, context=context)
             old_tokenizer = root / "exported-spm"
             prev = {} if old_args is None else {"args": old_args, "tokenizer": str(old_tokenizer),
                                                "installer": {"model_dir": str(folder), "local_model": model.name}}
@@ -36,7 +37,7 @@ class ErgoSetup(unittest.TestCase):
                 drafter.touch()
                 prev["installer"]["dspark_file"] = drafter.name
             stubs = dict(ROOT=root, setup_models_dir=root, check_pc={"gpus": [{"index": i} for i in range(gpus)]},
-                         choose_context=8192, tools_step=None, build_step={}, exe_for_target=exe,
+                         choose=menu_index, tools_step=None, build_step={}, exe_for_target=exe,
                          choose_with_add={"folder": folder, "model": model, "drafter": drafter if drafting else None},
                          write_run_script=root / "run-ergo.sh",
                          step=None, ok=None)
@@ -74,6 +75,13 @@ class ErgoSetup(unittest.TestCase):
                     prompt = stack.enter_context(patch.object(maya.S, "ask_text", side_effect=[str(basis), str(spm)]))
                 else:
                     prompt = stack.enter_context(patch.object(maya.S, "ask_text", side_effect=AssertionError))
+            if calibration:
+                location = {"linked": folder, "source": model.resolve().parent}
+                if assets:
+                    location["basis"] = basis.parent
+                trace = location[calibration] / "ergo-tg-split-calibration.tg"
+                trace.parent.mkdir(exist_ok=True)
+                trace.touch()
             stack.enter_context(patch.object(setup_local, "GGUFFile",
                                              return_value=SimpleNamespace(metadata=metadata)))
             plan = stack.enter_context(patch.object(setup_local.subprocess, "run",
@@ -102,6 +110,20 @@ class ErgoSetup(unittest.TestCase):
                 self.assertEqual(prompt.call_count, 2 if assets == "browse" else 0)
             return cfg if return_profile else cfg["args"]
 
+    def test_setup_context_menu_for_compact_and_iq2_xxs(self):
+        for compact in (True, False):
+            for index, context in enumerate((131072, 262144, 524288), start=4):
+                with self.subTest(compact=compact, context=context):
+                    args = self.configure(compact=compact, file_type=19, menu_index=index)
+                    self.assertEqual(maya.flag_value(args, "--max-context"), str(context))
+
+    def test_noninteractive_setup_preserves_125k_unless_overridden(self):
+        old = ["--max-context", "128000"]
+        args = self.configure(old, file_type=19)
+        self.assertEqual(maya.flag_value(args, "--max-context"), "128000")
+        args = self.configure(old, file_type=19, context=524288)
+        self.assertEqual(maya.flag_value(args, "--max-context"), "524288")
+
     def test_setup_fills_in_defaults_for_new_and_legacy_profiles(self):
         for old_args in (None, []):
             with self.subTest(old_args=old_args):
@@ -109,6 +131,9 @@ class ErgoSetup(unittest.TestCase):
                 self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "96")
                 self.assertEqual(maya.flag_value(args, "--prefill-batch"), "32")
                 self.assertNotIn("--prefill-expert-cache-slots", args)
+                self.assertNotIn("--reserve-mib", args)
+                self.assertNotIn("--layer-split", args)
+                self.assertNotIn("--expert-residency", args)
                 for flag, expected in (("--prefill-attention", "batched"), ("--prefill-pipeline", "2"),
                                        ("--prefill-experts", "grouped")):
                     self.assertEqual(args.count(flag), 1)
@@ -175,12 +200,20 @@ class ErgoSetup(unittest.TestCase):
                 cfg = self.configure(old_args, compact=True, return_profile=True)
                 args = cfg["args"]
                 for flag, value in (("--prefill-batch", "256"), ("--prefill-attention", "batched"),
-                                    ("--prefill-pipeline", "8")):
+                                    ("--prefill-pipeline", "8"), ("--reserve-mib", "2048"),
+                                    ("--layer-split", "auto"), ("--expert-residency", "profile")):
                     self.assertEqual(args.count(flag), 1)
                     self.assertEqual(maya.flag_value(args, flag), value)
                 self.assertEqual(Path(maya.flag_value(args, "--expert-profile-save")).name, "ergo-expert-hot.txt")
                 self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "96")
                 self.assertEqual(cfg["env"]["MAYA_ERGO_TG_KV_SPLIT_MIN"], "8192")
+
+    def test_compact_reconfiguration_preserves_explicit_placement(self):
+        old = ["--reserve-mib", "0", "--layer-split", "1,2", "--expert-residency", "balanced"]
+        args = self.configure(old, compact=True)
+        for flag, value in zip(old[::2], old[1::2]):
+            self.assertEqual(args.count(flag), 1)
+            self.assertEqual(maya.flag_value(args, flag), value)
 
     def test_attention_default_requires_supported_head_width(self):
         args = self.configure(head_dim=64)
@@ -214,7 +247,9 @@ class ErgoSetup(unittest.TestCase):
                 args = self.configure(assets=assets, file_type=19)
                 for flag, value in (("--prefill-batch", "512"), ("--prefill-attention", "batched"),
                                     ("--prefill-experts", "grouped"), ("--prefill-mxfp8", "grouped"),
-                                    ("--prefill-pipeline", "2"), ("--expert-cache-slots", "96")):
+                                    ("--prefill-pipeline", "8"), ("--expert-cache-slots", "96"),
+                                    ("--reserve-mib", "2048"), ("--layer-split", "auto"),
+                                    ("--expert-residency", "profile")):
                     self.assertEqual(maya.flag_value(args, flag), value)
                 self.assertEqual(Path(maya.flag_value(args, "--expert-profile-save")).name, "ergo-expert-hot.txt")
 
@@ -239,6 +274,26 @@ class ErgoSetup(unittest.TestCase):
                 args = self.configure(["--layer-split", "auto", "--tg-split-profile", "calibration.tg"],
                                       drafting=drafting)
                 self.assertEqual(maya.flag_value(args, "--tg-split-profile"), "calibration.tg")
+
+    def test_setup_finds_iq2_xxs_split_calibration(self):
+        for location in ("linked", "source", "basis"):
+            with self.subTest(location=location):
+                args = self.configure(file_type=19, assets="browse", calibration=location)
+                trace = Path(maya.flag_value(args, "--tg-split-profile"))
+                expected_parent = {"linked": "Ergo-local-IQ2_S", "source": "source", "basis": "other"}[location]
+                self.assertEqual(trace.parent.name, expected_parent)
+                self.assertEqual(trace.name, "ergo-tg-split-calibration.tg")
+        for options in ({"file_type": 22}, {"gpus": 1}, {"old_args": ["--layer-split", "1,2"]},
+                        {"drafting": "on"}):
+            with self.subTest(**options):
+                args = self.configure(**({"file_type": 19, "calibration": "linked"} | options))
+                self.assertNotIn("--tg-split-profile", args)
+
+    def test_iq2_xxs_starts_expert_learning_without_rht_basis(self):
+        args = self.configure(file_type=19)
+        self.assertEqual(maya.flag_value(args, "--expert-residency"), "profile")
+        self.assertEqual(Path(maya.flag_value(args, "--expert-profile-save")).name, "ergo-expert-hot.txt")
+        self.assertNotIn("--tg-split-profile", args)
 
     def test_reconfiguration_preserves_explicit_cache_size(self):
         for value in ("0", "32", "128"):
