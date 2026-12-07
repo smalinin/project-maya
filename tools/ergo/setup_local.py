@@ -221,8 +221,11 @@ def setup(api, a, prev):
     except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error) as error:
         api.fail(str(error))
     compact = isinstance(metadata.get("ergo.expert_count"), list)
+    iq2_xxs = not compact and metadata.get("general.file_type") == GGUF_FTYPE_MOSTLY_IQ2_XXS
     if compact and api.flag_value(args, "--prefill-batch") is None:
         api.set_arg(command, "--prefill-batch", "256")
+    elif iq2_xxs and not old:
+        api.set_arg(command, "--prefill-batch", "512")
     if (basis or compact) and not (
             api.flag_value(command,"--expert-profile") or api.flag_value(command,"--expert-profile-save")):
         command += ["--expert-profile-save",str(folder/"ergo-expert-hot.txt")]
@@ -248,7 +251,7 @@ def setup(api, a, prev):
         if basis and api.flag_value(command,"--prefill-mxfp8") is None:
             command += ["--prefill-mxfp8","grouped"]
     engine_env = dict(old.get("env") or {})
-    if not compact and metadata.get("general.file_type") == GGUF_FTYPE_MOSTLY_IQ2_XXS:
+    if iq2_xxs:
         engine_env.setdefault("MAYA_ERGO_GPU_ROUTER", "1")
         engine_env.setdefault("MAYA_ERGO_TG_GRAPHS", "1")
         # A helper ties the profile to specific layers and GPUs. Enable it by explicit request.

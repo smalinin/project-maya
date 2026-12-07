@@ -124,8 +124,9 @@ Benchmark it against `--draft-verify serial` and no drafter on your workload.
 
 ## Batched prefill
 
-Setup defaults to `--prefill-batch 256` for Compact profiles and 32 for
-other Ergo profiles. Reconfiguration preserves the configured batch size.
+Setup defaults to `--prefill-batch 512` for new full IQ2_XXS profiles
+(`general.file_type = 19`), 256 for Compact and 32 for other Ergo profiles.
+Reconfiguration preserves the configured batch size.
 A run profile can use batches up to 512. Larger batches reserve more VRAM for provisional KV and
 batched projections, which can displace resident experts. Check `--plan`
 for both workspace and non-resident weights. The setting controls prompt

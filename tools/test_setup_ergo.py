@@ -118,7 +118,7 @@ class ErgoSetup(unittest.TestCase):
         for compact in (False, True):
             for value in ("1", "8", "16", "32", "256", "512"):
                 with self.subTest(compact=compact, value=value):
-                    args = self.configure(["--prefill-batch", value], compact=compact)
+                    args = self.configure(["--prefill-batch", value], compact=compact, file_type=19)
                     self.assertEqual(maya.flag_value(args, "--expert-cache-slots"), "96")
                     self.assertEqual(maya.flag_value(args, "--prefill-batch"), value)
 
@@ -159,7 +159,9 @@ class ErgoSetup(unittest.TestCase):
     def test_iq2_xxs_defaults_are_specific_to_the_full_model(self):
         for compact, file_type in ((True, None), (True, 19), (False, 28)):
             with self.subTest(compact=compact, file_type=file_type):
-                env = self.configure(compact=compact, file_type=file_type, return_profile=True)["env"]
+                cfg = self.configure(compact=compact, file_type=file_type, return_profile=True)
+                self.assertEqual(maya.flag_value(cfg["args"], "--prefill-batch"), "256" if compact else "32")
+                env = cfg["env"]
                 self.assertNotIn("MAYA_ERGO_GPU_ROUTER", env)
                 self.assertNotIn("MAYA_ERGO_TG_GRAPHS", env)
                 saved = {"MAYA_ERGO_TG_SHARED_FFN": "0:12"}
@@ -209,8 +211,8 @@ class ErgoSetup(unittest.TestCase):
     def test_new_magnitude_setup_has_the_same_prefill_defaults(self):
         for assets in ("colocated", "browse"):
             with self.subTest(assets=assets):
-                args = self.configure(assets=assets)
-                for flag, value in (("--prefill-batch", "32"), ("--prefill-attention", "batched"),
+                args = self.configure(assets=assets, file_type=19)
+                for flag, value in (("--prefill-batch", "512"), ("--prefill-attention", "batched"),
                                     ("--prefill-experts", "grouped"), ("--prefill-mxfp8", "grouped"),
                                     ("--prefill-pipeline", "2"), ("--expert-cache-slots", "96")):
                     self.assertEqual(maya.flag_value(args, flag), value)
