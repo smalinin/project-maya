@@ -23,6 +23,8 @@
 #include "hy4_ring.hpp"
 #include "hy4_history.hpp"
 #include "hy4_prefill.hpp"
+#include "hy4_prefill_cache.hpp"
+#include "hy4_tg.hpp"
 #include "hy4_cost.hpp"
 #include "hy4_ram.hpp"
 #include "hy4_spill.hpp"
@@ -416,6 +418,7 @@ struct PromptStage {
     int bounce_slots = 0;
     Lane* pack_lane = nullptr;
     Stats stats;
+    uint64_t requested = 0, repeated = 0, uploaded = 0, reused = 0;
 };
 
 struct Gpu {
@@ -433,6 +436,8 @@ struct Gpu {
     std::vector<void*> allocs;
     size_t used = 0;
     size_t vbytes[kVParts] = {};   // (alloc's bytes by part: VramPart)
+    uint8_t* pp_expert_cache = nullptr;
+    size_t pp_expert_stride = 0;
     // scratch()'s buffers: one allocation, carved in order (idle between forwards - the vision tower's room for a
     // picture is lent from its start: vis_encode)
     uint8_t* arena = nullptr;
@@ -560,6 +565,29 @@ struct Model::Impl {
     Options o;
     Pack pk;
     Geo g;
+    const size_t pp_expert_budget = [] {
+        const char* e = std::getenv("HY4_PREFILL_EXPERT_CACHE_MIB");
+        return e ? (size_t) std::clamp(std::atoi(e), 0, 4096) << 20 : 0;
+    }();
+    const bool pp_expert_trace = [] {
+        const char* e = std::getenv("HY4_PREFILL_EXPERT_TRACE");
+        return e && std::atoi(e) != 0;
+    }();
+    const bool pp_expert_bypass = [] {
+        const char* e = std::getenv("HY4_PREFILL_EXPERT_BYPASS");
+        return e && std::atoi(e) != 0;
+    }();
+    std::vector<PrefillMissCache> pp_misses;
+    std::unique_ptr<DecodeSplitProfile> tg_split_profile;
+    std::string tg_split_file;
+#if !defined(MAYA_USE_HIP)
+    static constexpr int tg_graph_widths = 8;
+    struct DecodeGraph { cudaGraphExec_t exec = nullptr; bool warm = false, tried = false; };
+    using LayerGraphs = std::array<DecodeGraph, tg_graph_widths>;
+    std::vector<std::array<LayerGraphs, 2>> tg_graphs;
+    uint64_t tg_graph_runs[2]{}, tg_graph_builds[2]{};
+    bool tg_graph_warned = false;
+#endif
     std::vector<Layer> L;
     std::vector<Gpu> G;
     int head_gpu = 0;
@@ -1080,6 +1108,18 @@ struct Model::Impl {
             if (gp.prompt_copy) cudaStreamSynchronize(gp.prompt_copy);
             if (gp.hot_copy) cudaStreamSynchronize(gp.hot_copy);
         }
+#if !defined(MAYA_USE_HIP)
+        for (size_t il = 0; il < tg_graphs.size(); ++il) {
+            cudaSetDevice(G[(size_t) L[il].gpu].dev);
+            for (auto& kind : tg_graphs[il])
+                for (auto& graph : kind)
+                    if (graph.exec) cudaGraphExecDestroy(graph.exec);
+        }
+        if (tg_graph_builds[0] || tg_graph_builds[1])
+            std::fprintf(stderr, "maya-hy4-full: TG CUDA graphs: %llu FFN / %llu routed built; %llu / %llu launches\n",
+                         (unsigned long long) tg_graph_builds[0], (unsigned long long) tg_graph_builds[1],
+                         (unsigned long long) tg_graph_runs[0], (unsigned long long) tg_graph_runs[1]);
+#endif
         for (size_t il = 0; il < cost_timing.size(); ++il) {
             cudaSetDevice(G[(size_t) L[il].gpu].dev);
             if (cost_timing[il].begin) cudaEventDestroy(cost_timing[il].begin);
@@ -2539,6 +2579,10 @@ struct Model::Impl {
         head_b += draft_plan_bytes();
         L.resize((size_t) g.n_layer);
         free_b[(size_t) main_gi] -= head_b;   // (the head and the MTP block on the main GPU)
+        const char* pipe = std::getenv("HY4_PREFILL_PIPELINE");
+        const bool cache_room = pp_expert_budget && g.full && devs.size() > 1 && (!pipe || std::atoi(pipe) != 0);
+        if (cache_room)
+            for (double& bytes : free_b) bytes -= pp_expert_budget;
         // the layers over the GPUs in order, each with `rho` of its routed experts in VRAM (the others on the CPU
         // lane): the largest rho the GPUs hold (at most --vram-experts), the GPUs filled in turn
         std::vector<size_t> staged;
@@ -2775,7 +2819,88 @@ struct Model::Impl {
         }
         head_gpu = main_gi;
         if (g.full && G.size() > 1) tune_prefill_plan(free_b, sizes, stage_counts, (int) std::floor(cap * g.n_expert));
+        if (g.full && G.size() > 1) tune_decode_plan(free_b, sizes, stage_counts, (int) std::floor(cap * g.n_expert));
+        if (cache_room) info.push_back("INFO Hy4 prefill expert cache budget: " +
+                                       std::to_string(pp_expert_budget >> 20) + " MiB per GPU");
         return true;
+    }
+
+    std::vector<float> planning_heat() const {
+        const char* hot_file = std::getenv("HY4_HOT_FILE");
+        std::ifstream in(hot_file && *hot_file ? hot_file : o.pack + "/expert-hot.bin", std::ios::binary);
+        char magic[8]{};
+        int32_t dimensions[2]{};
+        std::vector<float> heat((size_t) g.n_layer * g.n_expert);
+        if (!in.read(magic, 8) || std::memcmp(magic, "HY4HOT1", 8) ||
+            !in.read((char*) dimensions, sizeof dimensions) || dimensions[0] != g.n_layer || dimensions[1] != g.n_expert ||
+            !in.read((char*) heat.data(), heat.size() * sizeof(float)) ||
+            std::any_of(heat.begin(), heat.end(), [](float value) { return !std::isfinite(value) || value < 0; })) heat.clear();
+        return heat;
+    }
+
+    void tune_decode_plan(const std::vector<double>& budgets, const std::vector<LayerVram>& sizes,
+                          const std::vector<int>& staging, int limit) {
+        tg_split_profile.reset();
+        const char* setting = std::getenv("HY4_TG_SPLIT");
+        const std::string mode = setting ? setting : "off";
+        const char* fetch = std::getenv("HY4_FETCH");
+        const std::string fetch_mode = o.gpu_fetch.empty() ? (fetch ? fetch : "off") : o.gpu_fetch;
+        if (o.trial || o.room_report || (mode != "auto" && mode != "measure" && mode != "1") ||
+            !o.layer_split.empty() || (fetch_mode != "off" && fetch_mode != "lane")) return;
+        const char* file = std::getenv("HY4_TG_SPLIT_FILE");
+        tg_split_file = file && *file ? file : o.pack + "/tg-split.txt";
+        const char* graphs = std::getenv("HY4_TG_GRAPHS");
+        const std::string key = draft_key(o) + "|weights=" + std::to_string(model_identity()) + "|df=" +
+            std::to_string(df_room) + "|mtp=" + std::to_string(mtp_room) + "|q8=" + std::to_string(kv_q8) +
+            "|ppcache=" + std::to_string(pp_expert_budget) + "|graphs=" + (graphs ? graphs : "off");
+        tg_split_profile = std::make_unique<DecodeSplitProfile>(g.n_layer, (int) G.size(), key, g.n_expert);
+        if (mode == "measure" || !tg_split_profile->load(tg_split_file)) {
+            info.push_back("INFO Hy4 TG split: collecting decode timings for the next start");
+            return;
+        }
+        std::vector<int> placement, resident;
+        for (const Layer& l : L) { placement.push_back(l.gpu); resident.push_back(l.n_res); }
+        std::vector<std::vector<double>> base(G.size(), std::vector<double>(L.size()));
+        auto edge = base;
+        std::vector<double> miss(L.size());
+        auto heat = planning_heat();
+        if (heat.empty()) heat.resize((size_t) g.n_expert * L.size(), 1.0f);
+        const auto& samples = tg_split_profile->layers();
+        const auto& routes = tg_split_profile->routes();
+        for (size_t il = 0; il < L.size(); ++il) {
+            const auto& s = samples[il];
+            // Part of the CPU lane overlaps the GPU's shared FFN. Keep the CPU term separate rather
+            // than giving it the destination GPU's speed, and avoid extrapolating a tiny residual.
+            const double cpu = std::min(s.ms * 0.75, s.cpu_ms * 0.65);
+            miss[il] = s.misses > 0.05 ? std::min(s.ms * 3, cpu / s.misses * g.n_used) : 0;
+            for (size_t gi = 0; gi < G.size(); ++gi) {
+                const double ratio = G[gi].bw > 0 && G[(size_t) s.gpu].bw > 0
+                    ? std::clamp(G[(size_t) s.gpu].bw / G[gi].bw, 0.6, 1.8) : 1.0;
+                base[gi][il] = (s.ms - cpu) * ratio;
+                const bool keys = g.swa[il] || g.indexer[il] == 0 || g.ix_top_k <= 0;
+                edge[gi][il] = tg_split_profile->handoff_ms((int) gi, keys);
+            }
+            const size_t offset = il * g.n_expert;
+            const auto rs = routes.begin() + offset;
+            const auto hs = heat.begin() + offset;
+            const double n = std::accumulate(rs, rs + g.n_expert, 0.0);
+            const double prior = std::accumulate(hs, hs + g.n_expert, 0.0);
+            if (n > 0) for (int e = 0; e < g.n_expert; ++e)
+                hs[e] = (float) (0.25 * rs[e] / n + 0.75 * (prior > 0 ? hs[e] / prior : 1.0 / g.n_expert));
+        }
+        const auto chosen = balance_prefill(budgets, sizes, staging, base, placement, resident, limit, g.n_expert,
+                                            heat, 1, miss, edge);
+        if (chosen.gpu == placement) {
+            info.push_back("INFO Hy4 TG split: keeping the current boundaries (no sufficiently faster feasible candidate)");
+            return;
+        }
+        std::string cuts;
+        for (size_t il = 0; il < L.size(); ++il) {
+            if (il && chosen.gpu[il] != chosen.gpu[il - 1]) cuts += (cuts.empty() ? "" : ",") + std::to_string(il);
+            L[il].gpu = chosen.gpu[il];
+            L[il].n_res = chosen.slots[il];
+        }
+        info.push_back("INFO Hy4 TG split: calibrated layer boundaries " + cuts + " using " + tg_split_file);
     }
 
     void tune_prefill_plan(const std::vector<double>& budgets, const std::vector<LayerVram>& sizes,
@@ -2812,17 +2937,8 @@ struct Model::Impl {
             info.push_back("INFO Hy4 prefill balance: collecting layer timings for the next start");
             return;
         }
-        const char* hot_file = std::getenv("HY4_HOT_FILE");
-        std::ifstream in(hot_file && *hot_file ? hot_file : o.pack + "/expert-hot.bin", std::ios::binary);
-        char magic[8]{};
-        int32_t dimensions[2]{};
-        std::vector<float> heat((size_t) g.n_layer * g.n_expert);
-        if (!in.read(magic, 8) || std::memcmp(magic, "HY4HOT1", 8) || !in.read((char*) dimensions, sizeof dimensions) ||
-            dimensions[0] != g.n_layer || dimensions[1] != g.n_expert ||
-            !in.read((char*) heat.data(), heat.size() * sizeof(float)) ||
-            std::any_of(heat.begin(), heat.end(), [](float value) { return !std::isfinite(value) || value < 0; })) heat.clear();
         const auto selected = balance_prefill(budgets, sizes, staging, costs, placement, resident, limit, g.n_expert,
-                                               heat, std::max(2, 4096 / measured_chunk));
+                                               planning_heat(), std::max(2, 4096 / measured_chunk));
         if (selected.gpu == placement) return;
         for (size_t il = 0; il < L.size(); ++il) {
             L[il].gpu = selected.gpu[il];
@@ -3579,6 +3695,7 @@ struct Model::Impl {
                !l.partial() && fx.mode == 0 && o.profile_out.empty() && !check_tp;
     }
     const bool logit_hash = std::getenv("HY4_LOGIT_HASH") != nullptr;
+    const bool hash_pipeline = std::getenv("HY4_LOGIT_HASH_PIPELINE") != nullptr;
     uint64_t lh_sum = 1469598103934665603ull;
     long lh_rows = 0;
     const bool tp_prof = std::getenv("HY4_TP_PROF") != nullptr;
@@ -4626,16 +4743,42 @@ struct Model::Impl {
             // experts are not all in VRAM: kStage of the largest blob) at its end, one allocation
             size_t blob = 0;
             for (const Layer& l : L) blob = std::max(blob, l.blob);
+            if (g.full && (pp_expert_trace || pp_expert_budget)) pp_misses.resize(G.size());
             for (size_t gi = 0; gi < G.size(); ++gi) {
                 bool used = (int) gi == head_gpu;
                 size_t local = 0;
+                std::vector<int> partial;
                 for (const auto& l : L) {
                     if (l.gpu != (int) gi) continue;
                     used = true;
-                    if (l.partial()) local = std::max(local, g.full ? l.blob : blob);
+                    if (l.partial()) {
+                        local = std::max(local, g.full ? l.blob : blob);
+                        if (!pp_misses.empty()) partial.push_back(l.il);
+                    }
                 }
                 const int count = g.full ? G[gi].stage_slots : kStage;
                 if (used && !scratch(G[gi], err, nullptr, local * count)) return false;
+                if (!partial.empty()) {
+                    Gpu& gp = G[gi];
+                    const char* pipe = std::getenv("HY4_PREFILL_PIPELINE");
+                    int slots = local && G.size() > 1 && (!pipe || std::atoi(pipe) != 0) ? (int) (pp_expert_budget / local) : 0;
+                    if (slots) {
+                        CK(cudaSetDevice(gp.dev));
+                        VPart part(kVPrompt);
+                        std::string alloc_error;
+                        if (gp.alloc(gp.pp_expert_cache, (size_t) slots * local, alloc_error)) {
+                            gp.pp_expert_stride = local;
+                            info.push_back("INFO Hy4 prefill expert cache: GPU" + std::to_string(gp.dev) + " has " +
+                                           std::to_string(slots) + " reusable expert slots");
+                        } else {
+                            std::fprintf(stderr, "maya-hy4-full: prefill expert cache disabled: %s\n", alloc_error.c_str());
+                            (void) cudaGetLastError();
+                            slots = 0;
+                        }
+                    }
+                    if (slots || pp_expert_trace)
+                        pp_misses[gi].reset(g.n_layer, g.n_expert, partial, pp_expert_bypass ? 0 : slots);
+                }
             }
         }
         // the head
@@ -7686,6 +7829,13 @@ struct Model::Impl {
         PromptStage& context = *gp.prompt_stage;
         const int capacity = gp.stage_slots / 2, bounce_slots = context.bounce_slots / 2, ne = g.n_expert;
         if (!experts_sets(l, gp, T, err, l.slot_d)) return false;
+        PrefillMissCache::Batch residency;
+        const bool track = !pp_misses.empty() && pp_misses[(size_t) l.gpu].ready();
+        if (track) {
+            residency = pp_misses[(size_t) l.gpu].batch(l.il, experts);
+            context.requested += experts.size() * l.blob;
+            context.repeated += (size_t) residency.repeated * l.blob;
+        }
         for (size_t at = 0, pass = 0; at < experts.size(); at += capacity, ++pass) {
             const int bank = (int) (pass & 1), count = (int) std::min<size_t>(capacity, experts.size() - at);
             if (pass >= 2) {
@@ -7705,6 +7855,13 @@ struct Model::Impl {
             std::vector<int> missing;
             for (int i = 0; i < count; ++i) {
                 const int e = experts[at + (size_t) i];
+                if (track && residency.access[at + (size_t) i].hit) {
+                    const auto slot = (size_t) residency.access[at + (size_t) i].slot;
+                    CK(cudaMemcpyAsync(device + (size_t) i * l.blob, gp.pp_expert_cache + slot * gp.pp_expert_stride,
+                                       l.blob, cudaMemcpyDeviceToDevice, gp.prompt_copy));
+                    context.reused += l.blob;
+                    continue;
+                }
                 const int source = all_cached ? e : cached ? l.prompt_slots[(size_t) e] : -1;
                 if (source < 0) missing.push_back(i);
                 else CK(cudaMemcpyAsync(device + (size_t) i * l.blob, cached + (size_t) source * l.blob,
@@ -7722,6 +7879,16 @@ struct Model::Impl {
                     CK(cudaMemcpyAsync(device + (size_t) missing[from + (size_t) i] * l.blob,
                                        bounce + (size_t) i * l.blob, l.blob, cudaMemcpyHostToDevice, gp.prompt_copy));
                 if (from + n < missing.size()) CK(cudaStreamSynchronize(gp.prompt_copy));
+            }
+            if (track) {
+                for (int i = 0; i < count; ++i) {
+                    const auto access = residency.access[at + (size_t) i];
+                    if (access.hit) continue;
+                    context.uploaded += l.blob;
+                    if (access.slot >= 0)
+                        CK(cudaMemcpyAsync(gp.pp_expert_cache + (size_t) access.slot * gp.pp_expert_stride,
+                                           device + (size_t) i * l.blob, l.blob, cudaMemcpyDeviceToDevice, gp.prompt_copy));
+                }
             }
             if (group_offset == 0) CK(cudaMemcpyAsync(gp.pmap, map, sizeof(int) * ne, cudaMemcpyHostToDevice, gp.prompt_copy));
             CK(cudaEventRecord(gp.prompt_copied[bank], gp.prompt_copy));
@@ -7874,6 +8041,77 @@ struct Model::Impl {
         }
         dbg("l_out", l.il, gp, gp.x, T, (size_t) g.hc * E);
         return true;
+    }
+
+    // The target's graphs only reference its stable buffers. For a partially resident layer, capture the
+    // routed GPU experts alone: the CPU lane waits and promotions, and all route recording, stay outside.
+    template <class Work>
+    bool decode_graph(Layer& l, Gpu& gp, int T, bool whole, Work work, std::string& err) {
+#if !defined(MAYA_USE_HIP)
+        if (!tg_graphs.empty() && T > 0 && T <= tg_graph_widths && l.tpm < 0 && !l.mtp && l.il >= 0 &&
+            (size_t) l.il < L.size() && &l == &L[(size_t) l.il] && !gp.prompt_stage && !prof && !dump && !inject) {
+            const int kind = whole ? 0 : 1;
+            auto& gref = tg_graphs[(size_t) l.il][(size_t) kind][(size_t) T - 1];
+            const auto update_stats = [&] {
+                if (whole && !l.dense) st.experts += (int64_t) T * g.n_used;
+                ++tg_graph_runs[kind];
+            };
+            const auto note_failure = [&](cudaError_t status) {
+                if (!tg_graph_warned) {
+                    std::fprintf(stderr, "maya-hy4-full: TG CUDA graph unavailable on a path (%s); using regular launches\n",
+                                 cudaGetErrorString(status));
+                    tg_graph_warned = true;
+                }
+                (void) cudaGetLastError();
+            };
+            if (gref.exec) {
+                const cudaError_t status = cudaGraphLaunch(gref.exec, gp.s);
+                if (status == cudaSuccess) { update_stats(); return true; }
+                cudaGraphExecDestroy(gref.exec);
+                gref.exec = nullptr;
+                note_failure(status);
+            } else if (gref.warm && !gref.tried) {
+                gref.tried = true;
+                cudaError_t status = cudaStreamBeginCapture(gp.s, cudaStreamCaptureModeThreadLocal);
+                if (status == cudaSuccess) {
+                    const auto old_experts = st.experts;
+                    const bool ok = work();
+                    st.experts = old_experts;
+                    cudaGraph_t graph = nullptr;
+                    status = cudaStreamEndCapture(gp.s, &graph);
+                    if (ok && status == cudaSuccess)
+                        status = cudaGraphInstantiateWithFlags(&gref.exec, graph, 0);
+                    if (graph) cudaGraphDestroy(graph);
+                    if (!ok) err.clear();
+                    if (gref.exec) {
+                        status = cudaGraphLaunch(gref.exec, gp.s);
+                        if (status == cudaSuccess) {
+                            if (!tg_graph_builds[kind])
+                                std::fprintf(stderr, "maya-hy4-full: TG CUDA graph active for target %s (layer %d, width %d)\n",
+                                             whole ? "FFN" : "resident routed experts", l.il, T);
+                            ++tg_graph_builds[kind];
+                            update_stats();
+                            return true;
+                        }
+                        cudaGraphExecDestroy(gref.exec);
+                        gref.exec = nullptr;
+                    }
+                }
+                if (status != cudaSuccess) note_failure(status);
+            }
+            gref.warm = true;
+        }
+#else
+        (void) l; (void) gp; (void) T; (void) whole; (void) err;
+#endif
+        return work();
+    }
+
+    bool target_ffn(Layer& l, Gpu& gp, int T, std::string& err) {
+        const auto run = [&] { return ffn(l, gp, T, err); };
+        if (!l.partial() && o.profile_out.empty() && !(history && hot.rec))
+            return decode_graph(l, gp, T, true, run, err);
+        return run();
     }
     // The FFN itself (the dense one, or the router, the routed experts and the shared expert): xf -> y (before its
     // post norm)
@@ -8083,8 +8321,10 @@ struct Model::Impl {
                 ok = ok && routed_token(l, gp, T, nullptr, gp.latout, gp.fxs.eptr, fx.mode == 2 ? gp.fxs.who : nullptr);
             } else {
                 if (lane_on && cost_sample) cost_begin(l, gp);
-                ok = ok && routed_token(l, gp, T, slot, gp.latout, nullptr, nullptr,
-                                        l.tpm >= 0 && model_sum && !lane_on ? &lat_pre : nullptr, forked);
+                const auto run = [&] { return routed_token(l, gp, T, slot, gp.latout, nullptr, nullptr,
+                                            l.tpm >= 0 && model_sum && !lane_on ? &lat_pre : nullptr, forked); };
+                const bool capture = !forked && l.tpm < 0 && (l.partial() || !o.profile_out.empty() || (history && hot.rec));
+                ok = ok && (capture ? decode_graph(l, gp, T, false, run, err) : run());
                 if (lane_on && cost_sample && cost_timing[(size_t) l.il].begin) {
                     auto& timing = cost_timing[(size_t) l.il];
                     cudaEventRecord(timing.end, gp.s);
@@ -9300,7 +9540,8 @@ struct Model::Impl {
         const char* flag = std::getenv("HY4_PREFILL_PIPELINE");
         // The mix only stages misses, so the prompt can still use the host's resident-slot tables.
         if (!g.full || G.size() < 2 || L.front().gpu == L.back().gpu || !imgs.empty() || prof || dump || inject ||
-            logit_hash || (fx.layers && fx.mode != 2) || route.mode == 3 || (flag && std::atoi(flag) == 0)) return Tc;
+            (logit_hash && !hash_pipeline) || (fx.layers && fx.mode != 2) || route.mode == 3 ||
+            (flag && std::atoi(flag) == 0)) return Tc;
         for (const Layer& l : L)
             if (l.partial() && !l.prompt_ram && !prompt_fetch_ram(l) && !(flag && std::atoi(flag) != 0 && route.mode == 2))
                 return Tc;
@@ -9618,6 +9859,15 @@ struct Model::Impl {
                 if (measuring) prefill_tuning->save(prefill_tuning_file);
             }
         }
+        if (pp_expert_trace || pp_expert_budget) {
+            for (const Stage& stage : stages) {
+                const auto& s = stage.context;
+                if (s.requested)
+                    std::fprintf(stderr, "HY4_PP_EXPERT gpu=%d tokens=%d requests=%llu repeat=%llu h2d=%llu reused=%llu\n",
+                                 G[(size_t) stage.gpu].dev, n, (unsigned long long) s.requested,
+                                 (unsigned long long) s.repeated, (unsigned long long) s.uploaded, (unsigned long long) s.reused);
+            }
+        }
         if (pipeline_timing) {
             std::fprintf(stderr, "maya-hy4-full: prefill pipeline timing: tokens=%d chunk=%d setup_ms=%.2f pipeline_ms=%.2f\n",
                          n, C, setup_ms, (now_s() - pipeline_started) * 1e3);
@@ -9654,6 +9904,10 @@ struct Model::Impl {
     //  end; two builds or settings that print the same hash made the same logits for every row)
     bool window(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
         if (!window_run(ids, T, p0, want, logits_out, err)) return false;
+        hash_logits(want, logits_out);
+        return true;
+    }
+    void hash_logits(int want, const float* logits_out) {
         if (logit_hash && want > 0 && logits_out != nullptr) {
             const size_t n = (size_t) want * g.n_vocab;
             for (size_t i = 0; i < n; ++i) {
@@ -9663,7 +9917,6 @@ struct Model::Impl {
             }
             lh_rows += want;
         }
-        return true;
     }
     void lh_report() const {
         if (logit_hash)
@@ -9725,10 +9978,14 @@ struct Model::Impl {
             CK(cudaEventRecord(fx.pe0, G[0].s));
         }
         int cur = -1;
+        const bool tg_record = tg_split_profile && tg_split_profile->recording() && T <= W && p0 > 0 &&
+                               want > 0 && !hot.quiet && !prof && !dump && !inject;
+        const bool tg_sample = tg_record && tg_split_profile->sampling();
         for (Layer& l : L) {
             Gpu& gp = G[(size_t) l.gpu];
             if (l.gpu != cur) {
                 CK(cudaSetDevice(gp.dev));
+                const double edge_started = tg_sample && cur >= 0 ? now_s() : 0.0;
                 CK(cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * position_planes() * Tc, cudaMemcpyHostToDevice, gp.s));
                 if (cur < 0) {
                     CK(cudaMemcpyAsync(gp.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, gp.s));
@@ -9741,6 +9998,10 @@ struct Model::Impl {
                     if (!hand_off(cur, l.gpu, gp.keys, from.keys, sizeof(int) * T * (g.ix_top_k + 1), err) ||
                         !hand_off(cur, l.gpu, gp.knk, from.knk, sizeof(int) * T, err)) return false;
                 }
+                if (edge_started > 0) {
+                    CK(cudaStreamSynchronize(gp.s));
+                    tg_split_profile->handoff(l.gpu, !l.ix, (now_s() - edge_started) * 1e3, T);
+                }
                 cur = l.gpu;
             }
             const size_t nx = (size_t) T * hc * E;
@@ -9752,6 +10013,9 @@ struct Model::Impl {
                 }
             }
             double tp = prof ? (cudaStreamSynchronize(gp.s), now_s()) : 0.0;
+            if (tg_sample) CK(cudaStreamSynchronize(gp.s));
+            const double tg_started = tg_sample ? now_s() : 0.0, tg_cpu0 = st.cpu_ms;
+            const auto tg_miss0 = st.cpu_experts;
             auto lap = [&](const char* what) {
                 if (!prof) return;
                 cudaStreamSynchronize(gp.s);
@@ -9773,7 +10037,14 @@ struct Model::Impl {
                     cudaStreamSynchronize(gp.s);
                 }
             }
-            if (!ffn(l, gp, T, err)) return false;
+            if (!target_ffn(l, gp, T, err)) return false;
+            if (tg_sample) {
+                CK(cudaStreamSynchronize(gp.s));
+                tg_split_profile->observe(l.il, l.gpu, T, (now_s() - tg_started) * 1e3, st.cpu_ms - tg_cpu0,
+                                          (int) (st.cpu_experts - tg_miss0));
+                if (!l.dense && (l.partial() || !o.profile_out.empty() || (history && hot.rec)))
+                    tg_split_profile->routes(l.il, h_ids, T * g.n_used);
+            }
             lap(l.dense ? "ffn, dense" : "ffn, experts");
             if (inject) {
                 ref_cmp("ffn_out", l.il, gp, gp.y, (size_t) T * E, T);
@@ -9792,6 +10063,10 @@ struct Model::Impl {
         }
         if (!head_tail(ids, T, p0, want, logits_out, err)) return false;
         CK(cudaStreamSynchronize(hg.s));
+        if (tg_record && tg_split_profile->next()) {
+            const bool saved = tg_split_profile->save(tg_split_file);
+            std::fprintf(stderr, "maya-hy4-full: TG split calibration %s %s\n", saved ? "saved to" : "could not write", tg_split_file.c_str());
+        }
         if (wprof) {
             float ms = 0.0f;
             CK(cudaEventElapsedTime(&ms, fx.pe0, fx.pe1));
@@ -10571,6 +10846,11 @@ Model::~Model() {
 // the MTP cache empty, the counts as they were
 bool Model::load(const Options& o, std::string& err) {
     if (!m->load(o, err)) return false;
+#if !defined(MAYA_USE_HIP)
+    if (const char* flag = std::getenv("HY4_TG_GRAPHS"); flag && std::atoi(flag) != 0 &&
+        m->g.full && m->tp <= 1 && !m->o.trial)
+        m->tg_graphs.resize(m->L.size());
+#endif
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
     // the GPU fetch's auto (Impl::Fetch): the lane, gpu and mix timed on the same short decode, the fastest kept (the
     // lane unless another is 3% faster) and remembered; then the state as loaded.  First the decode's tokens: a greedy
@@ -11068,6 +11348,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         m->name_fault(err);
         return false;
     }
+    if (pipelined) m->hash_logits(want, logits_out);
     int done = 0;
     while (!pipelined && done < n) {
         const int T = done < head ? std::min(Tc, head - done) : last;

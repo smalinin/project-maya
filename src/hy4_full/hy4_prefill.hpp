@@ -164,8 +164,10 @@ struct PrefillPlacement {
 inline PrefillPlacement balance_prefill(const std::vector<double>& budgets, const std::vector<LayerVram>& layers,
     const std::vector<int>& stage_slots, const std::vector<std::vector<double>>& costs,
     const std::vector<int>& current, const std::vector<int>& resident, int limit, int experts,
-    const std::vector<float>& heat = {}, int chunks = 4) {
+    const std::vector<float>& heat = {}, int chunks = 4,
+    const std::vector<double>& tg_miss_ms = {}, const std::vector<std::vector<double>>& tg_handoff_ms = {}) {
     const int n = (int) layers.size(), ng = (int) budgets.size();
+    const bool decode = (int) tg_miss_ms.size() == n;
     PrefillPlacement best{current, resident};
     if (ng < 2 || costs.size() != budgets.size()) return best;
     std::vector<std::vector<double>> prefixes((size_t) n, std::vector<double>((size_t) experts + 1));
@@ -185,8 +187,13 @@ inline PrefillPlacement balance_prefill(const std::vector<double>& budgets, cons
     std::vector<double> initial((size_t) ng);
     std::vector<int> cuts{0};
     for (int il = 0; il < n; ++il) {
-        if (il && current[(size_t) il] != current[(size_t) il - 1]) cuts.push_back(il);
+        if (il && current[(size_t) il] != current[(size_t) il - 1]) {
+            cuts.push_back(il);
+            if (!tg_handoff_ms.empty())
+                initial[(size_t) current[(size_t) il]] += tg_handoff_ms[(size_t) current[(size_t) il]][(size_t) il];
+        }
         initial[(size_t) current[(size_t) il]] += costs[(size_t) current[(size_t) il]][(size_t) il];
+        if (decode) initial[(size_t) current[(size_t) il]] += miss(il, resident[(size_t) il]) * tg_miss_ms[(size_t) il];
         if (layers[(size_t) il].expert) { before_slots += resident[(size_t) il]; before_miss += miss(il, resident[(size_t) il]); ++routed; }
     }
     cuts.push_back(n);
@@ -201,6 +208,7 @@ inline PrefillPlacement balance_prefill(const std::vector<double>& budgets, cons
             double fixed = 0, bytes = 0, stage = 0;
             const int begin = boundaries[(size_t) gi], end = boundaries[(size_t) gi + 1];
             if (begin >= end) return candidate;
+            if (gi && !tg_handoff_ms.empty()) times[(size_t) gi] += tg_handoff_ms[(size_t) gi][(size_t) begin];
             for (int il = begin; il < end; ++il) {
                 fixed += layers[(size_t) il].fixed;
                 bytes += layers[(size_t) il].expert;
@@ -218,7 +226,8 @@ inline PrefillPlacement balance_prefill(const std::vector<double>& budgets, cons
                 all_slots += count;
                 if (size > 0) all_miss += miss(il, count);
                 const double ratio = size > 0 ? (double) (experts - count + 1) / (experts - resident[(size_t) il] + 1) : 1.0;
-                times[(size_t) gi] += costs[(size_t) gi][(size_t) il] * (0.5 + 0.5 * ratio);
+                times[(size_t) gi] += decode ? costs[(size_t) gi][(size_t) il] + miss(il, count) * tg_miss_ms[(size_t) il]
+                                            : costs[(size_t) gi][(size_t) il] * (0.5 + 0.5 * ratio);
             }
         }
         if (all_slots < before_slots * 0.98 || all_miss > before_miss * 1.04 + routed * 0.001) return candidate;

@@ -8,6 +8,8 @@
 #include "../src/hy4_full/hy4_prefill.hpp"
 #include "../src/hy4_full/hy4_cost.hpp"
 #include "../src/hy4_full/hy4_ram.hpp"
+#include "../src/hy4_full/hy4_tg.hpp"
+#include "../src/hy4_full/hy4_prefill_cache.hpp"
 
 #include <cstdio>
 #include <chrono>
@@ -41,6 +43,53 @@ hy4_full::KvPick pick(Card& c, int kv, bool vision, bool vision_auto, long long 
 }  // namespace
 
 int main() {
+    {
+        hy4_full::PrefillMissCache cache;
+        cache.reset(3, 8, {0, 2}, 3);
+        auto a = cache.batch(0, {0, 1, 2});
+        CHECK(a.repeated == 0 && a.access[0].slot == -1);
+        CHECK(cache.batch(2, {0, 1}).access[0].slot == -1);
+        a = cache.batch(0, {0, 1, 2});
+        CHECK(a.repeated == 3 && a.access[0].slot == 0 && a.access[1].slot == 1 && a.access[2].slot == -1);
+        auto b = cache.batch(2, {0, 1});
+        CHECK(b.repeated == 2 && b.access[0].slot == 2 && b.access[1].slot == -1);
+        a = cache.batch(0, {0, 1, 2});
+        CHECK(a.access[0].hit && a.access[1].hit && !a.access[2].hit);
+        for (int i = 0; i < 10; ++i) a = cache.batch(0, {1, 2});
+        CHECK(a.access[0].hit && a.access[1].hit && a.access[1].slot == 0);
+        cache.reset(3, 8, {0, 2}, 0);
+        cache.batch(0, {0, 1, 2});
+        a = cache.batch(0, {0, 2});
+        CHECK(a.repeated == 2 && a.access[0].slot == -1 && !a.access[1].hit);
+    }
+    {
+        const auto path = std::filesystem::temp_directory_path() /
+            ("hy4-tg-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        using P = hy4_full::DecodeSplitProfile;
+        P samples(2, 2, "fixture", 4);
+        for (int w = 0; w < P::warmup + P::windows; ++w) {
+            if (samples.sampling()) {
+                samples.observe(0, 0, 2, 6, 2, 2);
+                samples.observe(1, 1, 2, 8, 3, 2);
+                const int ids[] = {2, 0, 3, 2};
+                samples.routes(1, ids, 4);
+                samples.handoff(1, true, 0.5, 2);
+            }
+            CHECK(samples.next() == (w + 1 == P::warmup + P::windows));
+        }
+        CHECK(!samples.recording() && samples.save(path.string()));
+        P restored(2, 2, "fixture", 4), wrong(2, 2, "different", 4);
+        CHECK(restored.load(path.string()) && !restored.recording());
+        CHECK(restored.layers()[0].ms == 3.0 && restored.layers()[1].cpu_ms == 1.5 && restored.layers()[1].gpu == 1);
+        CHECK(restored.routes()[6] == 2 * P::windows && restored.handoff_ms(1, true) == 0.25);
+        CHECK(!wrong.load(path.string()));
+        std::filesystem::remove(path);
+        const std::vector<hy4_full::LayerVram> layers(6, {1.0, 1});
+        const auto plan = hy4_full::balance_prefill({30, 30}, layers, {0, 0},
+            {{1, 1, 1, 1, 1, 1}, {9, 9, 9, 9, 9, 9}}, {0, 0, 0, 1, 1, 1}, {4, 4, 4, 4, 4, 4},
+            4, 4, {}, 1, {0, 0, 0, 0, 0, 0});
+        CHECK((plan.gpu == std::vector<int>{0, 0, 0, 0, 0, 1}));
+    }
     {
         hy4_full::AdaptiveDraft joint(3, 6, true, 0.55f, true);
         int best = 0, off = 0, one = 0;
