@@ -39,6 +39,9 @@ Adds interactive setup for downloaded GGUF models, including directory/file brow
 - [smalinin/Step-5-Preview -- Q2](https://huggingface.co/smalinin/Step-5-Preview-GGUF)
 - [smalinin/Step-5-Preview -- IQ3_M](https://huggingface.co/smalinin/Step-5-Preview-GGUF)
 
+- [magnitudedev/Ergo-GGUF -- IQ2_XXS](https://huggingface.co/magnitudedev/Ergo-GGUF)
+- [Firworks/Ergo-IQ2_S-GGUF -- IQ2_S](https://huggingface.co/Firworks/Ergo-IQ2_S-GGUF)
+- [Ergo-1.0-Compact-GGUF](https://huggingface.co/Tomd7/Ergo-1.0-Compact-GGUF)
 
 - [Xylolabs/Hy4 -- IQ3_S](https://huggingface.co/Xylolabs/Hy4-GGUF) - drafter >> [Dfly2 -- Q5_K-Mixed](https://huggingface.co/smalinin/Hy4-DFly2-GGUF)
 - [AngelSlim/Hy4 -- IQ2](https://huggingface.co/AngelSlim/Hy4-GGUF) - drafter >> [Dfly2 -- Q5_K-Mixed](https://huggingface.co/smalinin/Hy4-DFly2-GGUF)
