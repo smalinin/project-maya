@@ -4600,6 +4600,11 @@ def import_catalog(models: Path) -> list:
     q = tolerant(qwen_entry, QWEN_UD)
     if q:
         entry(QWEN_UD_DIR, QWEN_UD_DIR, q)
+    for rel, pin in Q4S.pinned(Q4S.load_manifest()).items():
+        if rel.lower().endswith((".gguf", ".gguf_file")):
+            path = Path(rel)
+            base = (Path(QWEN4) / path.parent).as_posix()
+            add(base, base, {path.name: pin.sha256}, {path.name: pin.size})
     h = tolerant(hy4_entry) if hy4_published(HY4_Q4) else None   # (Tencent's own Q4_K_M: its trunk, the same table)
     if h:
         entry(h["dir"], h["dir"], h)
@@ -4701,6 +4706,10 @@ def linked_model_type(path: Path) -> str | None:
         if arch == "step35":
             from step5.pack_gguf import role
             return "step5" if role(path) == "model" else None
+        if arch == QD.ARCH:
+            det = QD.detect(path)
+            if det.kind == QD.QWEN4MOE or det.signal:
+                return det.family
         if arch == "inkling2":
             from gguf_reader import GGUFFile
             try:
@@ -4750,6 +4759,8 @@ def hy4_local_shards(first: Path, files: list[Path]) -> list[Path]:
 
 def review_candidate(path: Path, role: str, files: list[Path], family: str = "") -> dict:
     """The displayed first file, the type-checking anchor, and the files selected along with it."""
+    if role == "engram":
+        return {"path": path, "anchor": path, "files": {path}}
     nearby = [p for p in files if p.parent == path.parent]
     if role == "model" and path.suffix.lower() in (".gguf", ".gguf_file"):
         first = shard_set(path)[0]
@@ -4789,6 +4800,24 @@ def review_candidates(src: Path, family: str) -> dict[str, list[dict]]:
     listing = [(path, real) for path, real, _ in MI.files_under(src)]
     files = [path for path, _ in listing]
     found = {"model": [], "drafter": [], "vision": []}
+    if family == "qwen4moe":
+        found["engram"] = []
+        for path in files:
+            if path.suffix.lower() not in (".gguf", ".gguf_file"):
+                continue
+            split = SHARD_RE.search(path.name)
+            if split and int(split.group(1)) != 1 and shard_set(path)[0] in files:
+                continue  # bundled Engram shards are linked with the model
+            det = QD.detect(path)
+            role = ("model" if det.kind == QD.QWEN4MOE else "drafter" if det.kind == QD.MTP_ONLY and det.has_mtp else
+                    "engram" if det.kind == QD.PLE_TABLE else "vision" if det.arch == "clip" and
+                    qwen4_local_vision(path) else None)
+            if role:
+                c = review_candidate(path, role, files, family)
+                if role == "model":
+                    c.update(detection=det, files={Path(p) for p in det.files})
+                found[role].append(c)
+        return found
     for path, _ in listing:
         role = review_role(path, src)
         suffix = path.suffix.lower()
@@ -4922,32 +4951,50 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
                 warn(f"broken symbolic link: {path.name} -> {path.resolve()}")
                 break
     chosen = {role: options[0] if options else None for role, options in found.items()}
+    if family == "qwen4moe" and chosen["model"]:
+        active = chosen["model"]["detection"]
+        chosen["drafter"] = next((c for c in found["drafter"] if QD.detect(c["anchor"]).n_layer == active.n_layer), None)
+        if chosen["engram"] and QD.PLE_TABLE_TENSOR in QD.GGUFModel(active.path).tensors:
+            chosen["engram"] = None  # a bundled table stays the default if an alternate is also nearby
     if family == "ergo":  # Experimental draft must be selected explicitly.
         chosen["drafter"] = None
     while True:
         model = chosen["model"]
-        embedded = bool(model and family in ("hy4", "qwen") and embedded_mtp_file(
-            sorted(model["files"]), "hy_v4_flash" if family == "hy4" else "qwen4exp"))
+        if family == "qwen4moe":
+            embedded = bool(model and (model.get("detection") or QD.detect(model["anchor"])).has_mtp)
+        else:
+            embedded = bool(model and family in ("hy4", "qwen") and embedded_mtp_file(
+                sorted(model["files"]), "hy_v4_flash" if family == "hy4" else "qwen4exp"))
         def shown(role):
             c = chosen[role]
+            if role == "engram" and c is None:
+                return "From model, if present"
             return review_path(c["path"], src) if c else (
                 "Built-in MTP (from model)" if role == "drafter" and (family in ("glm", "glm53") or embedded) else "None")
+        roles = tuple(found)
         rows = [(f"Model: {shown('model')}", None, "Choose or edit the first model file."),
                 (f"Drafter: {shown('drafter')}", None, "Choose an MTP, DFlash, DFlash2 or other draft file."),
-                (f"Vision: {shown('vision')}", None, "Choose a vision file, if present."),
-                ("Link files", None, "Check model type only; create symbolic links without size or SHA-256 checks."),
-                ("Import Model", None, "Verify selected published files by size and SHA-256, then move or copy them.")]
+                (f"Vision: {shown('vision')}", None, "Choose a vision file, if present.")]
+        if "engram" in found:
+            rows.append((f"Engram: {shown('engram')}", None, "Choose a separate PLE table or use the model's own."))
+        rows += [("Link files", None, "Check model type only; create symbolic links without size or SHA-256 checks."),
+                 ("Import Model", None, "Verify selected published files by size and SHA-256, then move or copy them.")]
         pick = choose("Detected model files", [f"Directory: {src}", "Review the files before adding them:"],
-                      rows, 3, False)
-        if pick < 3:
-            role = ("model", "drafter", "vision")[pick]
+                      rows, len(roles), False)
+        if pick < len(roles):
+            role = roles[pick]
             chosen[role] = review_pick_file(src, role, found[role], chosen[role], family, embedded_mtp=embedded)
             continue
         selected = set().union(*(c["files"] for c in chosen.values() if c))
-        if pick == 3:
+        if pick == len(roles):
             model = chosen["model"]
             if model is None:
                 warn("select a model file before linking")
+                continue
+            if family == "qwen4moe":
+                local = link_qwen4_local(models, chosen)
+                if local is not None:
+                    return local
                 continue
             if family in ("step5", "ergo"):
                 if family == "ergo":
@@ -5282,6 +5329,63 @@ def link_qwen_local(models: Path, chosen: dict) -> dict | None:
     return {"folder": dest, "model": dest / first.name, "files": [dest / p.name for p in shards],
             "drafter": dest / drafter["path"].name if drafter else None,
             "vision": dest / "vision" / vision["path"].name if vision else None}
+
+
+def qwen4_local_vision(path: Path, width: int | None = None) -> bool:
+    try:
+        h = QD.GGUFHeader(path)
+    except (OSError, ValueError):
+        return False
+    projector = h.str_value("clip.projector_type") or h.str_value("clip.vision.projector_type")
+    return h.str_value("general.architecture") == "clip" and h.get("clip.has_vision_encoder") is True and \
+        projector == "qwen3vl_merger" and (width is None or h.int_value("clip.vision.projection_dim") == width)
+
+
+def link_qwen4_local(models: Path, chosen: dict) -> dict | None:
+    """Link the chosen Qwen4 MoE shards and companions. The GGUF headers, not catalogue names, decide."""
+    first = chosen["model"]["anchor"]
+    det = QD.detect(first)
+    if det.kind != QD.QWEN4MOE or det.problems:
+        warn(f"{first.name}: not a usable {QWEN4_SHOWN} GGUF - {det.line()}")
+        return None
+    role_paths = {role: chosen[role]["anchor"] if chosen.get(role) else None for role in ("drafter", "vision", "engram")}
+    draft, vision, table = (role_paths[r] for r in ("drafter", "vision", "engram"))
+    if table is not None and QD.detect(table).kind != QD.PLE_TABLE:
+        warn(f"{table.name}: Qwen4 Engram needs a GGUF containing only its PLE table")
+        return None
+    if not det.complete:
+        # A rebased PLE table can replace the last part only if that part held exactly one tensor.
+        splits = shard_set(first)
+        hdr = QD.GGUFModel(first)
+        if table is None or len(splits) < 2 or det.missing != [str(splits[-1])] or \
+                hdr.first.int_value("split.tensors.count") != len(hdr.tensors) + 1 or QD.PLE_TABLE_TENSOR in hdr.tensors:
+            warn(f"{first.name}: missing {', '.join(Path(p).name for p in det.missing)}; select all model parts")
+            return None
+    if draft is not None:
+        head = QD.detect(draft)
+        if head.kind != QD.MTP_ONLY or not head.complete or head.problems or not head.has_mtp or head.n_layer != det.n_layer:
+            warn(f"{draft.name}: Qwen4 needs an MTP-only GGUF for the selected model")
+            return None
+    if vision is not None and not qwen4_local_vision(vision, qwen4_hidden(first)):
+        warn(f"{vision.name}: Qwen4 needs a compatible Qwen3-VL mmproj GGUF")
+        return None
+    shards = [Path(p) for p in det.files]
+    files = list(dict.fromkeys(shards + [p for p in role_paths.values() if p is not None]))
+    template = first.parent / "chat_template.jinja"
+    if template.is_file():
+        files.append(template)
+    if len({p.name.casefold() for p in files}) != len(files):
+        warn("select model and companion files with distinct filenames")
+        return None
+    dest = local_model_folder(models, first, "Qwen4", files)
+    for path in files:
+        _, why = MI.link_file(path, dest / path.name)
+        if why:
+            warn(why)
+            return None
+    ok(f"{len(files)} local files linked in {dest}; no size or SHA-256 verification")
+    return {"folder": dest, "model": dest / first.name, "files": [dest / p.name for p in shards],
+            "detection": det, **{r: dest / p.name if p is not None else None for r, p in role_paths.items()}}
 
 
 def ik2_drafter_format(path: Path, width: int) -> str | None:
@@ -15179,7 +15283,7 @@ def qwen4_own(where):
 
 
 def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx: int, apu: bool = False,
-                       ram_total: float | None = None) -> str:
+                       ram_total: float | None = None, models: Path | None = None) -> str | dict:
     """The quant to set up, its key ("ud-q4_k_xl"): --qwen4moe-quant's (or --model's), else asked - the one set up
     before, or the one this PC is suggested (plan D7, Q4S.suggested: the largest up to UD-Q8_K_XL whose main file fits
     the GPUs with room for the context), the default; --yes takes it."""
@@ -15192,6 +15296,9 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
         return key
     names = Q4S.listed(man)
     if not Q4S.published(man) or not names:
+        if models is not None and not a.yes:
+            return choose_with_add(a, "Quant?", [f"Add a downloaded {QWEN4_SHOWN} GGUF:"], [], -1, False,
+                                   models, "qwen4moe")
         fail(f"the download list of {QWEN4_SHOWN} ({Q4S.MANIFEST}) is not there yet: the setup cannot download its "
              "files", f"with the GGUF files in a folder: {ME} --setup --model qwen4 --model-dir <folder>")
     best = Q4S.suggested(man, vrams, ram_gb, ctx, kv=Q4S.kv_of(getattr(a, "qwen4moe_kv", None),
@@ -15209,12 +15316,13 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
                 f"{Q4S.where_text(v['mode'], bool(vrams))} at {context_label(ctx)}; {Q4S.download_gb(man, n):.0f} GB "
                 "to download")
     rows = [row(n) for n in names]
-    pick = choose("Quant?", [f"Which GGUF quant of {QWEN4_SHOWN} (unsloth or ISTA-DASLab) to set up (suggested: the largest "
-                             f"whose main file fits this PC's GPUs with room for a "
-                             f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
-                             "where the memory does not hold it):"],
-                  rows, names.index(default), a.yes)
-    return names[pick].lower()
+    intro = [f"Which GGUF quant of {QWEN4_SHOWN} (unsloth or ISTA-DASLab) to set up (suggested: the largest "
+             f"whose main file fits this PC's GPUs with room for a {context_label(Q4S.CONTEXT_FLOOR)} context; "
+             "any of them runs - from the drive, slower, where the memory does not hold it):"]
+    index = names.index(default)
+    pick = choose("Quant?", intro, rows, index, a.yes) if models is None else \
+        choose_with_add(a, "Quant?", intro, rows, index, a.yes, models, "qwen4moe")
+    return pick if isinstance(pick, dict) else names[pick].lower()
 
 
 def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: frozenset, backend: str):
@@ -15337,7 +15445,7 @@ def reset_qwen4moe_calibration(cfg: dict) -> bool:
 
 def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: int, kv: str, drafting: str,
                           models_root: Path, d: Path, prev: dict, key: str | None, options: dict,
-                          files: dict) -> Path:
+                          files: dict, *, linked: dict | None = None) -> Path:
     """Step 8: the Qwen4-35B-A3B config and its start script, maya-qwen4-<key>.json (one config a quant;
     maya-qwen4.json for a GGUF of the user's own).  The arguments are Q4S.engine_args' (the GGUF read in place with
     --model); a setup again keeps what the config before says that this one does not ask (the engine flags set by
@@ -15345,7 +15453,9 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
     sampling and effort every setup (tools/maya_quants.py).  files: the options' files ({"table", "mtp", "mmproj"},
     None where off)."""
     step(8, "the configuration and the start script")
-    cfg_path = ROOT / f"{Q4S.config_stem(key)}.json"
+    local_id = d.name.lower() if linked else None
+    stem = f"maya-{local_id}" if local_id else Q4S.config_stem(key)
+    cfg_path = ROOT / f"{stem}.json"
     before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
     old = read_json(cfg_path) if cfg_path.exists() else {}
     gpus = [int(g["index"]) for g in pc.get("gpus") or []]
@@ -15363,13 +15473,13 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
         put = set_vram_reserve(args, "qwen4moe", a.vram_reserve_mib)
         kept = [k for k in kept if not k.startswith("--reserve-gb ")]
         ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib: {put})")
-    quant = Q4S.name_of(key) or "own"
+    quant = Q4S.name_of(key) or (re.sub(r"(?:-\d{5}-of-\d{5})?\.gguf$", "", first.name, flags=re.I) if linked else "own")
     inst = Q4S.installer(key, quant, drafting, options.get("table"), options.get("mtp"), options.get("vision"),
                          mtp_explicit=bool(options.get("mtp_explicit")))
     sampling, effort = Q4S.defaults(inst)              # (the model's own, every setup)
     cfg = {"exe": str(QWEN4_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
            "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
-           "model_name": old.get("model_name") or Q4S.MODEL_NAME, "port": getattr(a, "port", None) or 8080,
+           "model_name": old.get("model_name") or local_id or Q4S.MODEL_NAME, "port": getattr(a, "port", None) or 8080,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": (meta or {}).get("lib_dirs") or old.get("lib_dirs") or [],
            "log": str(cfg_path.with_suffix(".log"))}
@@ -15388,6 +15498,8 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
         ok("kept from the config before: " + ", ".join(kept))
     cfg["installer"] = {**inst, "models_dir": str(models_root), "model_dir": str(d), "cal_file": str(cal),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
+    if linked:
+        cfg["installer"].update(linked_model=True, local_model=str(first))
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     if before:
         keep_config_backups(before)
@@ -15426,6 +15538,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     given = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None)
     ctx_hint = getattr(a, "context", None) or prev_ctx or Q4S.DEFAULT_CONTEXT
     own = None
+    linked = None
     if given:                                          # (a folder of the user's: a quant of the repo, or their own GGUF)
         d = Path(given).expanduser().resolve()
         d = d.parent if d.is_file() else d
@@ -15438,14 +15551,18 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                 fail(f"no {QWEN4_SHOWN} GGUF found in {d}", "pass --model-dir <the folder with the model's .gguf files>")
     else:
         d = models_root / QWEN4
-    key = None if own is not None else qwen4_choose_quant(a, prev, man, vrams, ram_fit, ctx_hint, apu, ram_gb)
-    if not given and inst.get("model_dir") and (Q.config_key(prev) or None) == key:
+    key = None if own is not None else qwen4_choose_quant(a, prev, man, vrams, ram_fit, ctx_hint, apu, ram_gb,
+                                                         models=models_root)
+    if isinstance(key, dict):
+        linked, key = key, None
+        own, d = linked["detection"], linked["folder"]
+    if not given and not linked and inst.get("model_dir") and (Q.config_key(prev) or None) == key:
         d = Path(inst["model_dir"])                    # (the same quant set up before: where its files are)
     if own is not None:
-        first = Path(own.path)
-        if not own.complete:
+        first = linked["model"] if linked else Path(own.path)
+        if not linked and not own.complete:
             fail(own.line(), f"put every part of the model in {first.parent}, then run {ME} --setup again")
-        main = sum(Path(f).stat().st_size for f in own.files if Path(f).is_file()) / 1e9
+        main = sum(Path(f).stat().st_size for f in (linked["files"] if linked else own.files) if Path(f).is_file()) / 1e9
         ok(f"model: {QWEN4_SHOWN} - {first.name} ({main:.1f} GB), your own file")
         ok(own.line())
     else:
@@ -15485,7 +15602,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         "mtp": "on (the model's MTP block), not measured",
         "auto": "auto - the engine measures once at its first start on this PC whether drafting makes answers "
                 "faster, and keeps the result"}[drafting]))
-    same = config_family(prev) == "qwen4moe"
+    same = config_family(prev) == "qwen4moe" and not inst.get("linked_model")
     table = getattr(a, "qwen4moe_engram", None) or (inst.get("engram") if same else None)
     # Pre-v1.2.6 configs wrote "mtp": "builtin" because that was the previous default, not an explicit opt-out.
     # Upgrade them to DEFAULT_MTP ("q8") on re-setup unless they explicitly chose --qwen4moe-mtp builtin.
@@ -15503,6 +15620,13 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
             "its own type from the repo's engram/ folder (its last file where that is the same repo)",
             "the Q8_0 MTP file" if mtp == "q8" else "the MTP block of the main file",
             "off" if vision == "off" else f"mmproj-{vision}.gguf")
+    if linked:
+        vision = "local" if linked["vision"] and not getattr(a, "no_vision", False) else "off"
+        options.update(table="local" if linked["engram"] else "own", vision=vision, mtp_explicit=True,
+                       mtp="local" if linked["drafter"] else "builtin")
+        said = tuple(linked[r].name if linked[r] and not (r == "vision" and vision == "off") else default
+                     for r, default in (("engram", "the model's own"), ("drafter", "built-in, if present"),
+                                        ("vision", "off")))
     ok("engram table: %s; MTP: %s; pictures: %s" % said)
     ok(f"model folder: {d}")
 
@@ -15517,7 +15641,15 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         warn(f"{QWEN4_EXE.name} computes on the CPU here: {Q4S.cpu_note(pc.get('backend'), QWEN4_EXE)} - answers are "
              "slow (the GPU settings stay in its arguments for a build that carries it)")
 
-    if own is None:                                    # 5
+    if linked:                                        # 5: use exactly the files the user selected, never download
+        step(5, f"the model ({QWEN4_SHOWN}, linked GGUF)")
+        if linked["engram"] and Q4S.PLE_FLAG not in flags:
+            fail(f"this {QWEN4_EXE.name} cannot read a separate Engram table", f"run {ME} --setup --rebuild")
+        if linked["drafter"] and not intel and drafting != "off" and Q4S.MTP_FLAG not in flags:
+            fail(f"this {QWEN4_EXE.name} cannot read a separate MTP head", f"run {ME} --setup --rebuild")
+        files = {"table": linked["engram"], "mtp": linked["drafter"] if not intel and drafting != "off" else None,
+                 "mmproj": linked["vision"] if vision != "off" and not intel and Q4S.serves_pictures(flags) else None}
+    elif own is None:                                 # 5
         p = qwen4_files_step(a, man, key, d, options, flags, pc.get("backend", "cuda"))
         if p is None:
             return None
@@ -15536,8 +15668,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                              "this engine reads no pictures yet" if not Q4S.serves_pictures(flags) else
                              "no vision file beside the model") + ": the model reads text only")
     cfg_path = write_config_qwen4moe(a, pc, meta, first, tok, ctx, kv, drafting, models_root, home, prev, key,
-                                     options, files)
-    if own is None or qwen4_hidden(first) == QWEN4_HIDDEN:   # (a GGUF of the user's own: of the model's hidden size)
+                                     options, files, linked=linked)
+    if not linked and (own is None or qwen4_hidden(first) == QWEN4_HIDDEN):   # (no companion downloads on Link files)
         ablate_step(cfg_path, "qwen4moe", models_root, a)   # (its refusal direction, loaded and off by default)
     return cfg_path
 

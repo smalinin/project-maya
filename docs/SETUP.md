@@ -91,6 +91,11 @@ Hy4-Flash and Qwen also offer **Built-in MTP (from model)** when their selected 
 For Qwen the setup builds the embedded block even without a separate MTP file. Models whose drafter is
 external keep the **None** option when no such file is selected.
 
+For **Qwen4-35B-A3B**, choose **0) Add downloaded model** in the quant menu. Review the model, drafter, vision and
+Engram files, then use **Link files** to register the selected GGUFs without copying them or checking their
+published sizes or SHA-256. A separate drafter or Engram file is not needed when it is already in the model's
+shards. **Import Model** is the standard verified import for published files.
+
 GLM-5.3-Flash's first run takes 20-40 minutes plus the download:
 
 1. checks the PC (GPUs, driver, CUDA toolkit, compiler, RAM, CPU);

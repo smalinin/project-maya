@@ -1542,6 +1542,62 @@ class FakeInstall(TempDir):
         self.assertEqual((cfg["backend"], cfg["gpu"]), ("cuda", [0]))
         self.assertEqual(cfg["installer"]["mtp"], "q8")                  # (DEFAULT_MTP: updated Q8_0 drafter by default)
 
+    def test_setup_links_local_quant_and_companions_without_download_or_checksum(self):
+        src = self.root / "downloaded"
+        main = model_gguf(src / "Custom-Q4.gguf")
+        table = write_gguf(src / "engram" / "renamed-table.gguf_file", [], [QD.PLE_TABLE_TENSOR])
+        mtp = write_gguf(src / "MTP" / "renamed-draft.gguf", [("general.architecture", "qwen4exp"),
+                         ("qwen4exp.block_count", 41), ("qwen4exp.nextn_predict_layers", 1)],
+                         ["blk.40.nextn.eh_proj.weight"])
+        pic = write_gguf(src / "renamed-image.gguf", [("general.architecture", "clip"),
+                         ("clip.has_vision_encoder", True), ("clip.projector_type", "qwen3vl_merger")],
+                         ["v.patch_embd.weight"])
+        wrong = model_gguf(src / "aaa-Qwen38.gguf", pre="qwen35", blocks=49, experts=512)
+        self.assertEqual(maya.linked_model_type(main), "qwen4moe")
+        self.assertEqual(maya.linked_model_type(wrong), "qwen")
+        self.assertEqual([x["path"] for x in maya.review_candidates(src, "qwen4moe")["model"]], [main])
+
+        def menu(question, intro, rows, default, yes):
+            labels = [r[0] for r in rows]
+            if question == "Quant?":
+                self.assertEqual(labels[0], "0) Add downloaded model")
+                return len(rows) - 1   # the shared choose() maps 0 to this index
+            self.assertEqual(question, "Detected model files")
+            self.assertIn(f"Model: {main.name}", labels)
+            self.assertNotIn(f"Model: {wrong.name}", labels)
+            self.assertIn("Import Model", labels)
+            return labels.index("Link files")
+
+        with mock.patch.object(maya, "choose", side_effect=menu), \
+                mock.patch.object(maya.S, "ask_text", return_value=str(src)), \
+                mock.patch.object(maya, "sha256_checked", side_effect=AssertionError("checksum on Link files")):
+            cfg_path, out, _ = self.run_setup(args(models_dir=str(self.models), context=8192, yes=False), ALL_FLAGS)
+        self.assertIn("local files linked", out)
+        self.assertEqual(self.fetched, [])
+        self.assertEqual(cfg_path.name, "maya-qwen4-local-custom-q4.json")
+        cfg = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg["model_name"], "qwen4-local-custom-q4")
+        self.assertTrue(cfg["installer"]["mtp_explicit"])
+        ar = cfg["args"]
+        for flag, original in (("--model", main), ("--ple", table), ("--mtp", mtp), ("--mmproj", pic)):
+            link = Path(ar[ar.index(flag) + 1])
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), original)
+            self.assertTrue(original.is_file())
+
+    def test_only_the_last_ple_part_can_be_replaced(self):
+        src = self.root / "downloaded"
+        first = model_gguf(src / "Custom-00001-of-00002.gguf", split=(2, 3))
+        eng = write_gguf(src / "engram.gguf_file", [], [QD.PLE_TABLE_TENSOR])
+        choices = maya.review_candidates(src, "qwen4moe")
+        chosen = {role: (opts[0] if opts else None) for role, opts in choices.items()}
+        self.assertIsNone(said(maya.link_qwen4_local, self.models, dict(chosen, engram=None))[0])
+        got, _ = said(maya.link_qwen4_local, self.models, chosen)
+        self.assertEqual(got["model"].resolve(), first)
+        self.assertEqual(got["engram"].resolve(), eng)
+        model_gguf(first, split=(2, 4))   # the missing part would have to contain another tensor too
+        self.assertIsNone(said(maya.link_qwen4_local, self.models, chosen)[0])
+
     def test_default_updated_mtp_and_builtin_opt_out(self):
         """Setup defaults to q8 (updated drafter) for every quant; passes --mtp once engine supports it; builtin opts out."""
         mtp_file = self.d / NEW_MTP

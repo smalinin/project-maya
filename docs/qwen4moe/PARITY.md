@@ -21,7 +21,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - hy4: 49 flags here, 48 in the plan.
 - distinct flags: 266 here, 264 in the plan.
 - docs/SETTINGS.md: 724 rows of its setting tables name a setting (ds4 207, hy4 118, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 616 of the rows name an environment variable, 95 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (616).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 215, serve/server.py 31, serve/models.py 58.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 219, serve/server.py 31, serve/models.py 58.
 
 Rows: 119 (done 32, partial 23, planned 35, open 2, n/a 27).
 
@@ -556,7 +556,7 @@ ling's start switches (--no-cache-warm)
 
 Maya local GGUF review, companion detection and symbolic links for the existing runtime families
 
-- Branches: 58 in `maya.py:fix_config_names`, `maya.py:link_catalog_family`, `maya.py:link_companion_specs`, `maya.py:link_glm_local`, `maya.py:link_hy4_or_ik2`, `maya.py:link_model`, `maya.py:link_other_gguf`, `maya.py:published_other_gguf_names`, `maya.py:review_candidate`, `maya.py:review_candidates`, `maya.py:review_downloaded_model.shown`, `maya.py:review_downloaded_model`, `maya.py:review_pick_file`, `maya.py:setup_family`
+- Branches: 62 in `maya.py:fix_config_names`, `maya.py:link_catalog_family`, `maya.py:link_companion_specs`, `maya.py:link_glm_local`, `maya.py:link_hy4_or_ik2`, `maya.py:link_model`, `maya.py:link_other_gguf`, `maya.py:published_other_gguf_names`, `maya.py:review_candidate`, `maya.py:review_candidates`, `maya.py:review_downloaded_model.shown`, `maya.py:review_downloaded_model`, `maya.py:review_pick_file`, `maya.py:setup_family`
 
 ### local-runtime-drafters
 
@@ -2495,6 +2495,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `refresh_mixed_builds` | `WIN or cfg.get("backend") != "hip" or cfg.get("mixed_gpus") is False or mixed_family(cfg) is None or \ not (ROOT / "build-cuda" / "MAYA-BUILD.json").exists() or cfg.get("mixed_exe") [family]` | - | mixed-vendors |
 | `maya.py` | `refresh_mixed_builds` | `{"deepseek": "maya-ds4", "qwen4moe": "maya-qwen4moe"}.get(mixed_family(cfg), "maya") [lookup]` | ds4, maya, qwen4moe | mixed-vendors |
 | `maya.py` | `review_candidate` | `family == "hy4" [family]` | hy4 | local-gguf-review |
+| `maya.py` | `review_candidates` | `family == "qwen4moe" [family]` | qwen4moe | local-gguf-review |
 | `maya.py` | `review_candidates` | `family == "ik2_small" and role == "model" and suffix == ".gguf" [family]` | - | local-gguf-review |
 | `maya.py` | `review_candidates` | `family == "ergo" [family]` | - | local-gguf-review |
 | `maya.py` | `review_candidates` | `family == "step5" [family]` | - | local-gguf-review |
@@ -2506,10 +2507,13 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `review_candidates` | `family == "qwen" [family]` | maya | local-gguf-review |
 | `maya.py` | `review_candidates` | `family == "ik2_small" [family]` | - | local-gguf-review |
 | `maya.py` | `review_pick_file` | `family in ("glm", "glm53") [family]` | maya | local-gguf-review |
+| `maya.py` | `review_downloaded_model` | `family == "qwen4moe" and chosen["model"] [family]` | qwen4moe | local-gguf-review |
 | `maya.py` | `review_downloaded_model` | `family == "ergo" [family]` | - | local-gguf-review |
+| `maya.py` | `review_downloaded_model` | `family == "qwen4moe" [family]` | qwen4moe | local-gguf-review |
 | `maya.py` | `review_downloaded_model` | `family in ("hy4", "qwen") [family]` | hy4, maya | local-gguf-review |
 | `maya.py` | `review_downloaded_model` | `family == "hy4" [family]` | hy4 | local-gguf-review |
 | `maya.py` | `review_downloaded_model.shown` | `role == "drafter" and (family in ("glm", "glm53") or embedded) [family]` | maya | local-gguf-review |
+| `maya.py` | `review_downloaded_model` | `family == "qwen4moe" [family]` | qwen4moe | local-gguf-review |
 | `maya.py` | `review_downloaded_model` | `family in ("step5", "ergo") [family]` | - | local-gguf-review |
 | `maya.py` | `review_downloaded_model` | `family == "ergo" [family]` | - | local-gguf-review |
 | `maya.py` | `review_downloaded_model` | `family in ("hy4", "hy4_full", "ik2", "ik2_small") [family]` | hy4, ik2 | local-gguf-review |
