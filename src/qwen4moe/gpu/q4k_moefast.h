@@ -575,6 +575,17 @@ void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up
 bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes, bool wide = false);
 void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec);
 #if defined(Q4_GPU_CUDA)
+inline bool q4g_moef_bf16_up_supported(const q4a_moe & a) {
+    constexpr uint64_t row_bytes = 2048 * sizeof(uint16_t);
+    const auto contiguous = [&](const q4_wdesc & w) {
+        return w.type == q4::T_BF16 && w.n_in == 2048 && w.row_bytes == row_bytes && w.experts == nullptr &&
+               w.data != nullptr && ((reinterpret_cast<uintptr_t>(w.data) | w.expert_stride) & 15u) == 0;
+    };
+    return a.T >= 1 && a.T <= 8 && a.n_embd == 2048 && a.n_ff > 0 && a.n_ff % 8 == 0 && a.k_il > 0 &&
+           (q4a_moe_merged(a) ? contiguous(a.gate_up) : contiguous(a.gate) && contiguous(a.up));
+}
+void q4g_moef_bf16_up(q4g_stream_t s, const q4a_moe & a);
+
 inline bool q4g_moef_iq4xs_up_supported(const q4a_moe & a) {
     constexpr int row_bytes = 8 * q4d<q4::T_IQ4_XS>::BYTES;
     return a.T >= 1 && a.T <= 8 && !q4a_moe_merged(a) && a.n_embd == 2048 && a.n_ff > 0 && a.n_ff % 8 == 0 &&

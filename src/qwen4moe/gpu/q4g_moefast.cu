@@ -149,6 +149,75 @@ void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a) {
 }
 
 #if defined(Q4_GPU_CUDA)
+// Keep the canonical q4m_up_rows reduction order: each lane owns contiguous 32-value segments.
+// Read the BF16 weights in aligned 128-bit loads, and stage only the FP32 input, once for both projections.
+// Keeping the 4 KiB weight rows out of shared memory avoids the 16 KiB staging limit of the generic fast path.
+constexpr int q4m_bf16_nt = 128;
+constexpr int q4m_bf16_n_in = 2048;
+
+__device__ __forceinline__ void q4m_bf16_pair(uint32_t gw, uint32_t uw, float x0, float x1, float & gate, float & up) {
+    gate = q4x_fma(q4_as_f32(gw << 16), x0, gate);
+    up   = q4x_fma(q4_as_f32(uw << 16), x0, up);
+    gate = q4x_fma(q4_as_f32(gw & 0xffff0000u), x1, gate);
+    up   = q4x_fma(q4_as_f32(uw & 0xffff0000u), x1, up);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4m_bf16_nt) q4k_moe_bf16_up_entry(const q4a_moe a) {
+    const int t = blockIdx.z, j = blockIdx.y;
+    const int expert = a.sel[(int64_t) t * a.lsel + j];
+    if (expert < 0 || expert >= a.n_expert || !q4m_expert_live(a.down, expert)) {
+        return;
+    }
+    constexpr int rows = q4m_bf16_nt / 16;
+    const int row = blockIdx.x * rows + threadIdx.x / 16;
+    const int lane = threadIdx.x % 16;
+    const bool merged = a.gate_up.data != nullptr; // the supported path uses contiguous weights only
+    const q4_wdesc & wg = merged ? a.gate_up : a.gate;
+    const q4_wdesc & wu = merged ? a.gate_up : a.up;
+    const uint4 * g = reinterpret_cast<const uint4 *>(q4d_expert(wg, expert) + (uint64_t) row * wg.row_bytes);
+    const uint4 * u = reinterpret_cast<const uint4 *>(q4d_expert(wu, expert) +
+                                                     (uint64_t) (merged ? row + a.n_ff : row) * wu.row_bytes);
+
+    __shared__ float xs[q4m_bf16_n_in];
+    const float * input = a.cur + (int64_t) t * a.ldx;
+    for (int i = threadIdx.x; i < q4m_bf16_n_in; i += q4m_bf16_nt) {
+        // The 16 lanes read the same offset in their own segment; XOR makes those 16 banks distinct.
+        xs[i ^ ((i >> 5) & 15)] = input[i];
+    }
+    __syncthreads();
+
+    float gate = 0.0f, up = 0.0f;
+    Q4_UNROLL
+    for (int seg = lane; seg < q4m_bf16_n_in / 32; seg += 16) {
+        const float * x = xs + 32 * seg;
+        Q4_UNROLL
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            const uint4 wg8 = g[seg * 4 + chunk];
+            const uint4 wu8 = u[seg * 4 + chunk];
+            const int c = chunk * 8;
+            q4m_bf16_pair(wg8.x, wu8.x, x[(c + 0) ^ lane], x[(c + 1) ^ lane], gate, up);
+            q4m_bf16_pair(wg8.y, wu8.y, x[(c + 2) ^ lane], x[(c + 3) ^ lane], gate, up);
+            q4m_bf16_pair(wg8.z, wu8.z, x[(c + 4) ^ lane], x[(c + 5) ^ lane], gate, up);
+            q4m_bf16_pair(wg8.w, wu8.w, x[(c + 6) ^ lane], x[(c + 7) ^ lane], gate, up);
+        }
+    }
+    gate = q4_sum16(q4_item(), gate);
+    up   = q4_sum16(q4_item(), up);
+    if (lane == 0) {
+        a.act[((int64_t) t * a.k0 + j) * a.lda + row] = q4x_silu(gate) * up;
+    }
+}
+
+void q4g_moef_bf16_up(q4g_stream_t s, const q4a_moe & a) {
+    q4a_check_moe(a);
+    if (!q4g_moef_bf16_up_supported(a)) {
+        throw q4::error("q4g_moef_bf16_up: unsupported shape or weight layout");
+    }
+    constexpr int rows = q4m_bf16_nt / 16;
+    Q4_LAUNCH(q4k_moe_bf16_up_entry, dim3(a.n_ff / rows, a.k_il, a.T), dim3(q4m_bf16_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 // A lane owns the same 32-value segments as the canonical expert dot. Each distinct
 // IQ4 code maps to its own shared-memory bank, including when lanes request different
 // entries. Loading the packed nibbles once serves both halves of the segment.
@@ -229,6 +298,7 @@ void q4g_moef_iq4xs_up(q4g_stream_t s, const q4a_moe & a) {
 
 void q4g_moef_check() {
 #if defined(Q4_GPU_CUDA)
+    q4g_check_kernel(&q4k_moe_bf16_up_entry, q4m_bf16_nt, "q4k_moe_bf16_up");
     q4g_check_kernel(&q4k_moe_iq4xs_up_entry, q4m_iq4xs_nt, "q4k_moe_iq4xs_up");
 #endif
 #define Q4_CASE(T)                                                                                                      \

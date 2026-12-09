@@ -831,6 +831,11 @@ Routed experts, decode (T ≤ 8):
   gate/up and down dispatch from the shared-memory tile budget so wider quant types (`IQ4_XS`, `IQ4_NL`, `Q5_K`,
   `Q6_K`, `Q8_0`) run through zero-LDS fast MoE kernels during decode (`T <= 8`). Ignored under `--repeatable`, which
   always stays on the canonical path.
+- For contiguous, aligned BF16 gate/up matrices with Qwen4's 2,048 inputs, the CUDA SM80+ decode path reads weights in
+  128-bit vectors and shares one swizzled FP32 activation row across eight gate/up rows. This preserves the canonical
+  per-lane FMA and reduction order and the same FP32 SwiGLU result. `MAYA_Q4_GPU_BF16_MOE=0` disables just
+  this path for an A/B. The CUDA-only `q4_real_bf16_up.cu` compares the results and timings at 2,048 × 512 with eight
+  selected experts.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one
 work-group: the exclusive prefix sum of `counts` over the experts, and the tile list), `q4k_moe_fill` (slot

@@ -921,6 +921,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void moe_up(const q4_launch & l, const q4a_moe & a) override {
         pf_span            pf(*this, l, PF_MOE_UP, a.T > 8);
         const q4g_stream_t s  = st(l);
+#if defined(Q4_GPU_CUDA)
+        if (bf16_moe_ && decmm_ && gpu_caps(l.dev).cc >= 80 && moe_fast_base(a) && q4g_moef_bf16_up_supported(a)) {
+            q4g_moef_bf16_up(s, a);
+            return;
+        }
+#endif
         const bool         mr = q4a_moe_merged(a);
         const uint32_t     ty = q4a_moe_gu_type(a);
         const q4_wdesc     w  = mr ? a.gate_up : a.gate;
@@ -1390,6 +1396,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #if defined(Q4_GPU_CUDA)
     bool bf16_head_ = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_BF16_HEAD");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    bool bf16_moe_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_BF16_MOE");
         return e == nullptr || std::atoi(e) != 0;
     }();
 #endif
