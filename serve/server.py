@@ -8532,10 +8532,12 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[maya] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            low = 0 if models.family(cfg) in ("step5", "ergo") else 1
+            family = models.family(cfg)
+            low = 0 if family in ("step5", "ergo", "ik2") else 1
             if not number or not low <= value <= 64 or value != int(value):
                 raise SystemExit(f"[maya] config sampling.top_k={value!r}: the sampled path takes an integer {low}..64")
-            out[key] = int(value)
+            # Inkling's native sampler has a 64-candidate list; this matches a request with top_k=0.
+            out[key] = 64 if family == "ik2" and value == 0 else int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
                 raise SystemExit(f"[maya] config sampling.presence_penalty={value!r}: expected a number >= 0")

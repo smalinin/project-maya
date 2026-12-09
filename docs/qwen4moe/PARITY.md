@@ -21,7 +21,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - hy4: 49 flags here, 48 in the plan.
 - distinct flags: 266 here, 264 in the plan.
 - docs/SETTINGS.md: 724 rows of its setting tables name a setting (ds4 207, hy4 118, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 616 of the rows name an environment variable, 95 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (616).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 215, serve/server.py 30, serve/models.py 58.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 215, serve/server.py 31, serve/models.py 58.
 
 Rows: 119 (done 32, partial 23, planned 35, open 2, n/a 27).
 
@@ -89,7 +89,7 @@ Rows: 119 (done 32, partial 23, planned 35, open 2, n/a 27).
 | `ling-ab` | ling's start switches (--no-cache-warm) | ling | n/a: one engine's start-up switch (a cache warm-up of its own kernels) | - | - | - | - | - | - | - |
 | `local-gguf-review` | Maya local GGUF review, companion detection and symbolic links for the existing runtime families | maya, ds4, mm3, hy4, ik2 | n/a: these are other families' local setup paths; Qwen4 local GGUF selection is handled by its own detector and setup | - | - | - | - | - | - | - |
 | `local-runtime-drafters` | Explicit Hy4 DFly2 and the MiniMax DSpark verification policy | mm3, hy4 | n/a: these options belong to Hy4's DFly2 and MiniMax's DSpark, not Qwen4's MTP | - | - | - | - | - | - | - |
-| `local-runtime-server-metrics` | Ergo and Step-5 generation arguments and runtime metrics | - | n/a: these branches describe other engine protocols, not Qwen4's INFO and STAT | - | - | - | - | - | - | - |
+| `local-runtime-server-metrics` | Ergo and Step-5 generation arguments and runtime metrics | ik2 | n/a: these branches describe other engine protocols, not Qwen4's INFO and STAT | - | - | - | - | - | - | - |
 | `logit-bias` | logit_bias per request (also how the server's ignore_eos works); INFO logit_bias | maya, ds4 | done | `gen:logit_bias`, `key:logit_bias` | `tests/qwen4moe/test_sampler.cpp`, `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 / 4.7 | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `logprobs` | Log-probabilities: LP lines with up to N alternatives (GEN logprobs; INFO logprobs) | ds4 | done | `gen:logprobs`, `key:logprobs` | `tests/qwen4moe/test_sampler.cpp`, `tests/qwen4moe/test_serve.cpp` | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 / 4.7 | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `lookup-drafting` | Prompt-lookup / suffix n-gram drafting (--suffix-draft, ling --lookup / --lookahead); INFO lookup | maya, ds4, mm3, ik2, ling | partial: prompt-lookup drafting (--drafting lookup or mtp+lookup; GEN suffix_draft, lookup_trust; INFO lookup; DP lk_*) on the CPU reference, the same greedy tokens as without drafts (test_draft.cpp); the GPU backends: 3A in 4.1-4.7 | `key:lookup`, `gen:suffix_draft`, `gen:lookup_trust` | `tests/qwen4moe/test_draft.cpp` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
@@ -570,7 +570,7 @@ Explicit Hy4 DFly2 and the MiniMax DSpark verification policy
 
 Ergo and Step-5 generation arguments and runtime metrics
 
-- Branches: 7 in `serve/server.py:<masked>Engine._parse_stat`, `serve/server.py:<masked>Engine._request_sampling_keys`, `serve/server.py:<masked>Engine.generate`, `serve/server.py:Service.metrics`, `serve/server.py:sampling_defaults_from_config`
+- Branches: 8 in `serve/server.py:<masked>Engine._parse_stat`, `serve/server.py:<masked>Engine._request_sampling_keys`, `serve/server.py:<masked>Engine.generate`, `serve/server.py:Service.metrics`, `serve/server.py:sampling_defaults_from_config`
 
 ### logit-bias
 
@@ -2679,7 +2679,8 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `Service.metrics` | `engine.get("engine_kind") == "ergo" and (prefill := getattr(self.engine, "ergo_prefill", None)) [engine_kind]` | - | local-runtime-server-metrics |
 | `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |
 | `serve/server.py` | `ds4_one_gpu_switch_note` | `models.family(cfg) != "deepseek" or cfg.get("backend") != "hip" or len(gpu_list(cfg)) > 1 [family]` | ds4 | mixed-vendors |
-| `serve/server.py` | `sampling_defaults_from_config` | `models.family(cfg) in ("step5", "ergo") [family]` | - | local-runtime-server-metrics |
+| `serve/server.py` | `sampling_defaults_from_config` | `family in ("step5", "ergo", "ik2") [family]` | ik2 | local-runtime-server-metrics |
+| `serve/server.py` | `sampling_defaults_from_config` | `family == "ik2" and value == 0 [family]` | ik2 | local-runtime-server-metrics |
 | `serve/server.py` | `main` | `len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2" [family]` | ik2 | layer-split |
 | `serve/server.py` | `main` | `models.family(cfg) == "ik2" [family]` | ik2 | layer-split |
 | `serve/server.py` | `main` | `models.family(cfg) == "ling" [family]` | ling | layer-split |

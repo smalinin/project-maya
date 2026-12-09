@@ -720,6 +720,12 @@ class SamplingKeys(unittest.TestCase):
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
 
+    def test_inkling_config_top_k_zero_matches_the_request_shortlist(self):
+        from serve.server import sampling_defaults_from_config
+        cfg = {"exe": "/tmp/maya-ik2", "installer": {"family": "ik2"}, "sampling": {"top_k": 0}}
+        self.assertEqual(sampling_defaults_from_config(cfg), {"top_k": 64})
+        self.assertEqual(cfg["sampling"], {"top_k": 0})
+
     def test_step5_top_k_off_uses_full_vocabulary(self):
         from serve.server import sampling_defaults_from_config
         sampling = {"temperature": 1.0, "top_p": 0.95, "top_k": 0}
