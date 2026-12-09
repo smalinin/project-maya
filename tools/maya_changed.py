@@ -20,6 +20,7 @@ The pure parts (the CMake reading, the include scan, the mapping, the plan's tex
 from __future__ import annotations
 
 import argparse
+from itertools import chain
 import json
 import re
 import subprocess
@@ -37,6 +38,8 @@ ENGINES = {
     "maya-hy4": (("src/hy4",), ("Hy4",)),
     "maya-hy4-full": (("src/hy4_full",), ("Hy4",)),
     "maya-ik2": (("src/ik2",), ("Inkling",)),
+    "maya-step5": (("src/step5",), ("Step-5",)),
+    "maya-ergo": (("src/ergo",), ("Ergo",)),
     "maya-qwen4moe": (("src/qwen4moe",), ("Qwen4",)),   # (Qwen4-35B-A3B; "Qwen" is Qwen3.8 / CYBER-FROST on `maya`)
 }
 MODELS = tuple(dict.fromkeys(m for _, ms in ENGINES.values() for m in ms))
@@ -45,7 +48,7 @@ MODELS = tuple(dict.fromkeys(m for _, ms in ENGINES.values() for m in ms))
 # words (serve/qwen4moe_chat.py, tools/qwen4/pack.py) before Qwen's - after NAME_EXCEPTIONS
 NAME_TOKENS = (("DeepSeek", ("ds4", "deepseek")), ("MiniMax", ("mm3", "minimax")), ("Hy4", ("hy4",)),
                ("Inkling", ("ik2", "inkling")), ("Qwen4", ("qwen4moe", "qwen4")), ("Qwen", ("qwen",)),
-               ("GLM", ("glm",)))
+               ("GLM", ("glm",)), ("Step-5", ("step5",)), ("Ergo", ("ergo",)))
 # words that start like one model's and are another's: qwen4exp, the GGUF architecture Qwen3.8-Flash-Next has too,
 # whose code is the `maya` engine's (qwen4next: that engine's own name for it - docs/QWEN4MOE_PLAN.md, decision 4)
 NAME_EXCEPTIONS = (("qwen4exp", "Qwen"), ("qwen4next", "Qwen"))
@@ -75,7 +78,7 @@ def cmake_commands(text: str):
         yield m.group(1).lower(), text[m.end():j - 1].split()
 
 
-def cmake_targets(text: str) -> tuple:
+def cmake_targets(text: str, *fragments: str) -> tuple:
     """({target: its source paths}, {target: the targets it links}) - set() variables holding sources followed."""
     src, link, var = {}, {}, {}
     is_path = re.compile(r"^(?:src|tests|bench|third_party|include)/[\w./+-]+\.\w+$")
@@ -91,7 +94,7 @@ def cmake_targets(text: str) -> tuple:
                 out.append(a)
         return out
 
-    for name, args in cmake_commands(text):
+    for name, args in chain.from_iterable(cmake_commands(chunk) for chunk in (text, *fragments)):
         if not args:
             continue
         if name == "set":
@@ -154,9 +157,17 @@ def include_closure(start, root: Path) -> set:
 
 
 def engine_files(root: Path = ROOT) -> dict:
-    """{engine: every file it is built from} - read from CMakeLists.txt and the sources."""
+    """{engine: every file it is built from} - read from CMakeLists.txt, local fragments and the sources."""
     cm = root / "CMakeLists.txt"
-    src, link = cmake_targets(cm.read_text(encoding="utf-8", errors="replace")) if cm.exists() else ({}, {})
+    if not cm.is_file():
+        return {e: set() for e in ENGINES}
+    text = cm.read_text(encoding="utf-8", errors="replace")
+    # Look at the union of build branches. Include the project's named CMake fragments, not system modules.
+    # CMakeLists.txt can mention the same fragment for multiple backends; scan its targets only once.
+    fragments = dict.fromkeys(m.group(1) for m in re.finditer(
+        r'(?mi)^\s*include\(\s*"?(?:\$\{CMAKE_CURRENT_LIST_DIR}/)?(cmake/[\w.-]+\.cmake)\b', text))
+    src, link = cmake_targets(text, *((root / p).read_text(encoding="utf-8", errors="replace")
+                                     for p in fragments if (root / p).is_file()))
     return {e: include_closure(target_sources(e, src, link), root) for e in ENGINES}
 
 
@@ -190,7 +201,7 @@ def classify(path: str, built: dict) -> tuple:
         if not engines:                           # (not built into an engine as far as the scan sees: by its name)
             ms = named_models(p)
             engines = [e for e, (_, models) in ENGINES.items() if set(models) & set(ms)] or list(ENGINES)
-        return [m for e in engines for m in ENGINES[e][1]], "engine", engines
+        return list(dict.fromkeys(m for e in engines for m in ENGINES[e][1])), "engine", engines
     if p in ALL_FILES or p.startswith(("cmake/", "third_party/")):
         build = list(ENGINES) if p == "CMakeLists.txt" or p.startswith(("cmake/", "third_party/")) else []
         return list(MODELS), "all", build

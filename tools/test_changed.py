@@ -60,9 +60,11 @@ class RealTree(unittest.TestCase):
         b = built()
         for e, main in {"maya": "src/program/generate.cpp", "maya-ds4": "src/ds4/ds4_main.cpp",
                         "maya-mm3": "src/mm3/mm3_main.cpp", "maya-hy4": "src/hy4/hy4_main.cpp",
-                        "maya-ik2": "src/ik2/ik2_main.cu"}.items():
+                        "maya-hy4-full": "src/hy4_full/hy4_main.cpp", "maya-ik2": "src/ik2/ik2_main.cu",
+                        "maya-step5": "src/step5/step5_main.cpp"}.items():
             self.assertIn(main, b[e], e)
             self.assertGreater(len(b[e]), 20, e)
+        self.assertIn("src/ergo/ergo_main.cpp", b["maya-ergo"])
 
     def test_own_folder_means_own_model(self):
         b = built()
@@ -80,6 +82,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual(set(C.classify("src/hy4/hy4_lane.cpp", b)[0]), {"Hy4", "Inkling"})    # maya-ik2's CPU lane
         self.assertLessEqual({"DeepSeek", "MiniMax", "Hy4"}, set(C.classify("src/ds4/ds4_os.hpp", b)[0]))
         self.assertLessEqual({"DeepSeek", "Hy4", "Inkling"}, set(C.classify("src/ds4/ds4_iq_cpu.cpp", b)[0]))
+        self.assertLessEqual({"maya-step5", "maya-ergo", "maya-hy4-full"},
+                             set(C.classify("src/ds4/ds4_iq.cu", b)[2]))
 
     def test_shared_python_and_build_files_touch_all(self):
         b = built()
@@ -95,6 +99,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual(C.classify("serve/ds4_vision.py", b)[0], ["DeepSeek"])
         self.assertEqual(C.classify("data/expert-profile-ik2mini.bin", b)[0], ["Inkling"])
         self.assertEqual(C.classify("tools/calibrate_mm3_prefill.py", b)[0], ["MiniMax"])
+        self.assertEqual(C.classify("tools/step5/pack.py", b)[0], ["Step-5"])
+        self.assertEqual(C.classify("data/ergo-expert-hot.txt", b)[0], ["Ergo"])
 
     def test_qwen4_is_its_own_model(self):
         """Qwen4-35B-A3B (maya-qwen4moe) is not Qwen3.8 / CYBER-FROST (the `maya` engine): a word starting with
@@ -134,7 +140,7 @@ class Plan(unittest.TestCase):
     def test_one_engine_change(self):
         pl = C.plan(["src/ik2/ik2_main.cu", "docs/INKLING2.md", "tests/ds4_pcie_test.cpp"], built())
         self.assertEqual(list(pl["full"]), ["Inkling"])
-        self.assertEqual(pl["smoke"], ["GLM", "Qwen", "DeepSeek", "MiniMax", "Hy4", "Qwen4"])
+        self.assertEqual(pl["smoke"], ["GLM", "Qwen", "DeepSeek", "MiniMax", "Hy4", "Step-5", "Ergo", "Qwen4"])
         self.assertEqual(pl["builds"], ["maya-ik2"])
         self.assertEqual(pl["cpp_tests"], ["tests/ds4_pcie_test.cpp"])
         self.assertTrue(any("--bench-text-ref" in n for n in pl["notes"]))
