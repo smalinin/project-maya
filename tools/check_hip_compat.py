@@ -16,6 +16,7 @@ from pathlib import Path
 
 NAME = re.compile(r"\b(cuda[A-Z]\w*|cublas[A-Z]\w*|CUBLAS_[A-Z0-9_]+|CUDA_R_\w+)\b")
 SOURCES = ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")
+CUDA_ONLY_SOURCES = {"src/ergo/ergo_cuda.cu"}   # cmake/ergo.cmake only adds this source under MAYA_ENABLE_CUDA
 
 
 def mapped_names(compat: Path) -> set:
@@ -97,7 +98,10 @@ def unmapped(repo: Path) -> list:
     for top in ("src", "include", "tests"):
         for pat in SOURCES:
             for f in sorted((repo / top).rglob(pat)):
-                if compat in f.parents:
+                # (include/maya/sycl_compat is the Intel build's own layer: the HIP build never compiles it)
+                if compat in f.parents or compat.parent / "sycl_compat" in f.parents:
+                    continue
+                if f.relative_to(repo).as_posix() in CUDA_ONLY_SOURCES:
                     continue
                 text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
                 for no, line in hip_lines(text):

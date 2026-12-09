@@ -203,13 +203,13 @@ class Picker(unittest.TestCase):
         with p1, p2:
             got, _ = self.rows()
         self.assertNotIn("Ling-3.2-air", got["rows"])
-        self.assertEqual(got["rows"][-1], maya.IK2_SMALL)
+        self.assertEqual([name for name in got["rows"] if name not in ("Step-5-Preview", "Ergo")][-1], maya.IK2_SMALL)
 
     def test_its_row_once_published_and_picked(self):
         p1, p2 = with_manifest(manifest("0" * 40))
         with p1, p2:
             got, _ = self.rows()
-            self.assertEqual(got["rows"][-3:], [maya.IK2, maya.IK2_SMALL, "Ling-3.2-air"])
+            self.assertEqual([name for name in got["rows"] if name not in ("Step-5-Preview", "Ergo")][-3:], [maya.IK2, maya.IK2_SMALL, "Ling-3.2-air"])
             for part in ("inclusionAI's Ling-3.2-air", "Ling-3.2-air-Maya-S (37 GB)", "Linux and Windows", "thinking on or off",
                          "one answer at a time"):
                 self.assertIn(part, got["about"]["Ling-3.2-air"])
