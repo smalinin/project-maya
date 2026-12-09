@@ -27,6 +27,7 @@
 #include "q4k_attn.h"
 #include "q4k_attn_fast.h"
 #include "q4k_attn_pf.h"
+#include "q4k_bf16_head.h"
 #include "q4k_elem.h"
 #include "q4k_fb.h"
 #include "q4k_gdn.h"
@@ -285,6 +286,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             (void) stream(q4_launch{d, q4_queue_compute});  // the current device for the checks (rule R4)
             q4g_gemv_check();
             q4g_gemv_fast_check();
+#if defined(Q4_GPU_CUDA)
+            q4g_bf16_head_check();
+#endif
             q4g_gemv_multi_check();
             q4g_gemv_exact_check();
             q4g_dec_mm_check();
@@ -562,6 +566,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         // type it has; else G3's dp4a path for a mask class of Q4_WQ8TYPES; else the canonical GEMV (bit for bit)
         const int P = fast_prec();
         bool      canonical = false;
+#if defined(Q4_GPU_CUDA)
+        if (bf16_head_ && decmm_ && tls().fast && tls().fast_cls == q4fast_head && gpu_caps(l.dev).cc >= 80 &&
+            q4g_bf16_head_supported(a)) {
+            q4g_bf16_head(s, a);
+            return;
+        }
+#endif
 #if defined(Q4_GPU_HIP)
         if (decmm_ && (any_fast_.load(std::memory_order_relaxed) || (a.T > 8 && tls().prompt_fast)) &&
             tls().fast_cls != q4fast_head && a.w.type == q4::T_Q8_0) {
@@ -1374,6 +1385,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     int32_t               pftc_min_t_env_ = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_PFTC_MIN_T");
         return e != nullptr ? std::atoi(e) : 0;
+    }();
+#endif
+#if defined(Q4_GPU_CUDA)
+    bool bf16_head_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_BF16_HEAD");
+        return e == nullptr || std::atoi(e) != 0;
     }();
 #endif
     // Default-on switch for decoupled wide-row routed-expert fast MoE (IQ4_XS/IQ4_NL/Q5_K/Q6_K/Q8_0 zero-LDS dp4a;

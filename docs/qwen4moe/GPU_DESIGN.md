@@ -679,6 +679,12 @@ struct q4a_mm {
   llama.cpp's MMVQ idea, our own layout), dot via `q4_dp4a` (sm_61+, gfx906+ `sdot4`,
   RDNA3+ `sudot4`; portable fallback). Bar: `|y − y_canon| ≤ 2^-7·Σ_i |w_i|·m_b(i) + 1e-6·Σ|w_i x_i|`, m_b the max
   |x| of the block of x_i. Goal (Step 9): 70 % of DRAM bandwidth; the canonical path 50 %.
+- The CUDA SM80+ wide BF16 output head (`gpu/q4g_bf16_head.cu`) reads each aligned weight vector once for up to
+  four output rows of the batch, including a target MTP verify window. It stages the FP32 activations, not the
+  weights, and follows the exact FMA and reduction order of the generic fast GEMV at this shape. It leaves
+  `--repeatable`, other weight types and other projection shapes unchanged. `MAYA_Q4_GPU_BF16_HEAD=0` restores
+  the old dispatcher for comparison. `q4_real_bf16_head.cu` checks bitwise logits and times the full Qwen4
+  2,048 × 248,320 BF16 vocabulary projection for T = 1 to 4.
 
 ### 4.3 GEMM, T > 8 (`gpu/q4k_gemm.h`, fast paths in vendor files)
 
