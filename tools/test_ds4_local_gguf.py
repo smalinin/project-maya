@@ -15,7 +15,7 @@ from tools.ds4 import pack_gguf as PG
 from tools.test_mm3_pack_gguf import gguf
 
 
-def files(root, vision_type=30, checkpoint_taps=True):
+def files(root, vision_type=30, checkpoint_taps=True, external_engram=False):
     root.mkdir(exist_ok=True)
     d = 64
     common = {"embedding_length": d, "attention.head_count": 4, "attention.key_length": 16,
@@ -25,10 +25,26 @@ def files(root, vision_type=30, checkpoint_taps=True):
     native = {**common, "block_count": 3, "attention.compress_ratios": [0, 0, 0], "engram.layer_ids": [1],
               "engram.head_count": 1, "engram.key_length": 32, "engram.max_ngram_size": 2, "engram.pad_id": 1,
               "engram.token_map": [0, 1, 2, 3], "engram.multipliers": [3, 7], "engram.primes": [7], "engram.offsets": [0]}
+    if external_engram:
+        native.update({"engram.layer_ids": [1, 2], "engram.multipliers": [3, 7, 5, 11],
+                       "engram.primes": [7, 7], "engram.offsets": [0, 0]})
     kv.update({"deepseek41." + k: (9, (4, v)) if isinstance(v, list) else (4, v) for k, v in native.items()})
-    model = root / "custom-MXFP4.gguf"
-    gguf(model, kv, [("token_embd.weight", 30, [d, 4]), ("blk.1.engram_embd.weight", 30, [32, 8]),
-                     ("blk.1.engram_kv.weight", 30, [32, d]), ("blk.1.engram_gate.weight", 0, [d])])
+    embed = ("token_embd.weight", 30, [d, 4])
+    engram_proj = [(f"blk.{layer}.{name}.weight", typ, shape) for layer in native["engram.layer_ids"]
+                   for name, typ, shape in (("engram_kv", 30, [32, d]), ("engram_gate", 0, [d]))]
+    if external_engram:
+        folder = root / "Engram"   # the review directory may keep the model aliases next to the table aliases
+        folder.mkdir()
+        model = folder / "custom-IQ2_XXS-00001-of-00003.gguf"
+        gguf(model, {**kv, "split.count": (4, 3), "split.no": (4, 0)}, [])
+        gguf(folder / "custom-IQ2_XXS-00002-of-00003.gguf", {"split.count": (4, 3), "split.no": (4, 1)},
+             [embed, *engram_proj])
+        for layer in native["engram.layer_ids"]:
+            gguf(folder / f"external-{layer}.gguf", {"split.count": (4, 10), "split.no": (4, layer + 6)},
+                 [(f"blk.{layer}.engram_embd.weight", 30, [32, 8])])
+    else:
+        model = root / "custom-MXFP4.gguf"
+        gguf(model, kv, [embed, ("blk.1.engram_embd.weight", 30, [32, 8]), *engram_proj])
     kv = {"general.architecture": (8, "dflash"), "dflash.dsv41_semantics": (7, checkpoint_taps),
           "tokenizer.ggml.mask_token_id": (4, 1), "dflash.block_size": (4, 5), "dflash.block_count": (4, 2),
           "dflash.target_layers": (9, (4, [0, 2] if checkpoint_taps else [1, 3])),
@@ -74,9 +90,44 @@ class Local(unittest.TestCase):
         PG.newer_keys([g], kv)
         self.assertEqual(kv["deepseek41.attention.kv_source_layers"], [2, 8])
         self.assertEqual(kv["deepseek41.attention.indexer.source_layers"], [2, 8, 12])
+
         kv["deepseek41.attention.kv_source_layers"] = [2]
         PG.newer_keys([g], kv)
         self.assertEqual(kv["deepseek41.attention.kv_source_layers"], [2])
+
+    def test_link_and_pack_with_external_engram_replacing_the_last_shard(self):
+        source = self.root / "download"
+        first, draft, vision = files(source, external_engram=True)
+        with patch.object(maya, "choose", return_value=3):  # Link files
+            linked = maya.review_downloaded_model(SimpleNamespace(), source, self.root / "models", "deepseek")
+        second, absent = maya.shard_set(first)[1:]
+        self.assertEqual([p.resolve() for p in linked["files"]], [first, second])
+        self.assertEqual(linked["without"], [absent.name])
+        self.assertEqual([p.resolve() for p in sorted(linked["engram"].glob("*.gguf"))],
+                         [first.parent / "external-1.gguf", first.parent / "external-2.gguf"])
+        self.assertFalse(absent.exists())
+        with patch.multiple(maya, check_pc=lambda *_a, **_kw: {"gpus": []}, choose_context=lambda *_a: 4096,
+                            tools_step=lambda *_a: None, build_step=lambda *_a: {}, mem_gb=lambda: (512, 400),
+                            write_config_ds4=lambda *a, **_kw: a[3], ablate_step=lambda *_a: None,
+                            drafting_choice=lambda *_a: "on", keep_drafting=lambda *_a: None):
+            pack = maya.set_up_linked_gguf(SimpleNamespace(no_vision=False, repack=False), {}, linked, "deepseek")
+        paths = maya.pack_index_files(pack)
+        self.assertEqual({p.resolve() for p in paths}, {first, second, draft, vision,
+                         first.parent / "external-1.gguf", first.parent / "external-2.gguf"})
+        self.assertTrue(all(p.is_symlink() for p in paths))
+
+    def test_missing_intermediate_shard_or_engram_table_is_not_a_valid_local_split(self):
+        source = self.root / "download"
+        first, _, _ = files(source, external_engram=True)
+        second = maya.shard_set(first)[1]
+        chosen = {"model": maya.review_candidate(first, "model", [first, second])}
+        table = first.parent / "external-1.gguf"
+        table.rename(table.with_suffix(".disabled"))
+        self.assertIsNone(maya.link_other_gguf(self.root / "models", chosen, "deepseek"))
+        table.with_suffix(".disabled").rename(table)
+        second.unlink()
+        self.assertIsNone(maya.link_other_gguf(self.root / "models", chosen, "deepseek"))
+        self.assertFalse((self.root / "models").exists())
 
     def test_link_pack_and_change_selected_vision(self):
         model, draft, vision = files(self.root / "download")

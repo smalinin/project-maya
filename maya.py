@@ -4440,6 +4440,53 @@ def published_other_gguf_names(family: str, *, source: Path | None = None) -> se
     return names
 
 
+def ds4_local_engram(first: Path, split: int) -> list[Path]:
+    """Find table-only GGUFs that can replace the last DeepSeek shard, by tensor names, not aliases."""
+    from gguf_reader import GGUFFile
+
+    def header(path):
+        try:
+            return GGUFFile(path)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error):
+            return None
+
+    base = header(first)
+    if base is None or base.metadata.get("split.count") != split or base.metadata.get("split.no", 0) != 0:
+        return []
+    layers = (base.metadata.get("deepseek41.engram.layers") or base.metadata.get("deepseek41.engram.layer_ids") or
+              base.metadata.get("deepseek41.ple.layers"))
+    if not isinstance(layers, list) or not layers:
+        return []
+    wanted = {f"blk.{layer}.engram_embd.weight" for layer in layers}
+    combined = {"per_layer_token_embd.weight"}
+    dirs = dict.fromkeys(p for parent in (first.parent, first.resolve().parent)
+                         for p in (parent / "Engram", parent) if p.name.casefold() == "engram")
+    for folder in dirs:
+        covered, paths, seen = set(), [], set()
+        for path in sorted(folder.glob("*.gguf")):
+            if not path.is_file():
+                continue
+            real = path.resolve()
+            if real in seen:
+                continue
+            seen.add(real)
+            gguf = header(path)
+            if gguf is None or gguf.metadata.get("general.architecture") not in (None, "deepseek41", "deepseek41-engram"):
+                continue
+            names = {t.name for t in gguf.tensors}
+            if names == combined:
+                return [path]
+            if names and names <= wanted:
+                if names & covered:
+                    break  # more than one candidate for a table; don't mix sets
+                covered.update(names)
+                paths.append(path)
+        else:
+            if covered == wanted:
+                return paths
+    return []
+
+
 def link_other_gguf(models: Path, chosen: dict, family: str) -> dict | None:
     """An unlisted DeepSeek/MiniMax GGUF, kept separate from published downloads."""
     first = chosen["model"]["anchor"]
@@ -4447,10 +4494,16 @@ def link_other_gguf(models: Path, chosen: dict, family: str) -> dict | None:
         warn(f"{first.name} is not a {FAMILY_TITLE[family]} GGUF model")
         return None
     files = shard_set(first)
-    missing = next((p for p in files if not p.is_file()), None)
-    if missing is not None:
-        warn(f"{missing.name} is missing" + (f" (broken link to {missing.resolve()})" if missing.is_symlink() else ""))
-        return None
+    missing = [p for p in files if not p.is_file()]
+    external_engram = []
+    if missing:
+        if family == "deepseek" and len(files) > 1 and missing == files[-1:]:
+            external_engram = ds4_local_engram(first, len(files))
+        if not external_engram:
+            p = missing[0]
+            warn(f"{p.name} is missing" + (f" (broken link to {p.resolve()})" if p.is_symlink() else ""))
+            return None
+        files = files[:-1]
     if family in ("deepseek", "minimax"):
         checks = (("drafter", "dflash", "dflash.hyper_connection.count", None),
                   ("vision", "clip", "clip.projector_type", "deepseek41v")) if family == "deepseek" else (
@@ -4478,8 +4531,14 @@ def link_other_gguf(models: Path, chosen: dict, family: str) -> dict | None:
                 files.append(side)
                 break
     dest = local_model_folder(models, first, "DeepSeek" if family == "deepseek" else "MiniMax")
-    for source in files:
-        _, why = MI.link_file(source, dest / source.name)
+    engram = dest / "Engram"
+    if external_engram and {p.name for p in engram.glob("*.gguf")} - {p.name for p in external_engram}:
+        warn(f"{engram}: already holds a different Engram set; not replaced")
+        return None
+    placements = [(source, dest / source.name) for source in files]
+    placements += [(source, engram / source.name) for source in external_engram]
+    for source, target in placements:
+        _, why = MI.link_file(source, target)
         if why:
             warn(why)
             return None
@@ -4496,6 +4555,9 @@ def link_other_gguf(models: Path, chosen: dict, family: str) -> dict | None:
                     return None
             companions[role] = dest / role / companion["path"].name
     ok(f"{len(files)} local {FAMILY_TITLE[family]} GGUF file(s) linked; size and SHA-256 not checked")
+    if external_engram:
+        ok(f"{len(external_engram)} external Engram GGUF file(s) linked in place of {missing[0].name}")
+        companions.update(engram=engram, without=[missing[0].name])
     return {"folder": dest, "model": dest / first.name, "files": [dest / p.name for p in files],
             **companions}
 
@@ -10010,7 +10072,8 @@ def set_up_linked_gguf(a, prev: dict, linked: dict, family: str) -> Path:
     if any(not p.is_file() for p in files):
         fail("a linked model file is missing", "keep the downloaded source files in place")
     ok(f"{len(files)} model file(s); size and SHA-256 not checked")
-    pack = (ds4_pack_step(a, d, gguf=True, files=files, local_only=True, linked_files=linked) if deepseek else
+    pack = (ds4_pack_step(a, d, gguf=True, files=files, local_only=True, linked_files=linked,
+                          engram=linked.get("engram"), without=linked.get("without")) if deepseek else
             mm3_pack_step(a, d, files, gguf=True, linked_files=linked))             # 6
     step(7, "images (the vision tower)")
     ok("pictures: ON (selected vision GGUF)" if not a.no_vision and
