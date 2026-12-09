@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
+import {fetchReport, qwen4moeOnCpu, qwen4moePlacement, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -69,6 +69,7 @@ function prefillPeak(m) {
 
 function Throughput({m}) {
   const live = m.live || {}, h = m.history || {}, last = (m.requests || [])[0], eng = m.engine || {}, tn = m.tiers && m.tiers.now;
+  const q4 = eng.engine_kind === "qwen4moe";
   const gen = live.state === "generating";
   const many = live.active > 1;                  // several answers at once (--parallel): their total, the graph's newest point
   const speed = many ? (h.tok_s || []).at(-1) : gen ? live.tok_s : last ? last.decode_tok_s : null;
@@ -91,7 +92,9 @@ function Throughput({m}) {
   const draft = eng.drafter_name;
   const draftCard = m.gpu_map?.find((g) => g.dev === eng.drafter_gpu);
   const draftGpu = draftCard?.index ?? eng.drafter_gpu;
-  const draftLabel = draft ? eng.engine_kind === "step5" ? `MTP · GPU ${eng.drafter_gpu}`
+  const resident = live.state !== "unloaded" && eng.expert_slots != null && +eng.experts > 0
+    ? `${fmt(eng.expert_slots)} / ${fmt(eng.experts)}` : null;
+  const draftLabel = q4 ? qwen4DraftLabel(eng, live) : draft ? eng.engine_kind === "step5" ? `MTP · GPU ${eng.drafter_gpu}`
     : ["DSpark", eng.drafter_format, eng.engine_kind === "ergo" && draftGpu != null ? `GPU ${draftGpu}` : null].filter(Boolean).join(" · ")
     : spec.state === "none" || spec.state === "off" ? "" : drafterName(spec.name);
   // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
@@ -121,16 +124,17 @@ function Throughput({m}) {
     </div>
     <div class="stats">
       <div class="stat"><span class="stat__label">Time per token</span><${Num} v=${ms == null ? null : fmt(ms, 1)} unit="ms"/></div>
-      <div class="stat"><span class="stat__label">VRAM hit</span><${Num} v=${hit == null ? null : fmt(hit, 1)} unit="%"/></div>
+      ${q4 ? html`<div class="stat" title="Experts resident in VRAM at startup"><span class="stat__label">VRAM experts</span><${Num} v=${resident}/></div>`
+        : html`<div class="stat"><span class="stat__label">VRAM hit</span><${Num} v=${hit == null ? null : fmt(hit, 1)} unit="%"/></div>`}
       <div class="stat" title="Answers finished since the server started: the one being written counts when it ends"><span class="stat__label">Requests served</span><${Num} v=${m.totals && m.totals.requests != null ? fmt(m.totals.requests) : null}/></div>
       <div class="stat stat--spec" title=${spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
-          : "Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet."}>
-        <span class="stat__label">Speculation</span>
+          : "Drafting proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's."}>
+        <span class="stat__label">${q4 ? "Drafter" : "Speculation"}</span>
         ${/* the share kept is the figure; the drafter (DSpark / MTP / DFlash2 - the prompt lookup beside it is not named) the note */ ""}
         <span class="stat__value num">${spec.state === "kept" ? spec.short : spec.state === "off" ? "off" : "–"}</span>
         ${draftLabel ? html`<span class="stat__note">${draftLabel}${spec.state === "kept" ? " · drafts kept" : ""}</span>` : null}
         ${draft ? html`<span class="stat__note stat__file" title=${draft}>${draft}</span>` : null}
-        ${spec.state === "kept" && spec.detail ? html`<span class="stat__note num">${spec.detail}</span>` : null}</div>
+        ${spec.detail ? html`<span class="stat__note num">${spec.detail}</span>` : null}</div>
     </div>
   </section>`;
 }
@@ -139,6 +143,14 @@ function Throughput({m}) {
 function drafterName(name) {
   const parts = String(name || "").split(" + ").filter((p) => p && p !== "Lookup");
   return parts.length ? parts.join(" + ") : name || "";
+}
+
+export function qwen4DraftLabel(eng, live) {
+  if (live.state === "unloaded") return "";
+  const modes = (eng.speculation || []).map((p) => p === "Lookup" ? "Prompt lookup"
+    : p === "MTP" ? eng.drafter_name ? "External MTP" : "Built-in MTP" : p);
+  if (!modes.length) return eng.drafting_requested === "auto" ? "Auto selected off" : "";
+  return modes.join(" + ") + (eng.drafting_requested === "auto" ? " · auto" : "");
 }
 
 function RightNow({m}) {
@@ -367,17 +379,19 @@ function Tiers({t, eng, live = {}}) {
   if (eng?.engine_kind === "ergo") return html`<${ErgoTiers} t=${t} eng=${eng} live=${live}/>`;
   const step5 = eng?.engine_kind === "step5";
   const hy4 = eng?.engine_kind === "hy4" || step5;
+  const q4 = eng?.engine_kind === "qwen4moe";
+  const n = t?.now || {}, h = t?.history || {};
+  const q4Placement = qwen4moePlacement(eng, n) && live.state !== "unloaded";
   // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
   //  an answer's readings; the others' from their STAT lines)
-  if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return null;
+  if (!t?.now && !(hy4 && +eng.experts > 0) && !q4Placement) return null;
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (!hy4 && t.now.vram_used == null && t.now.ram_used == null) return null;
+  if (!hy4 && !q4Placement && n.vram_used == null && n.ram_used == null) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
-  const n = (t && t.now) || {}, h = (t && t.history) || {};
   const helper = ds4 && ((n.helper_held || 0) > 0 || (n.helper || 0) > 0 || +eng.helper_allocated_bytes > 0);
   const helperHeld = n.helper_held != null ? n.helper_held : +eng.helper_slots || 0;
-  const age = n.time ? Math.max(0, Date.now() / 1000 - n.time) : null;
+  const age = !q4Placement && n.time ? Math.max(0, Date.now() / 1000 - n.time) : null;
   const stale = age != null && age > 30;               // a reading from the last answer, not live
   // VRAM, RAM and the rest on the SSD - DeepSeek's (maya-ds4) the same keys: its RAM the copies or the read-ahead
   const {vu, ru, total, disk, vramGb, ramGb, diskGb} = tierShares(n, eng || {});
@@ -385,19 +399,19 @@ function Tiers({t, eng, live = {}}) {
   const pc = (x) => (100 * x) / total;
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
     <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
-      <span class="card__sub">${age == null ? (hy4 ? `${fmt(total)} routed experts · no answer yet` : "")
+      <span class="card__sub">${q4Placement ? `${fmt(total)} routed experts · placement at load` : age == null ? (hy4 ? `${fmt(total)} routed experts · no answer yet` : "")
         : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
     <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
-      : `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% on the SSD only`}>
+      : `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 || q4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% ${q4 ? "read from the model file" : "on the SSD only"}`}>
       <span class="tierbar__vram" style=${`flex-grow:${vu}`}></span><span class="tierbar__ram" style=${`flex-grow:${ru}`}></span>
       <span class="tierbar__disk" style=${`flex-grow:${disk}`}></span></div>
     ${hy4 ? html`<div class="legend">
       <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}</b></span>
       <span><i class="sw sw--ram"></i>${step5 ? "RAM / mapped GGUF, computed on the CPU" : "RAM, computed on the CPU"} <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
-      <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
-      <span><i class="sw sw--ram"></i>${ds4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
-      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
-    <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
+      <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)}${vramGb == null ? "" : ` · ${fmt(vramGb, 1)} GB`}</b></span>
+      <span><i class="sw sw--ram"></i>${ds4 || q4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)}${ramGb == null ? "" : ` · ${fmt(ramGb, 1)} GB`}</b></span>
+      <span><i class="sw sw--disk"></i>${q4 ? "Model file" : "SSD only"} <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
+    ${q4Placement ? null : html`<div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
       ${set.map((x) => {
         const v = n[x.key];
         let sub = x.sub, tip = null;
@@ -416,7 +430,7 @@ function Tiers({t, eng, live = {}}) {
           <span class="tile__sub">${stale ? "last answer: " : ""}${sub}</span>
           <${Spark} values=${(h[x.key] || []).map((y) => (y == null ? 0 : y))} tone=${x.tone || ""}/></div>`;
       })}
-    </div>
+    </div>`}
     ${helper ? html`<p class="card__note">${n.helper_dead ? "Helper unavailable; its selections fall back to the CPU."
       : `Helper GPU: ${fmt(helperHeld)} profiled cached experts${n.helper == null ? "" : ` · ${fmt(n.helper, 2)} selections / evaluated token`}.`}
       The bar shows primary VRAM and RAM backing. The helper pool is separate; CPU backing remains available for fallback.</p>` : null}
@@ -431,7 +445,8 @@ function Tiers({t, eng, live = {}}) {
 const GPU_PARTS = [
   {key: "weights", label: "Model weights"}, {key: "kv", label: "KV cache"}, {key: "act", label: "Activations"},
   {key: "prompt", label: "Prompt buffers"}, {key: "tp", label: "Tensor parallel"},
-  {key: "drafter", label: "Drafter"}, {key: "pool", label: "Expert pool"}, {key: "helper", label: "Helper experts"},
+  {key: "drafter", label: "Drafter"}, {key: "verify", label: "Verify snapshots"},
+  {key: "pool", label: "Expert pool"}, {key: "helper", label: "Helper experts"},
   {key: "vision", label: "Vision encoder"},
   {key: "rest", label: "CUDA and the rest"}, {key: "other", label: "Other programs"},
 ];
@@ -455,8 +470,10 @@ const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ?
 function gpuSegs(g, eng) {
   const p = g.parts || {}, draft = eng.dflash ? "DFlash2" : +eng.mtp ? "MTP"
     : dsparkEngine(eng) || eng.engine_kind === "ik2" ? "DSpark" : "";
+  const q4 = eng.engine_kind === "qwen4moe";
   return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
-    .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.label}))
+    .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})`
+      : q4 && d.key === "prompt" ? "Pipeline buffers" : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
 }
 // a GPU's NVML readings under its bar: load, power, temperature (warm from 80 °C, hot from 87) and PCIe link
@@ -472,19 +489,23 @@ function GpuStats({r}) {
 }
 function gpuDetail(g, segs, m) {
   const eng = m.engine || {}, live = m.live || {}, last = (m.requests || [])[0];
+  const q4 = eng.engine_kind === "qwen4moe";
   const ctx = g.ctx || eng.max_context || 0;
   const inUse = live.state !== "idle" ? (live.prompt_tokens || 0) + (live.generated || 0)
               : last ? (last.prompt_tokens || 0) + (last.output_tokens || 0) : 0;
   const sub = {
     weights: "attention, shared experts and the other dense tensors",
-    kv: (kvWindow(eng, ctx) ? `${ctxfmt(kvWindow(eng, ctx))} of ${ctxfmt(ctx)} positions here, the rest in RAM` : `${ctxfmt(ctx)} positions`) +
+    kv: (q4 ? `pages and index buffers · ${ctxfmt(ctx)} positions`
+        : kvWindow(eng, ctx) ? `${ctxfmt(kvWindow(eng, ctx))} of ${ctxfmt(ctx)} positions here, the rest in RAM` : `${ctxfmt(ctx)} positions`) +
         (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : ""),
-    act: eng.engine_kind === "mm3" ? "working buffers for intermediate calculations" : "one token's working buffers",
-    prompt: eng.engine_kind === "ergo" ? "workspace for prompt attention and batched projections"
+    act: q4 ? "recurrent state and working buffers" : eng.engine_kind === "mm3" ? "working buffers for intermediate calculations" : "one token's working buffers",
+    prompt: q4 ? "step records and transfers between GPUs" : eng.engine_kind === "ergo" ? "workspace for prompt attention and batched projections"
       : "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",
-    drafter: ["ik2", "ergo"].includes(eng.engine_kind) ? eng.drafter_name
+    drafter: q4 ? [eng.drafter_name || "built-in MTP", "weights and private scratch; KV counted separately"].join(" · ")
+      : ["ik2", "ergo"].includes(eng.engine_kind) ? eng.drafter_name
       : [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
+    verify: "model state snapshots used to verify drafts",
     pool: [g.slots ? `${fmt(g.slots)} expert slots` : "", g.cache_slots != null ? `${fmt(g.cache_slots)} dynamic` : "",
            eng.engine_kind === "mm3" ? "resident expert weights and upload buffers" : "",
            g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : ""].filter(Boolean).join(" · "),
@@ -498,6 +519,28 @@ function gpuDetail(g, segs, m) {
   return html`<div class="gpulegend">${segs.map((s) => html`<div class="gpulegend__item" data-k=${s.key}>
     <i class=${`sw${s.key === "free" ? " sw--free" : ""}`} style=${`--gm-c:var(--gm-${s.key})`}></i><span>${s.label}</span>
     <b class="num">${gpuGb(s.bytes)}</b><span class="gpulegend__sub">${sub[s.key] || ""}</span></div>`)}</div>`;
+}
+// Qwen4's lookup has no model weights, and mapped KV pages are not part of a card's VRAM total.
+export function qwen4MemoryNotes(eng, live, map) {
+  if (eng.engine_kind !== "qwen4moe" || live.state === "unloaded") return [];
+  const cpu = qwen4moeOnCpu(eng), modes = eng.speculation || [];
+  const quant = eng.kv ? ` (${String(eng.kv).toUpperCase()})` : "";
+  const sum = (gs, f) => gs.reduce((a, g) => a + f(g), 0);
+  const kv = map.filter((g) => g.parts?.kv > 0), pinned = map.filter((g) => g.kv_ram > 0);
+  const mtp = map.filter((g) => g.parts?.drafter > 0);
+  const cache = cpu ? "RAM" : [
+    kv.length ? `${gpuGb(sum(kv, (g) => g.parts.kv))} in VRAM on ${gpuList(kv)}` : "",
+    pinned.length ? `${gpuGb(sum(pinned, (g) => g.kv_ram))} in pinned RAM for ${gpuList(pinned)}` : "",
+  ].filter(Boolean).join(" · ");
+  const drafts = [];
+  if (modes.includes("MTP")) drafts.push(`${eng.drafter_name ? "External" : "Built-in"} MTP · ` +
+    (cpu ? "CPU" : mtp.length ? `${gpuList(mtp)} (${gpuGb(sum(mtp, (g) => g.parts.drafter))})` : "device not reported"));
+  if (modes.includes("Lookup")) drafts.push("Prompt lookup · CPU, no GPU drafter weights");
+  return [
+    `KV cache${quant} · ${cache || "placement not reported by this engine build"}`,
+    `Drafter · ${drafts.join(" · ") || "off"}`,
+    ...(eng.vision === "qwen4moe" ? ["Vision encoder · CPU, no GPU weights"] : []),
+  ];
 }
 // Free VRAM the next start's expert pool can use.  A tensor-parallel group's members hold the same expert slots, so
 // only the group's least free (tp_room, serve/gpu_map.py) grows them, counted once a group; a member's room beyond
@@ -521,6 +564,8 @@ function GpuMap({m}) {
   const [focus, setFocus] = useState(null), [tip, setTip] = useState(null);
   const card = useRef(null);
   let map = m.gpu_map;
+  const eng = m.engine || {}, live = m.live || {};
+  const placement = qwen4MemoryNotes(eng, live, map || []);
   const reads = (m.hardware || {}).gpus || [];
   const plain = !map || !map.length;   // (no VRAM lines: NVML's memory in use, from five GPUs)
   if (plain && reads.length >= GPU_PLAIN_FROM) {
@@ -528,8 +573,10 @@ function GpuMap({m}) {
     map = reads.map((r, i) => ({index: r.index, name: names.length === reads.length ? names[i] : "", total: r.mem_total || 0,
                                 free: Math.max(0, (r.mem_total || 0) - (r.mem_used || 0)), parts: {used: r.mem_used || 0}}));
   }
-  if (!map || !map.length) return null;
-  const eng = m.engine || {}, live = m.live || {}, one = map.length === 1, fold = !one && !plain;
+  if (!map || !map.length) return placement.length ? html`<section class="card" aria-label="Model memory">
+    <div class="card__head"><span class="card__title">Model memory</span></div>
+    ${placement.map((p) => html`<p class="card__note">${p}</p>`)}</section>` : null;
+  const one = map.length === 1, fold = !one && !plain;
   const byIndex = Object.fromEntries(reads.map((r) => [String(r.index), r]));
   const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byIndex[String(g.index)],
                                 segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng)}));
@@ -601,6 +648,7 @@ function GpuMap({m}) {
           ${o ? html`<div class="gpurow__detail">${gpuDetail(g, r.segs, m)}</div>` : null}</div>`;
       })}
     </div>
+    ${placement.map((p) => html`<p class="card__note">${p}</p>`)}
     ${now ? html`<p class="card__note">${now}</p>` : null}
     ${!plain && complete && eng.engine_kind === "ik2" ? html`<p class="card__note">Expert pools have room for all ${fmt(eng.experts)} experts.</p>` : null}
     ${advice ? html`<p class="card__note card__note--tip">${advice}</p>` : null}
@@ -688,6 +736,7 @@ function totalsLine(t, lg = {}) {
 function Requests({m}) {
   const requests = m.requests || [], kept = m.requests_kept == null ? requests.length : m.requests_kept;
   const rows = requests.slice(0, reqAll.on ? requests.length : 12);
+  const q4 = m.engine?.engine_kind === "qwen4moe";
   return html`<section class="card" aria-label="Recent requests">
     <div class="card__head"><span class="card__title">Recent requests</span>
       ${kept > 12 ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => { reqAll.on = !reqAll.on; emit(); }}>
@@ -695,7 +744,9 @@ function Requests({m}) {
     <div class=${`table-wrap${reqAll.on ? " is-all" : ""}`}><table class="table num">
       <thead><tr><th class="l">Time</th><th class="l">Status</th><th>Prompt</th><th title="Prompt tokens the conversation cache already held">Reused</th>
         <th title="Prompt tokens read per second (the reused ones not counted)">Prefill</th><th>Output</th>
-        <th title="Answer tokens written per second">Decode</th><th title="While writing the answer: the share of the routed experts that were already in VRAM">VRAM hit</th><th>Took</th></tr></thead>
+        <th title="Answer tokens written per second">Decode</th>
+        <th title=${q4 ? "Share of file-tier expert lookups already in the staging cache" : "Share of routed experts already in VRAM"}>${q4 ? "File-cache hit" : "VRAM hit"}</th>
+        <th>Took</th></tr></thead>
       <tbody>${rows.length ? rows.map((r) => {
         const [tone, text] = FINISH[r.finish] || ["muted", r.finish || "–"];
         const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});

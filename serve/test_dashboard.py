@@ -245,6 +245,33 @@ class Dashboard(unittest.TestCase):
         self.assertAlmostEqual(final["now"]["ms_tok"], 1000 / 6.7)
         self.assertEqual(final["prefill"]["pp_mxfp8_batches"], 48)
 
+    def test_qwen4_draft_stats_reset_at_the_start_of_the_next_prompt(self):
+        import io
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        stdout = iter(("INFO engine_kind=qwen4moe backend=cuda lookup=1 mtp=0 experts=10240 expert_slots=10240 ram_slots=0\n",
+                       "READY 1048576 stop\n"))
+        proc = SimpleNamespace(stdout=stdout, stdin=io.StringIO(), pid=12345, poll=lambda: None)
+        with patch("serve.server.subprocess.Popen", return_value=proc), \
+                patch("serve.server.track_spawned"), patch("serve.server.threading.Thread"):
+            eng = self.svc.engine = StrataEngine("maya-qwen4moe", ["--drafting", "auto"])
+        eng._parse_stat("STAT tok_s=55.5 draft_acc=3007 draft_off=6576")
+        for line in ("PP 32 36 694.1 46.1 0\n",
+                     "STAT tok_s=50 draft_acc=0 draft_off=0 draft_rounds=0\n",
+                     "T 7\n", "DONE 1 36 780.3 20 stop 0 0 0 0 0\n"):
+            eng.lines.put(line)
+        g = eng.generate(list(range(36)), 1, {}, threading.Event())
+        self.assertIsNone(next(g))
+        before = json.loads(self.req("GET", "/metrics")[2])
+        self.assertIsNone(before["tiers"])
+        self.assertEqual(before["engine"]["speculation"], ["Lookup"])
+        self.assertEqual(next(g), 7)
+        after = json.loads(self.req("GET", "/metrics")[2])["tiers"]["now"]
+        self.assertEqual((after["draft_acc"], after["draft_off"], after["draft_rounds"]), (0, 0, 0))
+        self.assertEqual(list(g), [])
+
     def test_stat_lines_carry_the_draft_counts_and_the_ssd_bytes(self):
         # the engines' STAT lines (GLM, CYBER-FROST, DeepSeek, MiniMax): live draft_acc / draft_off and disk_gb reach the
         # Monitor's tiers.now as numbers
@@ -493,6 +520,24 @@ class GpuMap(unittest.TestCase):
         self.assertEqual(self.r["pool"], 15536793108)
         self.assertIsNone(self.gm.parse("INFO context=32768"))
         self.assertEqual(self.gm.pci_key("00000000:0A:00.0"), "0000:0a:00")
+
+    def test_qwen4_separates_lookup_verification_from_mtp_and_host_kv(self):
+        baseline = (f"VRAM dev=0 pci=0000:61:00.0 layers=0-3 ctx=2048 total={24 * GB} free={10 * GB} "
+                    f"weights={GB} pool={5 * GB} slots=48 kv={GB} kv_ram={2 * GB} act={GB} prompt=1024 verify={GB} ")
+        report = [
+            self.gm.parse(baseline + "drafter=0"),
+            self.gm.parse(baseline.replace("dev=0 pci=0000:61:00.0 layers=0-3", "dev=1 pci=0000:22:00.0 layers=3-6")
+                          + f"drafter={GB // 2}"),
+        ]
+        cards = [self.card(14 * GB, {101: 14 * GB}, index=2, pci="0000:22:00"),
+                 self.card(14 * GB, {101: 14 * GB}, index=5, pci="0000:61:00")]
+        a, b = self.gm.view(report, cards, engine_pid=101)
+        self.assertEqual((a["index"], b["index"]), (5, 2))    # placement, not enumeration order
+        self.assertEqual((a["layers"], b["layers"]), ([0, 3], [3, 6]))
+        for g in (a, b):
+            self.assertEqual((g["parts"]["kv"], g["kv_ram"], g["parts"]["verify"]), (GB, 2 * GB, GB))
+            self.assertEqual(sum(g["parts"].values()) + g["free"], g["total"])
+        self.assertEqual((a["parts"]["drafter"], b["parts"]["drafter"]), (0, GB // 2))
 
     def test_minimax_layer_split_expert_pool(self):
         fixed = f"VRAM dev=0 total={48 * GB} free={2 * GB} weights={2 * GB} kv={GB} slots=1328 tp_n=1 "
@@ -1068,6 +1113,66 @@ console.log(JSON.stringify({active: card({speculation: ["DSpark"], drafter_name:
         self.assertEqual(got["active"]["state"], "off")
         self.assertIsNone(got["none"]["name"])
 
+    def test_qwen4_lookup_explains_waiting_and_shows_engine_placement(self):
+        got = self.node("""
+const m = await import(web + "/monitor.js");
+const engine = {engine_kind: "qwen4moe", backend: "cuda", experts: 10240, expert_slots: 10240, ram_slots: 0,
+                speculation: ["Lookup"], drafting_requested: "auto"};
+const live = {state: "generating", elapsed_s: 15};
+const now = Date.now() / 1000;
+const reading = {engine, live: {state: "reading"}, requests: [{drafts_accepted: 3007, drafts_offered: 6576}]};
+const nodes = (v) => Array.isArray(v) ? v.flatMap(nodes) : v?.props ? [v, ...nodes(v.props.children)] : [];
+st.S.metrics = reading;
+const tp = nodes(m.MonitorPage()).find((v) => v.type?.name === "Throughput");
+const summary = nodes(tp.type(tp.props)).find((v) => v.props.title === "Experts resident in VRAM at startup");
+const req = nodes(m.MonitorPage()).find((v) => v.type?.name === "Requests");
+const out = {lookup: m.qwen4DraftLabel(engine, live),
+  builtin: m.qwen4DraftLabel({...engine, speculation: ["MTP", "Lookup"]}, live),
+  external: m.qwen4DraftLabel({...engine, speculation: ["MTP"], drafter_name: "head.gguf"}, live),
+  placement: sv.tierShares({draft_rounds: 0}, engine),
+  placementCpu: sv.qwen4moePlacement({...engine, backend: "cpu"}, {}),
+  latest: sv.speculationView({engine, live, tiers: {now: {draft_rounds: 0, time: now}}}, now).detail,
+  zero: sv.speculationView({engine, live, tiers: {now: {draft_off: 0, draft_acc: 0, time: now}}}, now).detail,
+  kept: sv.speculationView({engine, live, tiers: {now: {draft_off: 5, draft_acc: 3, time: now}}}, now).text,
+  reading: sv.speculationView(reading, now).state,
+  resident: summary?.props.children[1]?.props.v,
+  fileHit: nodes(req.type(req.props)).some((v) => v.type === "th" && v.props.children === "File-cache hit")};
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["lookup"], "Prompt lookup · auto")
+        self.assertEqual(got["builtin"], "Built-in MTP + Prompt lookup · auto")
+        self.assertEqual(got["external"], "External MTP · auto")
+        self.assertEqual((got["placement"]["vu"], got["placement"]["ru"], got["placement"]["disk"]), (10240, 0, 0))
+        self.assertFalse(got["placementCpu"])
+        self.assertEqual(got["latest"], "No draft rounds in the latest update")
+        self.assertEqual(got["zero"], "No drafts proposed")
+        self.assertEqual(got["kept"], "60% (3 of 5)")
+        self.assertEqual(got["reading"], "waiting")
+        self.assertEqual(got["resident"], "10,240 / 10,240")
+        self.assertTrue(got["fileHit"])
+
+    def test_qwen4_memory_notes_name_the_devices_and_the_cpu_only_parts(self):
+        got = self.node("""
+const {qwen4MemoryNotes} = await import(web + "/monitor.js");
+const eng = {engine_kind: "qwen4moe", backend: "cuda", kv: "q8", vision: "qwen4moe", speculation: ["Lookup"]};
+const rows = [{index: 5, parts: {kv: 2 ** 30, verify: 1234}, kv_ram: 0},
+              {index: 2, parts: {kv: 2 ** 28, drafter: 2 ** 29}, kv_ram: 2 * 2 ** 30}];
+console.log(JSON.stringify({
+  lookup: qwen4MemoryNotes(eng, {state: "idle"}, rows.slice(0, 1)),
+  mtp: qwen4MemoryNotes({...eng, speculation: ["MTP"]}, {}, rows),
+  legacy: qwen4MemoryNotes({...eng, speculation: ["MTP"]}, {}, []),
+  cpu: qwen4MemoryNotes({...eng, backend: "cpu", speculation: [], kv: "f32"}, {}, []),
+  unloaded: qwen4MemoryNotes(eng, {state: "unloaded"}, rows),
+}));""")
+        self.assertEqual(got["lookup"][0], "KV cache (Q8) · 1.0 GB in VRAM on GPU 5")
+        self.assertIn("CPU, no GPU drafter weights", got["lookup"][1])
+        self.assertIn("pinned RAM for GPU 2", got["mtp"][0])
+        self.assertIn("Built-in MTP · GPU 2", got["mtp"][1])
+        self.assertEqual(got["mtp"][2], "Vision encoder · CPU, no GPU weights")
+        self.assertIn("placement not reported", got["legacy"][0])
+        self.assertIn("device not reported", got["legacy"][1])
+        self.assertEqual(got["cpu"][0], "KV cache (F32) · RAM")
+        self.assertEqual(got["unloaded"], [])
+
     def test_monitor_shows_the_live_prefill_rate(self):
         got = self.node("""
 const {MonitorPage} = await import(web + "/monitor.js");
@@ -1525,7 +1630,7 @@ const m = {family: "qwen4moe", model: "qwen4-35b-a3b", file: "maya-qwen4-ud-q4_k
                    speed: "slower: 21.3 GiB are read from the drive as they are used"}},
     f16: {131072: {mode: "gpu", mode_name: "resident", speed: "the fastest: every weight stays on the GPU",
                    cache_gb: 3.4, fits: true, runs: true}}},
-  settings: {context: 32768, gpus: [0], env: {}, images: false, parallel: 1, kv: "q8", draft: "auto", reserve_gb: null,
+  settings: {context: 32768, gpus: [0], env: {}, images: false, parallel: 1, kv: "q8", draft: "auto", reserve_gb: null, draft_max_tokens: null,
              prefill_chunk: null, cpu_threads: null}, command: {exe: "maya-qwen4moe", args: ["--serve", "--model", "/m/a.gguf"]}};
 const walk = (v, rows) => {
   if (!v || typeof v !== "object") return;
@@ -1541,6 +1646,11 @@ out.cpu = tabs(m, {...m.settings, context: 131072});
 out.gpu = tabs({...m, command: {exe: "maya-qwen4moe", args: ["--serve", "--backend", "cuda"]}}, {...m.settings, kv: "q8"});
 out.drive = tabs({...m, command: {exe: "maya-qwen4moe", args: ["--serve", "--backend", "cuda"]}},
                  {...m.settings, kv: "q8", context: 1048576});
+const gpu = {...m, command: {exe: "maya-qwen4moe", args: ["--serve", "--backend", "cuda"]}};
+out.manual = [2, 0].map((n) => tabs(gpu, {...m.settings, draft: "mtp", draft_max_tokens: n})[0][1]
+  .find((r) => r[0] === "Max draft tokens"));
+out.legacy = tabs({...gpu, settings: {draft: "mtp"}}, {...m.settings, draft: "mtp"})[0][1]
+  .some((r) => r[0] === "Max draft tokens");
 out.defaults = md.QWEN4MOE_KV_BYTES;
 out.intel = tabs({...m, backend: "intel", choices: {draft: ["none"], images: false, kv: ["q8", "f16"]}}, m.settings);
 console.log(JSON.stringify(out));""", fields=True)
@@ -1572,6 +1682,11 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertIn("Empty: the engine's own, 512.", speed["Prompt chunk"][1])
         self.assertIn("one a physical core", speed["CPU threads"][1])
         gpu = {t: {r[0]: r[1:] for r in rs} for t, rs in got["gpu"]}
+        self.assertNotIn("Max draft tokens", gpu["Model"])  # (Auto chooses its own window)
+        self.assertEqual(got["manual"][0][1], "--spec-draft-n-max")
+        self.assertEqual(got["manual"][0][3], "")
+        self.assertIn("from 1 to 15", got["manual"][1][3])
+        self.assertFalse(got["legacy"])
         self.assertEqual(gpu["Model"]["slider"][1], "≈ 0.4 GB of GPU memory for the context, taken from the experts.")
         self.assertNotIn("CPU backend", gpu["Model"]["Drafting"][1])
         self.assertEqual(gpu["GPUs and memory"]["GPUs"][1], "The engine splits the model across the GPUs picked. At least one.")
@@ -1586,7 +1701,7 @@ console.log(JSON.stringify(out));""", fields=True)
         js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         body = js[js.index("function qwen4moeFields"):js.index("\n}\n", js.index("function qwen4moeFields"))]
         flags = {a or b for a, b in re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body)}
-        self.assertEqual(flags, {"--drafting", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
+        self.assertEqual(flags, {"--drafting", "--spec-draft-n-max", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
         # (each one a flag maya-qwen4moe takes - its own usage text - and a setting the server writes for it)
         usage = (ROOT / "src/qwen4moe/q4_main.cpp").read_text(encoding="utf-8")
         for f in flags | {"--max-context", "--gpus"}:
@@ -1596,7 +1711,7 @@ console.log(JSON.stringify(out));""", fields=True)
         for word in ("--parallel", "--vision", "--mmproj", "--tp", "--ple", "--mtp", "Switch", "Stepper", "Tensor"):
             self.assertNotIn(word, body)
         from serve import models as M
-        sent = {"context", "draft", "gpus", "kv", "reserve_gb", "prefill_chunk", "cpu_threads"}
+        sent = {"context", "draft", "draft_max_tokens", "gpus", "kv", "reserve_gb", "prefill_chunk", "cpu_threads"}
         self.assertTrue(sent <= set(M.QWEN4MOE_KEYS))
         self.assertEqual(M.QWEN4MOE_KV, ("q8", "f16"))                    # (int8 first: the default)
         self.assertEqual(M.QWEN4MOE_CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])

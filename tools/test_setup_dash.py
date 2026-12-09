@@ -130,6 +130,68 @@ class Boxes(unittest.TestCase):
         for other in ("Pinned RAM", "SSD only", "From SSD"):        # (GLM's names: not this engine's)
             self.assertNotIn(other, out)
 
+    def test_qwen4_lookup_and_resident_experts_without_live_tier_counters(self):
+        m = {**METRICS, "engine": {"engine_kind": "qwen4moe", "backend": "cuda", "experts": 10240,
+                                    "expert_slots": 10240, "ram_slots": 0, "speculation": ["Lookup"],
+                                    "drafting_requested": "auto", "max_context": 1048576},
+             "tiers": {"now": {"draft_rounds": 0, "time": time.time()}}}
+        self.assertIn("Prompt lookup · auto", text(D.speed(m, 90)))
+        self.assertIn("0 in latest update", text(D.speed(m, 90)))
+        self.assertIn("10,240", text(D.tiers(m, 90)))
+        self.assertIn("placement at load", D.tiers_sub(m).plain)
+        m["tiers"]["now"].update(draft_acc=3, draft_off=5)
+        self.assertIn("3 / 5", text(D.speed(m, 90)))
+
+    def test_qwen4_throughput_keeps_drafts_and_cache_in_their_own_request(self):
+        now = time.time()
+        eng = {"engine_kind": "qwen4moe", "backend": "cuda", "experts": 10240, "expert_slots": 10240, "ram_slots": 0,
+               "drafting_requested": "auto", "speculation": ["Lookup"], "max_context": 1048576}
+        last = {"time": now - 395, "prompt_tokens": 36, "reused": 0, "prompt_ms": 780.3, "output_tokens": 21751,
+                "decode_tok_s": 55.5, "duration_s": 393, "finish": "stop",
+                "drafts_accepted": 3007, "drafts_offered": 6576}
+        sample = {"time": now - 1, "ms_tok": 75, "draft_acc": 3007, "draft_off": 6576}
+        m = {"engine": eng, "requests": [last], "tiers": {"now": sample}}
+        def set_live(state, **kw):
+            return dict(m, live={"state": state, **kw})
+
+        done = text(D.speed(set_live("idle"), 55), 55)
+        for expected in ("Prompt lookup · auto", "3,007 / 6,576 (45.7%)", "10,240 / 10,240", "prefill 46", "18.0 ms"):
+            self.assertIn(expected, done)
+        self.assertNotIn("VRAM hit", done)
+        narrow = text(D.speed(set_live("idle"), 42), 42)
+        self.assertIn("VRAM experts  10,240 / 10,240", narrow)
+        self.assertIn("Context  22k / 1024K", narrow)
+        reading = text(D.speed(set_live("reading", elapsed_s=0.2, prefill_tok_s_mean=46.1), 55), 55)
+        self.assertNotIn("3,007", reading)
+        self.assertNotIn("18.0 ms", reading)
+        generating = set_live("generating", elapsed_s=0.2, tok_s=50)
+        current = text(D.speed(generating, 55), 55)
+        self.assertIn("waiting for live statistics", current)
+        self.assertIn("20.0 ms", current)
+        self.assertNotIn("3,007", current)
+        self.assertNotIn("75.0 ms", current)
+
+        generating["tiers"] = {"now": {"time": time.time(), "draft_acc": 0, "draft_off": 0}}
+        self.assertIn("none proposed", text(D.speed(generating, 55), 55))
+        generating["tiers"]["now"].update(draft_acc=0, draft_off=5)
+        self.assertIn("0 / 5 (0.0%)", text(D.speed(generating, 55), 55))
+        generating["live"]["spec_off"] = True
+        out = text(D.speed(generating, 55), 55)
+        self.assertIn("off for this request", out)
+        self.assertNotIn("0 / 5", out)
+
+    def test_qwen4_recent_requests_distinguish_draft_acceptance_from_file_cache(self):
+        m = {"engine": {"engine_kind": "qwen4moe"},
+             "requests": [{"time": NOW, "finish": "stop", "drafts_accepted": 3007, "drafts_offered": 6576},
+                          {"time": NOW, "finish": "stop", "hit_rate": 0.125, "spec_off": True}]}
+        wide = text(D.requests(m, 100), 100)
+        for expected in ("Drafts kept", "File-cache hit", "45.7%", "12.5%", "Off"):
+            self.assertIn(expected, wide)
+        self.assertNotIn("VRAM hit", wide)
+        narrow = text(D.requests(m, 75), 75)
+        self.assertIn("45.7%", narrow)
+        self.assertNotIn("12.5%", narrow)
+
     def test_the_tiers_bar_fits_when_the_tiers_overlap(self):   # (Maya-L on 9 GPUs: 10,813 + 1,571 of 12,096)
         now = {**METRICS["tiers"]["now"], "vram_used": 10813, "ram_used": 1571}
         m = {**METRICS, "engine": {**METRICS["engine"], "experts": 12096}, "tiers": {**METRICS["tiers"], "now": now}}

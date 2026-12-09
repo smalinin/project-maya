@@ -198,11 +198,13 @@ function closeEditor() {
 }
 
 // the draft as the server takes it: "" -> the default (null), a number typed -> a number
-const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads"];
+const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads",
+              "draft_max_tokens"];
 const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.5)
 // a number field that is not a number (tp also takes "auto", Hy4-Flash's default: the server writes no flag for it)
 function badField(k, v) {
   if (k === "tp" && v === "auto") return false;
+  if (k === "draft_max_tokens") return !draftCount(v);
   return (NUMS.includes(k) && !whole(v)) || (DECS.includes(k) && !decimal(v));
 }
 function toSend(d) {
@@ -276,6 +278,7 @@ async function reloadContext(n) {
 }
 
 const whole = (v) => v === "" || v == null || /^\s*\d+\s*$/.test(String(v));
+const draftCount = (v) => whole(v) && (v == null || v === "" || (Number(v) >= 1 && Number(v) <= 15));
 const decimal = (v) => v === "" || v == null || /^\s*(\d+\.?\d*|\.\d+)\s*$/.test(String(v));
 
 function Row({label, flag, hint, changed, children, below, warn}) {
@@ -713,6 +716,7 @@ function qwen4moeFields(m, d, s, ch, gpus) {
   // (owner, 4 Dec 2026: int8 / Q8_0 rows are the default cache; F16 stays the option)
   const kb = {...QWEN4MOE_KV_BYTES, ...(m.qwen4moe_kv_bytes || {})}, kv = d.kv === "f16" ? "f16" : "q8";
   const mtp = m.choices.draft.includes("mtp");
+  const maxDraft = d.draft_max_tokens;
   const fit = ((m.qwen4moe_fit || {})[kv] || {})[String(d.context)];
   return [
     {label: "Model", rows: [
@@ -725,6 +729,11 @@ function qwen4moeFields(m, d, s, ch, gpus) {
             : m.backend === "intel" ? "Intel GPUs decode token by token for now." : "This model file has no MTP layer: it decodes token by token.") +
           (cpu ? " The CPU backend drafts nothing yet: the choice applies once the engine runs on a GPU." : "")}>
         <${Seg} label="Drafting" value=${d.draft} options=${qwen4moeDraftOptions(m.choices, s.draft)} onChange=${(v) => setDraft({draft: v})}/><//>`,
+      ...(!cpu && d.draft === "mtp" && Object.hasOwn(s, "draft_max_tokens") ? [
+        html`<${Row} label="Max draft tokens" flag="--spec-draft-n-max" changed=${ch("draft_max_tokens")}
+          hint="Maximum MTP draft tokens per round, not counting the current token. The engine can propose fewer. Empty: 3 in MTP mode. API requests can set their own window."
+          warn=${draftCount(maxDraft) ? null : "Enter a whole number from 1 to 15, or leave empty."}>
+          <${Num} label="Max draft tokens" value=${maxDraft} ph="3" unit="tokens" on=${(v) => setDraft({draft_max_tokens: v})}/><//>`] : []),
       html`<${Row} label="Images" hint="Coming soon: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine yet)."/>`,
       html`<${Row} label="Answers at once" hint="Coming soon: Qwen4-35B-A3B answers one request at a time for now."/>`]},
     {label: "GPUs and memory", rows: [gpus,

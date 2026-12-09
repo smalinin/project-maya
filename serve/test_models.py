@@ -502,6 +502,21 @@ class Settings(unittest.TestCase):
         with self.assertRaises(ValueError):                             # (an index that is not a card)
             M.apply(cfg, {"gpus": [64]})
 
+    def test_qwen4_max_draft_tokens_are_saved_and_can_be_reset(self):
+        path = self.qwen4_cfg()
+        cfg = M.read(path)
+        self.assertIsNone(M.settings_of(cfg)["draft_max_tokens"])
+        self.assertTrue(M.save(path, {"draft_max_tokens": 2})["changed"])
+        after = M.read(path)
+        self.assertEqual(M.flag(after["args"], "--spec-draft-n-max"), "2")
+        self.assertEqual(M.settings_of(after)["draft_max_tokens"], 2)
+        self.assertEqual(M.flag(after["args"], "--drafting"), "auto")
+        self.assertEqual(M.apply(after, {}), after)
+        self.assertEqual(M.apply(after, {"draft_max_tokens": None})["args"], cfg["args"])
+        for invalid in (0, 16, -1, 2.5, True):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "Max draft tokens"):
+                M.apply(cfg, {"draft_max_tokens": invalid})
+
     def test_qwen4_a_config_without_a_kv_flag_is_shown_as_the_engines_f16(self):
         """The engine's own default is F16 (src/qwen4moe/q4_main.cpp:258) while the setup writes --kv q8: a config that
         names no format must be shown as what it runs, and a save must not add the flag (review, 4 Dec 2026)."""

@@ -241,6 +241,7 @@ struct args {
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
     std::string          drafting    = "auto";
+    int32_t              spec_draft_n_max = 0;  // 0: the drafting strategy's default window
     float                spec_min_p  = 0.5f;   // --spec-min-p: the MTP draft's confidence floor
     bool                 spec_min_p_given = false;
     std::string          draft_ids;            // --draft-ids (else MAYA_Q4_DRAFT_IDS): what auto measures with
@@ -337,6 +338,7 @@ const char * const USAGE =
     "                           model file, lookup = the conversation's own text, on = both; auto (default): what\n"
     "                           was measured on this PC (--cal-file), measured on --draft-ids' requests when there\n"
     "                           is no record, else the backend's default (the CPU backend: off)\n"
+    "  --spec-draft-n-max N     maximum draft tokens per round, 1..15 (default: the drafting strategy's window)\n"
     "  --spec-min-p P           the MTP draft's confidence floor, 0..1 (default 0.5; GEN spec_min_p= per request)\n"
     "  --draft-ids F            requests for auto's measurement: a line of comma-separated ids each (default\n"
     "                           MAYA_Q4_DRAFT_IDS)\n"
@@ -501,6 +503,11 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--drafting needs auto, on, off, mtp, lookup or mtp+lookup";
             }
             a.drafting = v;
+        } else if (f == "--spec-draft-n-max") {
+            if (!value(v) || !to_int(v, 1, q4::SPEC_MAX - 1, n)) {
+                return "--spec-draft-n-max needs a whole number from 1 to 15";
+            }
+            a.spec_draft_n_max = (int32_t) n;
         } else if (f == "--spec-min-p") {
             char * end = nullptr;
             if (!value(v) || (a.spec_min_p = std::strtof(v.c_str(), &end), end != v.c_str() + v.size()) ||
@@ -1458,6 +1465,10 @@ int run(int argc, char ** argv) {
         }
         const q4::backend_factory make = [&](bool mtp) { return make_backend(*m, threads, ctx, mtp); };
         dc = q4::choose_drafting(rq, make, std::cerr);
+        if (a.spec_draft_n_max > 0 && (dc.mtp || dc.lookup)) {
+            dc.window = a.spec_draft_n_max + 1;  // the current token is part of the window, not a draft
+            dc.why += strf("; up to %d draft tokens per round", a.spec_draft_n_max);
+        }
         std::cerr.flush();
     }
 

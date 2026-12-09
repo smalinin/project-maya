@@ -85,6 +85,15 @@ struct backend_memory {
     uint64_t ram_used      = 0;
 };
 
+// One device's loaded model and engine buffers. All sizes are bytes; kv_ram is host memory, not part of VRAM.
+struct backend_device_memory {
+    int         dev = 0;
+    std::string pci;
+    int32_t     first_layer = 0, end_layer = 0;  // trunk layers [first, end)
+    uint64_t    total = 0, free = 0, weights = 0, pool = 0, slots = 0;
+    uint64_t    kv = 0, kv_ram = 0, act = 0, pipeline = 0, verify = 0, drafter = 0;
+};
+
 // Counters since the backend was made, for the DONE line (fields 9-10) and STAT. Read before and after a request.
 struct backend_counters {
     uint64_t expert_hits    = 0;  // expert-cache hits (0 without an expert cache)
@@ -184,6 +193,7 @@ class backend {
     virtual const backend_info & info() const = 0;
     virtual backend_memory       memory() const = 0;
     virtual backend_counters     counters() const = 0;
+    virtual std::vector<backend_device_memory> device_memory() const { return {}; }
 
     // --- sequences ----------------------------------------------------------------------------------------------
     // A new empty sequence, its id. Throws when n_seq_max sequences exist.

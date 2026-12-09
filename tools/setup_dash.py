@@ -150,6 +150,52 @@ def shape(content):
     return None
 
 
+def draft_acceptance(kept, offered) -> str:
+    """The percentage is unknown without both of the engine's counters."""
+    kept, offered = num(kept), num(offered)
+    return f"{100 * kept / offered:.1f}%" if offered and kept is not None else "–"
+
+
+def qwen4_drafting(eng: dict, live: dict, stats: dict, last: dict | None, width: int) -> list:
+    names = {"Lookup": "Prompt lookup", "MTP": "External MTP" if eng.get("drafter_name") else "Built-in MTP"}
+    modes = " + ".join(names.get(x, x) for x in eng.get("speculation") or [])
+    auto = eng.get("drafting_requested") == "auto"
+    mode = modes + (" · auto" if auto else "") if modes else "Auto selected off" if auto else "Off"
+    out = [label("Drafter", clip(mode, max(1, width - 9)))]
+    if "MTP" in (eng.get("speculation") or ()) and eng.get("drafter_name"):
+        out.append(label("MTP file", clip(eng["drafter_name"], max(1, width - 10))))
+    if not modes:
+        return out
+    state = live.get("state")
+    rounds = None
+    if state == "reading":
+        return out
+    if state == "generating":
+        if live.get("spec_off"):
+            return out + [label("Drafts", "off for this request")]
+        age = time.time() - (stats.get("time") or 0)
+        elapsed = live.get("elapsed_s")
+        # A previous request's STAT is not a measurement of this answer.
+        if age > 30 or (elapsed is not None and age > elapsed + 0.1):
+            stats = {}
+        kept, offered, rounds = (stats.get(k) for k in ("draft_acc", "draft_off", "draft_rounds"))
+    elif last:
+        if last.get("spec_off"):
+            return out + [label("Drafts", "off for last request")]
+        kept, offered = last.get("drafts_accepted"), last.get("drafts_offered")
+    else:
+        return out
+    if offered and kept is not None:
+        out.append(label("Drafts kept", f"{fmt(kept)} / {fmt(offered)} ({draft_acceptance(kept, offered)})"))
+    elif offered == 0:
+        out.append(label("Drafts", "none proposed"))
+    elif rounds is not None:
+        out.append(label("Draft rounds", f"{fmt(rounds)} in latest update"))
+    elif state == "generating":
+        out.append(label("Drafts", "waiting for live statistics"))
+    return out
+
+
 def speed(m: dict, width: int):
     """The Monitor's hero: the decode speed in big (now, else the last request's), the prefill, the last minute,
     what the model is doing, and four headline numbers."""
@@ -157,7 +203,10 @@ def speed(m: dict, width: int):
     last = (m.get("requests") or [None])[0]
     tn, state = (m.get("tiers") or {}).get("now"), live.get("state")
     gen, reading = state == "generating", state == "reading"
+    q4 = eng.get("engine_kind") == "qwen4moe"
     rate = live.get("tok_s") if gen else last and last.get("decode_tok_s")
+    if q4 and (reading or state == "unloaded"):
+        rate = None  # The previous answer's decode rate does not describe this prefill.
     prefill = live.get("prefill_tok_s_mean") if state != "idle" else last and prefill_rate(last)
     side = [Text("tok/s", f"bold {MUTED}"),
             Text("decode · " + ("writing now" if gen else "reading the prompt" if reading else
@@ -183,7 +232,9 @@ def speed(m: dict, width: int):
         badge += f" · {live['queued']} queued"
     lines.append(Text.assemble(("● ", tone), (badge, f"bold {tone}"), ("  " + what, MUTED)))
     lines.append(bar(frac, width))
-    if draft := eng.get("drafter_name"):
+    if q4 and state != "unloaded":
+        lines.extend(qwen4_drafting(eng, live, tn or {}, last, width))
+    elif not q4 and (draft := eng.get("drafter_name")):
         if draft_format := eng.get("drafter_format"):
             draft += f" · {draft_format}"
         if eng.get("engine_kind") in ("step5", "ergo") and (gpu := eng.get("drafter_gpu")) is not None:
@@ -194,15 +245,28 @@ def speed(m: dict, width: int):
         offered = (tn or {}).get("draft_off") if gen else (last or {}).get("drafts_offered")
         if offered:
             lines.append(label("Drafts kept", f"{fmt(kept)} / {fmt(offered)}"))
-    ms = ((tn or {}).get("ms_tok") if gen else None) or (1000 / rate if rate else None)
+    ms = ((tn or {}).get("ms_tok") if gen and not q4 else None) or (1000 / rate if rate else None)
     fresh = tn and tn.get("time") and time.time() - tn["time"] <= 30
-    hit = tn.get("vram_hit") if fresh else last and last.get("hit_rate")
+    if q4:
+        # Qwen4's DONE hit rate counts only file-tier experts already in the staging ring, not VRAM residency.
+        slots, total = eng.get("expert_slots"), eng.get("experts")
+        cache = label("VRAM experts", f"{fmt(slots)} / {fmt(total)}"
+                      if slots is not None and total and state != "unloaded" else "–")
+    else:
+        hit = tn.get("vram_hit") if fresh else last and last.get("hit_rate")
+        cache = label("VRAM hit", fmt(hit and 100 * hit, 1), "%")
     used = (live.get("prompt_tokens") or 0) + (live.get("generated") or 0) if state != "idle" else \
         (last.get("prompt_tokens") or 0) + (last.get("output_tokens") or 0) if last else 0
     grid = Table.grid(expand=True, padding=(0, 2))
-    grid.add_row(label("Time per token", fmt(ms, 1), "ms"), label("VRAM hit", fmt(hit and 100 * hit, 1), "%"))
-    grid.add_row(label("Context", f"{kfmt(used)} / {ctxfmt(eng.get('max_context'))}"),
-                 label("Requests", totals.get("requests")))
+    latency = label("Time per token", fmt(ms, 1), "ms")
+    context = label("Context", f"{kfmt(used)} / {ctxfmt(eng.get('max_context'))}")
+    served = label("Requests", totals.get("requests"))
+    if q4 and max(latency.cell_len, context.cell_len) + max(cache.cell_len, served.cell_len) + 2 > width:
+        for item in (latency, cache, context, served):
+            grid.add_row(item)
+    else:
+        grid.add_row(latency, cache)
+        grid.add_row(context, served)
     return Group(*lines, grid)
 
 
@@ -246,6 +310,12 @@ def ergo_tiers(m: dict, width: int):
     return Group(*parts, table, Text(clip(modes, width), MUTED))
 
 
+def qwen4_placement(eng: dict, n: dict, live: dict) -> bool:
+    return eng.get("engine_kind") == "qwen4moe" and str(eng.get("backend") or "cpu").lower() != "cpu" and \
+        n.get("vram_used") is None and n.get("ram_used") is None and int(eng.get("experts") or 0) > 0 and \
+        eng.get("expert_slots") is not None and eng.get("ram_slots") is not None and live.get("state") != "unloaded"
+
+
 def tiers(m: dict, width: int):
     """Where the experts live (the GLM engine's STAT lines): the bar, how many each tier holds, what a token takes
     from RAM and the SSD - and the Monitor's advice when the numbers call for it."""
@@ -254,18 +324,22 @@ def tiers(m: dict, width: int):
     if eng.get("engine_kind") == "ergo":
         return ergo_tiers(m, width)
     step5 = eng.get("engine_kind") == "step5"
-    if not n and not (step5 and eng.get("experts")):
+    q4 = eng.get("engine_kind") == "qwen4moe"
+    q4_cpu = q4 and str(eng.get("backend") or "cpu").lower() == "cpu"
+    slots = n or {}
+    q4_placement = qwen4_placement(eng, slots, m.get("live") or {})
+    if (not n and not (step5 and eng.get("experts")) and not q4_placement) or \
+            (q4_cpu and slots.get("vram_used") is None and slots.get("ram_used") is None):
         if eng.get("engine_kind") == "ik2":            # (maya-ik2 writes no STAT lines: nothing comes later)
             return Text("Inkling 2 Mini's engine keeps its experts in VRAM where the card holds them; it reports no "
                         "tiers.", f"italic {MUTED}")
-        if eng.get("engine_kind") == "qwen4moe" and str(eng.get("backend") or "cpu").lower() == "cpu":
+        if q4_cpu:
             return Text("Qwen4-35B-A3B's engine computes on the CPU for now: every expert is read in place from the "
                         "model file; it reports no tiers.", f"italic {MUTED}")   # (its CPU backend sends no STAT)
         return Text("The engine tells where its experts live while it writes an answer.", f"italic {MUTED}")
     ds4 = eng.get("engine_kind") == "ds4"
     n = n or {}
     hy4 = eng.get("engine_kind") == "hy4" or step5
-    q4 = eng.get("engine_kind") == "qwen4moe"
     tier = ds4 and int(eng.get("ram_experts") or 0) > 0
     if hy4:   # Hy4-Flash: the experts in VRAM (INFO vram_slots), the others in RAM for the CPU lane - none on the SSD
         vu = int(eng.get("vram_slots") or 0)
@@ -276,6 +350,11 @@ def tiers(m: dict, width: int):
         ru = int(eng.get("ram_experts") or 0) if tier else int(eng.get("cpu_experts") or 0)
         disk = max(0, int(eng.get("cpu_experts") or 0) - ru) if tier else 0
         total = max(1, vu + ru + disk)
+    elif q4_placement:
+        total = int(eng["experts"])
+        vu = max(0, min(total, int(eng["expert_slots"])))
+        ru = max(0, min(total - vu, int(eng["ram_slots"])))
+        disk = total - vu - ru
     else:
         vu, ru = n.get("vram_used") or 0, n.get("ram_used") or 0
         total = eng.get("experts") or max(1, vu + ru)
@@ -288,12 +367,15 @@ def tiers(m: dict, width: int):
     parts = ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "Mapped GGUF / CPU" if step5 else "RAM (run on the CPU)", ru, "")) if hy4 else \
         (((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "Pinned RAM", ru, ""), (WARN, "SSD only", disk, "")) if tier else
              ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM cache / SSD (in place)", ru, ""))) if ds4 else \
-        ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
-         (INFO_TEXT, "RAM", ru, f" · {fmt(n.get('ram_gb'), 1)} GB"), (WARN, "Model file (in place)", disk, "")) if q4 else \
+        ((ACCENT, "VRAM", vu, "" if q4_placement else f" · {fmt(n.get('vram_gb'), 1)} GB"),
+         (INFO_TEXT, "RAM", ru, "" if q4_placement else f" · {fmt(n.get('ram_gb'), 1)} GB"),
+         (WARN, "Model file (in place)", disk, "")) if q4 else \
         ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
          (INFO_TEXT, "Pinned RAM", ru, f" · {fmt(n.get('ram_gb'), 1)} GB"), (WARN, "SSD only", disk, ""))
     for color, what, k, extra in parts:
         legend.add_row(Text("■", color), Text(what, MUTED), Text(fmt(k), f"bold {INK}"), Text("experts" + extra, MUTED))
+    if q4_placement:
+        return Group(line, legend)
     rows = Table.grid(padding=(0, 2))
     mm3 = eng.get("engine_kind") in ("mm3", "qwen")   # (CYBER-FROST's Qwen path too: the CPU computes the others)
     step5_rows = (TIERS_HY4[0], ("promo", "Promoted", ACCENT, "/tok"))
@@ -319,6 +401,8 @@ def tiers(m: dict, width: int):
 
 def tiers_sub(m: dict) -> Text:
     n, eng = (m.get("tiers") or {}).get("now"), m.get("engine") or {}
+    if qwen4_placement(eng, n or {}, m.get("live") or {}):
+        return Text(f"placement at load · {fmt(eng['experts'])} routed experts", f"italic {FAINT}")
     if eng.get("engine_kind") == "ergo":
         active = (m.get("live") or {}).get("state") in ("reading", "generating")
         state = "this request" if active else "last request" if n or (m.get("tiers") or {}).get("prefill") else "ready"
@@ -409,18 +493,26 @@ def requests(m: dict, width: int, rows: int = 8):
         return Text("No requests yet: they show here as the dashboard's chat and the API send them.", MUTED)
     table = Table(box=None, expand=True, padding=(0, 1), header_style=f"bold {MUTED}", pad_edge=False)
     wide = width >= 90
+    q4 = (m.get("engine") or {}).get("engine_kind") == "qwen4moe"
+    metrics = ("Drafts kept", "File-cache hit") if q4 and wide else ("Drafts",) if q4 else ("VRAM hit",)
     for col in ("Time", "Status", *(("API",) if wide else ()), "Prompt", *(("Reused",) if wide else ()), "Prefill",
-                "Output", "Decode", "VRAM hit", "Duration"):
+                "Output", "Decode", *metrics, "Duration"):
         table.add_column(col, justify="left" if col in ("Time", "Status", "API") else "right", no_wrap=True)
     for r in reqs[:rows]:
         status, tone = FINISH.get(r.get("finish"), (r.get("finish") or "–", INK))
         pre = prefill_rate(r)
         hit = r.get("hit_rate")
+        hit = "–" if hit is None else f"{100 * hit:.1f}%"
+        results = [hit]
+        if q4:
+            results = ["Off" if r.get("spec_off") else draft_acceptance(r.get("drafts_accepted"), r.get("drafts_offered"))]
+            if wide:
+                results.append(hit)
         table.add_row(Text(datetime.fromtimestamp(r.get("time") or 0).strftime("%H:%M:%S"), MUTED), Text(status, tone),
                       *((Text(API.get(r.get("api"), r.get("api") or ""), MUTED),) if wide else ()),
                       fmt(r.get("prompt_tokens")), *((fmt(r.get("reused")),) if wide else ()), fmt(pre),
                       fmt(r.get("output_tokens")), Text(fmt(r.get("decode_tok_s"), 1), f"bold {INK}"),
-                      "–" if hit is None else f"{100 * hit:.1f}%", f"{fmt(r.get('duration_s'), 1)} s")
+                      *results, f"{fmt(r.get('duration_s'), 1)} s")
     out = [table]
     if t.get("requests"):
         read = (t.get("prompt_tokens") or 0) - (t.get("reused") or 0)

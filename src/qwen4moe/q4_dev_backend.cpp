@@ -564,6 +564,49 @@ class dev_backend final : public q4::backend {
         return c;
     }
 
+    std::vector<q4::backend_device_memory> device_memory() const override {
+        std::vector<q4::backend_device_memory> out(parts_.size());
+        for (const dev_part & pt : parts_) {
+            q4::backend_device_memory & row = out[(size_t) pt.dev];
+            const q4_dev_info di = ops_->info(pt.dev);  // free memory measured after weights and workspaces are loaded
+            row.dev         = pt.dev;
+            row.pci         = di.pci;
+            row.total       = di.mem_total;
+            row.free        = di.mem_free;
+            row.first_layer = pt.il0;
+            row.end_layer   = pt.il1;
+            row.kv          = pt.kv_bytes;
+            row.kv_ram      = pt.kv_ram_bytes;
+            row.pipeline    = pt.pipeline_bytes;
+            row.verify      = pt.verify_bytes;
+            row.drafter     = pt.draft_bytes;
+            row.act         = pt.alloc_bytes - row.kv - row.pipeline - row.verify - row.drafter;
+            for (int32_t il = pt.il0; il < pt.il1; ++il) {
+                const auto & tiers = plan_.host.layers[(size_t) il].expert_tier;
+                row.slots += (uint64_t) std::count(tiers.begin(), tiers.end(), q4w_tier::vram);
+            }
+        }
+        for (const q4w_tensor & t : plan_.tensors) {
+            if (t.dev < 0 || t.kind == q4w_kind::host) {
+                continue;
+            }
+            auto & row = out[(size_t) t.dev];
+            // Count the actual vector pool, resident blocks and their device pointer tables, not the planning budget.
+            const uint64_t bytes = t.kind == q4w_kind::vec ? align_up(t.bytes, 256)
+                : t.bytes + (t.slots ? sizeof(uint64_t) * (uint64_t) t.expert_ptrs.size() : 0);
+            const bool mtp_head = mtp_ && t.dptr != nullptr && t.dptr == plan_.dev.mtp_output.data &&
+                                  t.dptr != plan_.dev.output.data;
+            if (mtp_head || (t.layer >= 0 && (uint32_t) t.layer >= plan_.n_layer)) {
+                row.drafter += bytes;
+            } else if (t.experts) {
+                row.pool += bytes;
+            } else {
+                row.weights += bytes;
+            }
+        }
+        return out;
+    }
+
     int32_t seq_new() override {
         for (int32_t s = 0; s < n_s_; ++s) {
             if (!seqs_[(size_t) s].used) {
@@ -1333,6 +1376,7 @@ class dev_backend final : public q4::backend {
         float *               abl_dev = nullptr;
         std::vector<void *>   allocs;
         uint64_t              alloc_bytes = 0;
+        uint64_t              kv_bytes = 0, kv_ram_bytes = 0, pipeline_bytes = 0, verify_bytes = 0, draft_bytes = 0;
         std::vector<void *>   taps_dev;
         std::map<uint64_t, int> graphs_map;
         uint64_t              pages_ver = ~(uint64_t) 0;
@@ -2049,7 +2093,8 @@ class dev_backend final : public q4::backend {
             }
             if (kraw_at > 0) {
                 pt.kraw_slot   = align_up(kraw_at, 256);
-                pt.f.kraw      = static_cast<uint8_t *>(take(pt, pt.kraw_slot * (uint64_t) n_s_, "the indexer keys"));
+                pt.kv_bytes    = pt.kraw_slot * (uint64_t) n_s_;
+                pt.f.kraw      = static_cast<uint8_t *>(take(pt, pt.kv_bytes, "the indexer keys"));
                 pt.f.kraw_slot = pt.kraw_slot;
                 ops_->fill(pt.L, pt.f.kraw, 0, (size_t) (pt.kraw_slot * (uint64_t) n_s_));
             }
@@ -2075,6 +2120,7 @@ class dev_backend final : public q4::backend {
             pt.f.mtp       = pt.has_mtp;
             pt.f.tiers     = tiers_.get();
 
+            const uint64_t before_pipeline = pt.alloc_bytes;
             pt.rec_slots.resize((size_t) pipe_slots_, nullptr);
             for (int s = 0; s < pipe_slots_; ++s) {
                 pt.rec_slots[(size_t) s] = static_cast<uint8_t *>(take(pt, lay.bytes, "the step record"));
@@ -2088,22 +2134,28 @@ class dev_backend final : public q4::backend {
                     pt.hop_in[(size_t) s] = static_cast<float *>(take(pt, hop_b, "the inter-GPU hop buffer"));
                 }
             }
+            pt.pipeline_bytes = pt.alloc_bytes - before_pipeline;
 
             const uint64_t b_state = pt.sl.slot_bytes * (uint64_t) n_s_;
             pt.f.state             = static_cast<uint8_t *>(take(pt, b_state, "the sequences' state"));
             ops_->fill(pt.L, pt.f.state, 0, (size_t) b_state);
             if (win_cap_ >= 2) {
                 const uint64_t b_win = pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1);
+                const uint64_t before_verify = pt.alloc_bytes;
                 pt.f.win             = static_cast<uint8_t *>(take(pt, b_win, "the verify window snapshots"));
+                pt.verify_bytes      = pt.alloc_bytes - before_verify;
                 ops_->fill(pt.L, pt.f.win, 0, (size_t) b_win);
             }
             if (pt.has_attn && kv_bytes[(size_t) d] > 0) {
+                const uint64_t before_kv = pt.alloc_bytes;
+                pt.kv_ram_bytes = kv_ram[(size_t) d] ? kv_bytes[(size_t) d] : 0;
                 pt.f.pages = static_cast<uint8_t *>(kv_ram[(size_t) d]
                                                         ? tiers_->map_alloc(kv_bytes[(size_t) d])
                                                         : take(pt, kv_bytes[(size_t) d], "the KV pages"));
                 pt.f.page_tab = static_cast<int32_t *>(take(pt, b_ptab, "the KV page table"));
                 upload_pages_dev(pt, true);
                 pt.f.cell_pos = static_cast<int32_t *>(take(pt, cpos, "the sequences' cell positions"));
+                pt.kv_bytes += pt.alloc_bytes - before_kv;
                 ops_->fill(pt.L, pt.f.cell_pos, 0, (size_t) cpos);
             }
             pt.f.dev_i32 = static_cast<int32_t *>(take(pt, b_i32, "the step's expert columns"));
@@ -2117,12 +2169,14 @@ class dev_backend final : public q4::backend {
                 pt.f.buf.push_back(static_cast<float *>(take(pt, n * sizeof(float), "the step's scratch")));
             }
             if (pt.has_mtp) {
+                const uint64_t before_draft = pt.alloc_bytes;
                 draft_buf_ = static_cast<uint8_t *>(
                     take(pt, 128 + 64 * (uint64_t) Q4A_DRAFT_K * sizeof(q4a_top), "the MTP draft pick scratch"));
                 if (pt.sl.pool.size() > hp.n_layer && pt.sl.pool[hp.n_layer] != q4_none) {
                     const uint64_t pb = (uint64_t) hp.kpool * q4_kv_row_bytes(kv_type_, (int32_t) hp.indexer_head_size);
                     mtp_pool_save_    = static_cast<uint8_t *>(take(pt, pb, "the MTP pool save"));
                 }
+                pt.draft_bytes = pt.alloc_bytes - before_draft;
             }
             if (fast_mask_ != 0) {
                 fb_->reserve_fast(d, fast_scratch_floats(hp, Tc_, k0));
@@ -2142,6 +2196,7 @@ class dev_backend final : public q4::backend {
             }
             pt.allocs.clear();
             pt.alloc_bytes = 0;
+            pt.kv_bytes = pt.kv_ram_bytes = pt.pipeline_bytes = pt.verify_bytes = pt.draft_bytes = 0;
             pt.rec_slots.clear();
             pt.hop_in.clear();
             pt.f         = q4_fwd();
@@ -2170,8 +2225,9 @@ class dev_backend final : public q4::backend {
 
     void * take(dev_part & pt, uint64_t bytes, const char * what) {
         void * p = nullptr;
+        const uint64_t allocated = std::max<uint64_t>(bytes, 16);
         try {
-            p = ops_->alloc(pt.dev, (size_t) std::max<uint64_t>(bytes, 16), q4_mem::device);
+            p = ops_->alloc(pt.dev, (size_t) allocated, q4_mem::device);
         } catch (const std::exception & e) {
             throw error(std::string("GPU backend: while placing ") + what + " (" + fmt_mib(bytes) + ") on device " +
                         std::to_string(pt.dev) + ": " + e.what() +
@@ -2179,7 +2235,7 @@ class dev_backend final : public q4::backend {
                         "experts that no longer fit are kept in RAM)");
         }
         pt.allocs.push_back(p);
-        pt.alloc_bytes += bytes;
+        pt.alloc_bytes += allocated;
         return p;
     }
 

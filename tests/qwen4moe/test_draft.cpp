@@ -498,6 +498,16 @@ void test_fake_mtp() {
                        want[i].finish().c_str());
                 CHECKF(r.lp == want[i].lp, "%s: LP lines differ", tag.c_str());
                 CHECK(r.stat.size() == want[i].stat.size());
+                int64_t live_kept = 0, live_offered = 0;
+                for (const std::string & l : r.stat) {
+                    const auto f = dp_fields(l);
+                    CHECK(f.count("draft_acc") == 1 && f.count("draft_off") == 1);
+                    const int64_t acc = std::stoll(f.at("draft_acc")), off = std::stoll(f.at("draft_off"));
+                    CHECK(acc >= live_kept && off >= live_offered && acc <= off);
+                    CHECK(acc <= r.kept() && off <= r.offered());
+                    live_kept = acc;
+                    live_offered = off;
+                }
                 CHECKF(r.dp.size() == 1, "%s: %zu DP lines", tag.c_str(), r.dp.size());
                 if (r.dp.size() == 1) {
                     auto f = dp_fields(r.dp[0]);

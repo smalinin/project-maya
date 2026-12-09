@@ -70,7 +70,8 @@ CONTEXT_TESTED_DEFAULT = 262144
 # have yet, said in plain words when a client asks for it (each one's "off": QWEN4MOE_OFF)
 QWEN4MOE_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (owner, 4 Dec 2026: 8K to the native 1M)
 QWEN4MOE_KV = ("q8", "f16")                # (int8 / Q8_0 rows by default, F16 the option - owner, 4 Dec 2026)
-QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "reserve_gb", "prefill_chunk", "cpu_threads")
+QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "draft_max_tokens",
+                "reserve_gb", "prefill_chunk", "cpu_threads")
 QWEN4MOE_OFF = {"parallel": 1, "images": False}
 QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one request at a time for now",
                     "images": "Images: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine "
@@ -753,6 +754,7 @@ def settings_of(cfg: dict) -> dict:
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
         out.update(images=qwen4moe_pictures(cfg), parallel=1, kv=kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
+                   draft_max_tokens=_int(flag(args, "--spec-draft-n-max")),
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
@@ -969,6 +971,10 @@ def apply(cfg: dict, settings: dict) -> dict:
                                  else "Drafting: this GGUF has no MTP layer" if settings["draft"] == "mtp"
                                  else "Drafting: auto, MTP or none")
             args = set_flag(args, "--drafting", {"auto": "auto", "mtp": "mtp"}.get(settings["draft"], "off"))
+        if "draft_max_tokens" in settings:
+            maximum = _num(s, "draft_max_tokens", 1, 15, "Max draft tokens")
+            args = set_flag(args, "--spec-draft-n-max", maximum) if maximum is not None else \
+                drop_flag(args, "--spec-draft-n-max")
         v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
         args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
         for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
@@ -1402,6 +1408,8 @@ def describe(path: Path, running: str | None) -> dict:
         rng["max"] = min(rng["max"], max(hy4_fits + [CONTEXT_MIN, int(cur.get("context") or 0)]))
     setup = dict(inst.get("as_set_up") or cur)
     setup["env"] = shown_env(setup.get("env"))
+    if "draft_max_tokens" in cur:
+        setup.setdefault("draft_max_tokens", None)  # older setup snapshots still reset to the runtime's default
     # GLM-5.3 (744B): its name on screen beside the quant, and its cache's bytes a context token for the Context size's
     # line (the page's GLM_KV_BYTES is GLM-5.3-Flash's), with the part of it KV streaming leaves in VRAM (the
     # indexer's keys) - keys only its configs have

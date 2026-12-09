@@ -1075,12 +1075,13 @@ class Config(TempDir):
 
     def test_a_setup_again_keeps_the_users_choices(self):
         path, c1 = self.write(args(port=8099))
-        c1["args"] += ["--cpu-threads", "12"]
+        c1["args"] += ["--cpu-threads", "12", "--spec-draft-n-max", "2"]
         c1.update(api_key="k", env={"MAYA_Q4_SNAPSHOTS": "4"}, sampling={"temperature": 0.2})
         path.write_text(json.dumps(c1), encoding="utf-8")
         _, c2 = self.write(args(), ctx=65536)
         self.assertEqual((c2["port"], c2["api_key"], c2["env"]), (8099, "k", {"MAYA_Q4_SNAPSHOTS": "4"}))
         self.assertEqual(c2["args"][c2["args"].index("--cpu-threads") + 1], "12")
+        self.assertEqual(c2["args"][c2["args"].index("--spec-draft-n-max") + 1], "2")
         self.assertEqual(c2["args"][c2["args"].index("--max-context") + 1], "65536")
         self.assertEqual(c2["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20})   # (the model's own again)
         self.assertEqual(len(list(path.parent.glob(path.name + ".bak-*"))), 1)

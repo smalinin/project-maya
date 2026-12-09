@@ -61,6 +61,7 @@ struct q4_dev_info {
     uint64_t    smem_optin  = 0;  // max opt-in shared memory per work-group, bytes
     uint64_t    l2_bytes    = 0;  // L2 / LLC / MALL cache size, bytes (0 when unknown)
     q4_gpu_caps caps{};           // unified device capabilities and scaling switches
+    std::string pci;             // physical identity for matching the telemetry's per-card readings
 };
 
 // The queue a call is ordered on: each device has two, in-order (CUDA/HIP streams, SYCL in-order queues).

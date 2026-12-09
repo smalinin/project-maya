@@ -956,6 +956,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     }
     if (opt.mtp || opt.draft.lookup) {
         l += strf(" spec_min_p=%s", num(opt.draft.min_p, 3).c_str());
+        l += strf(" spec_n_max=%d", std::max(0, opt.draft.window - 1));
     }
     if (opt.logprobs_max > 0) {
         l += strf(" logprobs=%d", opt.logprobs_max);
@@ -2608,6 +2609,15 @@ int serve_session::run() {
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
         s += l + "\n";
+    }
+    for (const backend_device_memory & d : P.be.device_memory()) {
+        s += strf("VRAM dev=%d pci=%s layers=%d-%d ctx=%lld total=%llu free=%llu weights=%llu pool=%llu slots=%llu "
+                  "kv=%llu kv_ram=%llu act=%llu prompt=%llu verify=%llu drafter=%llu\n",
+                  d.dev, d.pci.empty() ? "-" : d.pci.c_str(), d.first_layer, d.end_layer, (long long) P.n_ctx,
+                  (unsigned long long) d.total, (unsigned long long) d.free, (unsigned long long) d.weights,
+                  (unsigned long long) d.pool, (unsigned long long) d.slots, (unsigned long long) d.kv,
+                  (unsigned long long) d.kv_ram, (unsigned long long) d.act, (unsigned long long) d.pipeline,
+                  (unsigned long long) d.verify, (unsigned long long) d.drafter);
     }
     s += serve_ready_line(P.be, P.opt) + "\n";
     P.emit(s);

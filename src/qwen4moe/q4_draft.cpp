@@ -602,7 +602,9 @@ bool spec_decoder::write_token(const float * row, int64_t at, int32_t tok, bool 
                      num(ms / (double) n_gen_, 3).c_str());
         if (dp_.window > 1) {  // the drafting of the interval since the last STAT
             const uint64_t r = st_.rounds_all();
-            buf_ += strf(" draft_rounds=%llu draft_ms=%s verify_ms=%s", (unsigned long long) (r - stat_rounds0_),
+            buf_ += strf(" draft_acc=%llu draft_off=%llu draft_rounds=%llu draft_ms=%s verify_ms=%s",
+                         (unsigned long long) st_.kept_all(), (unsigned long long) st_.offered_all(),
+                         (unsigned long long) (r - stat_rounds0_),
                          num(st_.draft_ms - stat_draft0_, 3).c_str(), num(st_.verify_ms - stat_verify0_, 3).c_str());
             stat_rounds0_ = r;
             stat_draft0_  = st_.draft_ms;

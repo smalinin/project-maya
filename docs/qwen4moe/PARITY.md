@@ -21,7 +21,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - hy4: 49 flags here, 48 in the plan.
 - distinct flags: 266 here, 264 in the plan.
 - docs/SETTINGS.md: 724 rows of its setting tables name a setting (ds4 207, hy4 118, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 616 of the rows name an environment variable, 95 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (616).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 219, serve/server.py 31, serve/models.py 58.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 219, serve/server.py 33, serve/models.py 58.
 
 Rows: 119 (done 32, partial 23, planned 35, open 2, n/a 27).
 
@@ -570,7 +570,7 @@ Explicit Hy4 DFly2 and the MiniMax DSpark verification policy
 
 Ergo and Step-5 generation arguments and runtime metrics
 
-- Branches: 8 in `serve/server.py:<masked>Engine._parse_stat`, `serve/server.py:<masked>Engine._request_sampling_keys`, `serve/server.py:<masked>Engine.generate`, `serve/server.py:Service.metrics`, `serve/server.py:sampling_defaults_from_config`
+- Branches: 9 in `serve/server.py:<masked>Engine._parse_stat`, `serve/server.py:<masked>Engine._request_sampling_keys`, `serve/server.py:<masked>Engine.generate`, `serve/server.py:Service.metrics`, `serve/server.py:sampling_defaults_from_config`
 
 ### logit-bias
 
@@ -832,7 +832,7 @@ The server's timing of an engine: a stalled engine, QUIT's wait, WRAP's, fair sl
 
 serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, child_env's measured files
 
-- Branches: 12 in `serve/server.py:<masked>Engine.__init__`, `serve/server.py:<masked>Engine.set_context`, `serve/server.py:Service._save_context`, `serve/server.py:_hy4_hot_stem`, `serve/server.py:child_env`
+- Branches: 13 in `serve/server.py:<masked>Engine.__init__`, `serve/server.py:<masked>Engine.set_context`, `serve/server.py:Service._save_context`, `serve/server.py:_hy4_hot_stem`, `serve/server.py:child_env`
 
 ### server-own
 
@@ -2662,12 +2662,14 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `_hy4_hot_stem` | `pack.name == "maya-hy4" [program]` | hy4 | server-family |
 | `serve/server.py` | `<masked>Engine.__init__` | `Path(str(exe)).stem.lower() in ("maya-hy4", "maya-hy4-full") [program]` | hy4 | server-family |
 | `serve/server.py` | `<masked>Engine.__init__` | `self.info.get("engine_kind") == "ik2" [engine_kind]` | ik2 | server-family |
+| `serve/server.py` | `<masked>Engine.__init__` | `self.info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-family |
 | `serve/server.py` | `<masked>Engine.__init__` | `self.info.get("engine_kind") == "step5" [engine_kind]` | - | server-family |
 | `serve/server.py` | `<masked>Engine.__init__` | `self.info.get("engine_kind") == "ergo" [engine_kind]` | - | server-family |
 | `serve/server.py` | `<masked>Engine.set_context` | `"--ctx" in args[:-1] and Path(str(exe)).name.startswith("maya-ling") [program]` | ling | server-family |
 | `serve/server.py` | `<masked>Engine._parse_stat` | `getattr(self, "info", {}).get("engine_kind") == "ergo" [engine_kind]` | - | local-runtime-server-metrics |
 | `serve/server.py` | `<masked>Engine._request_sampling_keys` | `getattr(self, "info", {}).get("engine_kind") in ("step5","ergo") [engine_kind]` | - | local-runtime-server-metrics |
-| `serve/server.py` | `<masked>Engine.generate` | `getattr(self, "info", {}).get("engine_kind") == "ergo" [engine_kind]` | - | local-runtime-server-metrics |
+| `serve/server.py` | `<masked>Engine.generate` | `kind in ("ergo", "qwen4moe") [family]` | qwen4moe | local-runtime-server-metrics |
+| `serve/server.py` | `<masked>Engine.generate` | `kind == "ergo" [family]` | - | local-runtime-server-metrics |
 | `serve/server.py` | `<masked>Engine.generate` | `len(f) > 6 and getattr(self, "info", {}).get("engine_kind") == "ergo" [engine_kind]` | - | local-runtime-server-metrics |
 | `serve/server.py` | `vision_plan` | `models.family(cfg) != "ik2" [family]` | ik2 | vision |
 | `serve/server.py` | `engine_args` | `len(gl) > 1 and models.family(cfg) == "qwen4moe" and cfg.get("backend") not in ("metal", "intel") [family]` | qwen4moe | layer-split |
@@ -2753,8 +2755,8 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 
 What `src/qwen4moe` has now, found with the same patterns (a `done` row's names are looked up the same way).
 
-- Flags (77): `--ablate`, `--ablate-default`, `--ablate-layer`, `--ablate-scale`, `--backend`, `--backends`, `--bench-lane`, `--cal-file`, `--check-file`, `--chunks`, `--control-vector`, `--control-vector-layer-range`, `--control-vector-scaled`, `--cpu-threads`, `--ctx`, `--cvec-dir`, `--cvec-mode`, `--dflash`, `--draft-ids`, `--drafting`, `--dump-image`, `--dump-logits`, `--encode-image`, `--eos`, `--expert-cache`, `--gguf`, `--gpus`, `--greedy`, `--headers-only`, `--help`, `--ids`, `--ignore-cal`, `--info`, `--kld`, `--kld-save`, `--kld-topk`, `--kv`, `--kv-resident`, `--kv-streaming`, `--layer-split`, `--licence`, `--license`, `--manifest`, `--max-context`, `--min-p`, `--mmproj`, `--model`, `--mtp`, `--n-predict`, `--no-stop`, `--parallel`, `--parts`, `--parts-check`, `--ple`, `--ppl`, `--prefill`, `--prefill-chunk`, `--print-text`, `--profile`, `--prompt-cache`, `--prompt-ids`, `--recalibrate`, `--repeatable`, `--reserve-gb`, `--sampler-test`, `--seed`, `--serve`, `--shard`, `--size`, `--spec-min-p`, `--temperature`, `--template`, `--tokens`, `--top-k`, `--top-p`, `--version`, `--vram-reserve-mib`
-- INFO / STAT keys (38): `ablate`, `ablate_default`, `arch`, `backend`, `context`, `cpu_threads`, `cvec`, `draft_ms`, `draft_rounds`, `engine`, `engine_kind`, `eos`, `expert_slots`, `experts`, `image_end`, `image_start`, `image_token`, `kv`, `kv_cap`, `logit_bias`, `logprobs`, `lookup`, `ms_tok`, `mtp`, `path`, `ram_slots`, `spec`, `spec_min_p`, `starts`, `think_soft`, `tok_s`, `verify_ms`, `vision`, `vision_max_pixels`, `vision_merge`, `vision_min_pixels`, `vision_patch`, `watchdog_s`
+- Flags (78): `--ablate`, `--ablate-default`, `--ablate-layer`, `--ablate-scale`, `--backend`, `--backends`, `--bench-lane`, `--cal-file`, `--check-file`, `--chunks`, `--control-vector`, `--control-vector-layer-range`, `--control-vector-scaled`, `--cpu-threads`, `--ctx`, `--cvec-dir`, `--cvec-mode`, `--dflash`, `--draft-ids`, `--drafting`, `--dump-image`, `--dump-logits`, `--encode-image`, `--eos`, `--expert-cache`, `--gguf`, `--gpus`, `--greedy`, `--headers-only`, `--help`, `--ids`, `--ignore-cal`, `--info`, `--kld`, `--kld-save`, `--kld-topk`, `--kv`, `--kv-resident`, `--kv-streaming`, `--layer-split`, `--licence`, `--license`, `--manifest`, `--max-context`, `--min-p`, `--mmproj`, `--model`, `--mtp`, `--n-predict`, `--no-stop`, `--parallel`, `--parts`, `--parts-check`, `--ple`, `--ppl`, `--prefill`, `--prefill-chunk`, `--print-text`, `--profile`, `--prompt-cache`, `--prompt-ids`, `--recalibrate`, `--repeatable`, `--reserve-gb`, `--sampler-test`, `--seed`, `--serve`, `--shard`, `--size`, `--spec-draft-n-max`, `--spec-min-p`, `--temperature`, `--template`, `--tokens`, `--top-k`, `--top-p`, `--version`, `--vram-reserve-mib`
+- INFO / STAT keys (41): `ablate`, `ablate_default`, `arch`, `backend`, `context`, `cpu_threads`, `cvec`, `draft_acc`, `draft_ms`, `draft_off`, `draft_rounds`, `engine`, `engine_kind`, `eos`, `expert_slots`, `experts`, `image_end`, `image_start`, `image_token`, `kv`, `kv_cap`, `logit_bias`, `logprobs`, `lookup`, `ms_tok`, `mtp`, `path`, `ram_slots`, `spec`, `spec_min_p`, `spec_n_max`, `starts`, `think_soft`, `tok_s`, `verify_ms`, `vision`, `vision_max_pixels`, `vision_merge`, `vision_min_pixels`, `vision_patch`, `watchdog_s`
 - GEN keys (37): `ablate`, `backend`, `cold`, `cvec`, `engine`, `host`, `logit_bias`, `logprobs`, `lookup_trust`, `marks`, `min_p`, `model`, `penalty_freq`, `penalty_last_n`, `penalty_present`, `penalty_repeat`, `seed`, `shared`, `spec`, `spec_cum`, `spec_min_p`, `spec_mtp`, `spec_n_min`, `starts`, `stop_ids`, `suffix_draft`, `tail`, `temperature`, `think_budget`, `think_dig`, `think_end`, `think_end_also`, `think_soft`, `think_stop`, `think_weak`, `top_k`, `top_p`
 
 ## 6. Plan section 3A against the rows

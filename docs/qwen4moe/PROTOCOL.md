@@ -508,8 +508,9 @@ serve/fake_dspark_engine.py).
 qwen4moe writes it when the request drafts (a source on at the start and left on by the request, `spec` above 1),
 also after a STOP / PAUSE, never after an ERR. `pos=` counts from 1 (the first draft of a round) and is left out when
 nothing was offered; `kept` / `offered` equal the DONE's fields 6-7. With drafting on, a STAT line also carries
-`draft_rounds=<n> draft_ms=<f> verify_ms=<f>`: the rounds with drafts, the time in the draft sources and the time in
-the backend's appends since the last STAT.
+`draft_acc=<n> draft_off=<n>` for the request's cumulative accepted and offered drafts, and
+`draft_rounds=<n> draft_ms=<f> verify_ms=<f>` for the rounds with drafts and time in drafting and verification since
+the last STAT.
 
 ### 4.8 DONE
 
@@ -816,7 +817,11 @@ the turn token itself.
     template, so another model or tokenizer writes its own file), once, and for `auto` alone - a config that names
     no mode starts in the engine's own default, auto, and gets them too.
   - `--spec-min-p <p>` sets the MTP draft's confidence floor (default 0.5).
-- INFO: `spec=<choice>`, `mtp=0|1`, `lookup=0|1`, and `spec_min_p=` with a source on; the generic `mtp=` and
+  - `--spec-draft-n-max <n>` sets the default maximum drafts per round (1–15): the verify window is `n+1` because
+    it also contains the current token. The Models page exposes this for explicit MTP mode (empty: up to 3 drafts).
+    The flag changes the chosen strategy's serving window, not the strategy selected by auto calibration. A request
+    can still override its own window with `spec`.
+- INFO: `spec=<choice>`, `mtp=0|1`, `lookup=0|1`, and `spec_min_p=` and `spec_n_max=` with a source on; the generic `mtp=` and
   `lookup=` drive the Monitor's Speculation without a server change (server.py:3031-3057).
 - Request keys (3.2): `spec=<1..16>` the inputs one round checks (1: no drafts; default 8); `spec_n_min=<0..15>` drafts
   offered whatever their confidence; `spec_min_p=<0..1>` the floor of one MTP draft; `spec_cum=<0..1>` the floor of the
@@ -872,15 +877,20 @@ the turn token itself.
   MEASURED_LINE, MEASURING_LINE (tools/maya_bench.py:122-125), `VRAM dev=(\d+) ` and GLM's layout lines
   (tools/maya_bench.py:556-614).
 
-### 9.3 GPU path (later)
+### 9.3 GPU path
 
 - `<CUDA|HIP><n> VRAM before the expert pool: ... state/KV (<ctx> ctx) <GB>` - regex
   `\b((?:CUDA|HIP)\d+) VRAM before the expert pool:.*?state/KV \((\d+) ctx\) ([\d.]+)` over the log since this start
   (at most 8 MiB): INFO `kv_ctx` (the largest ctx) and `kv_gb` (the sum) (server.py:1245-1260; the KV per token on
   the Settings page, settings.js:521).
-- stdout `VRAM dev=<n> pci=<bus id> total=<B> free=<B> weights=<B> kv=<B> ... layers=<a>-<b>`: the byte counts of
-  serve/gpu_map.py:11-12 (`total free weights kv kv_ram act drafter window pool tail borrow vision vision_own prompt
-  tp helper`), `dev` required; a later VRAM line for the same `dev` replaces it (server.py:1323-1328).
+- Before READY, the GPU backend emits one stdout line per device, with `VRAM dev=<n> pci=<bus id|->
+  layers=<a>-<b> ctx=<tokens> total=<B> free=<B> weights=<B> pool=<B> slots=<n> kv=<B> kv_ram=<B> act=<B>
+  prompt=<B> verify=<B> drafter=<B>`. The trunk layer range is half-open. The server matches the PCI address to
+  telemetry when available. `slots` counts resident trunk experts. The byte counts separate dense weights,
+  the expert pool, device KV pages and index buffers, recurrent state and scratch (`act`), step/pipeline buffers
+  (`prompt`), verify snapshots and MTP weights plus private scratch. MTP's KV is included in KV, not in `drafter`.
+  `kv_ram` is pinned host KV and is excluded from the VRAM bar. Prompt lookup runs on the CPU and has no GPU
+  drafter bytes, even when the GPUs hold verification buffers. The CPU backend does not emit VRAM lines.
 
 ### 9.4 qwen4moe's own lines
 

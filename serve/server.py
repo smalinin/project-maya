@@ -1285,7 +1285,8 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--draft", "--dspark")}
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--draft", "--dspark", "--mtp",
+                                                               "--drafting")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
@@ -1349,6 +1350,11 @@ class StrataEngine:
             draft = paths.get("--draft") if loaded else None
             self.info["drafter_name"] = Path(draft).name if draft else None
             self.info["drafter_format"] = fmt if draft else None
+        if self.info.get("engine_kind") == "qwen4moe":
+            self.info["drafting_requested"] = paths.get("--drafting", "auto")
+            # INFO reports the mode selected at load. Mention the external head only when MTP is active.
+            if self.info.get("mtp") == 1 and (head := paths.get("--mtp")) and not head.startswith("--"):
+                self.info["drafter_name"] = Path(head).name
         if self.info.get("engine_kind") == "step5":
             self.info["vram_slots"] = sum(row.get("slots", 0) for row in self.vram)
             self.info["cpu_experts"] = sum(row.get("experts_cpu", 0) for row in self.vram)
@@ -1942,8 +1948,11 @@ class StrataEngine:
         self.__dict__.setdefault("_paused", set()).discard(None)
         self.progress = None
         self.prefill_tok_s_mean = None
-        if getattr(self, "info", {}).get("engine_kind") == "ergo":
-            self.ergo_prefill = self.stat = None    # do not show the previous answer's counters as live
+        kind = getattr(self, "info", {}).get("engine_kind")
+        if kind in ("ergo", "qwen4moe"):
+            self.stat = None                         # do not show the previous answer's counters as live
+        if kind == "ergo":
+            self.ergo_prefill = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         keys = self._request_sampling_keys(sampling)
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
@@ -4425,7 +4434,7 @@ class Service:
             if engine.get("engine_kind") == "ergo":
                 engine["dspark"] = 0
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
-        engine["speculation"] = speculation_modes(engine, lookup=self.lookup)
+        engine["speculation"] = [] if self.unloaded else speculation_modes(engine, lookup=self.lookup)
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}

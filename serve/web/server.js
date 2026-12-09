@@ -77,25 +77,31 @@ export function speculationView(m, now = Date.now() / 1000) {
   const modes = Array.isArray(eng.speculation) ? eng.speculation : null;
   if (modes == null) return {state: "none", name: null, text: ""};                  // (a server that does not say)
   const running = live.state === "generating";
-  const reqOff = running ? !!live.spec_off : !!(last && last.spec_off);
+  const q4Prefill = eng.engine_kind === "qwen4moe" && live.state === "reading";
+  const reqOff = running ? !!live.spec_off : !q4Prefill && !!(last && last.spec_off);
   const off = modes.length === 0 || (running && !!live.spec_off);
   if (off) return {state: "off", name: "off", text: "off", pct: null};
   // the figures: this answer's while it is written (a reading from before it began is the last answer's: not this one's),
   // else the last answer's
-  let acc = null, offered = null, pct = null;
+  let acc = null, offered = null, pct = null, rounds = null;
   const since = running && live.elapsed_s != null ? now - live.elapsed_s - 1 : null;
   if (running) {
     if (tn && tn.time && (since == null || tn.time >= since) && now - tn.time <= 30) {
+      rounds = tn.draft_rounds;
       if (tn.draft_off != null) { offered = +tn.draft_off; acc = +tn.draft_acc || 0; }
       else if (tn.drafts != null) pct = 100 * tn.drafts;                              // (an engine that gives the share only)
     }
-  } else if (last && !reqOff && last.drafts_offered != null) {
+  } else if (!q4Prefill && last && !reqOff && last.drafts_offered != null) {
     offered = +last.drafts_offered; acc = +last.drafts_accepted || 0;
   }
   const name = modes.join(" + ");
   if (reqOff && !running) return {state: "off", name, text: "off", pct: null};      // (the last answer asked for no drafting)
   if (offered != null && offered > 0) pct = 100 * acc / offered;
-  if (pct == null) return {state: "waiting", name, text: "\u2014", pct: null};
+  if (pct == null) {
+    const detail = offered === 0 ? "No drafts proposed" : rounds === 0 ? "No draft rounds in the latest update"
+      : rounds > 0 ? `${fmt(rounds)} draft rounds in the latest update` : null;
+    return {state: "waiting", name, text: "\u2014", pct: null, ...(detail && {detail})};
+  }
   const text = offered != null && offered > 0 ? `${fmt(pct, 0)}% (${fmt(acc)} of ${fmt(offered)})` : `${fmt(pct, 0)}%`;
   return {state: "kept", name, text, pct, accepted: acc, offered,
           short: `${fmt(pct, 0)}%`, detail: offered != null && offered > 0 ? `${fmt(acc)} of ${fmt(offered)} drafted` : ""};
@@ -107,6 +113,11 @@ export function tierShares(n, eng = {}) {
   if (["hy4", "step5"].includes(eng.engine_kind)) {   // Resident experts and the CPU lane’s mapped weights
     const total = Math.max(1, +eng.experts || 0), vu = Math.min(total, +eng.vram_slots || 0);
     return {vu, ru: total - vu, total, disk: 0, vramGb: null, ramGb: null, diskGb: null};
+  }
+  if (qwen4moePlacement(eng, n)) {
+    const total = +eng.experts, vu = Math.min(total, +eng.expert_slots);
+    const ru = Math.min(total - vu, +eng.ram_slots);
+    return {vu, ru, total, disk: total - vu - ru, vramGb: null, ramGb: null, diskGb: null};
   }
   const ds4 = eng.engine_kind === "ds4";
   const vu = n.vram_used || 0, ru = n.ram_used || 0;
@@ -145,6 +156,10 @@ export const QWEN4MOE_KV_BYTES = {cpu: 47376, f16: 26048, q8: 15488};  // cpu: q
 // maya-qwen4moe computing on the CPU: its INFO's backend= (q4_serve.cpp: the backend's own name; a build from before
 // that key, or one that says nothing, reads as the CPU)
 export const qwen4moeOnCpu = (eng) => !!eng && eng.engine_kind === "qwen4moe" && String(eng.backend || "cpu").toLowerCase() === "cpu";
+// Older Qwen4 GPU builds report startup placement in INFO but do not put tier counts in STAT.
+export const qwen4moePlacement = (eng, n) => eng?.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng) &&
+  n?.vram_used == null && n?.ram_used == null && +eng.experts > 0 && eng.expert_slots != null && eng.ram_slots != null &&
+  +eng.expert_slots >= 0 && +eng.ram_slots >= 0;
 export const CTX_STOPS = [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];
 export async function loadCtxInfo() {
   try {
