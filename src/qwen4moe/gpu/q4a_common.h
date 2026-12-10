@@ -34,6 +34,7 @@ struct q4a_state {           // one layer's part of the per-sequence block (3.7)
     uint64_t  slot_bytes = 0;
     uint64_t  off        = 0;        // this layer's part in a slot: GDN conv window then state, PLE history,
     uint8_t * win        = nullptr;  // optional verify-window snapshots [T-1][slot_bytes] (nullptr outside window)
+    uint64_t  win_mask   = 0;        // optional short prompt: only the requested token rows, in increasing order
 };                                   // QSA unfinished pool, last_h (offsets from q4_plan_state)
 
 struct q4a_kv {              // one attention layer's view of the KV pages (3.6)
@@ -106,6 +107,20 @@ Q4A_HD uint8_t * q4a_state_at(const q4a_state & st, int32_t slot) {
 
 Q4A_HD uint8_t * q4a_state_win_at(const q4a_state & st, int32_t snap) {
     return st.win + (uint64_t) snap * st.slot_bytes + st.off;
+}
+
+// For verify (mask=0) every intermediate token owns a slot. Short prompt masks pack only selected rows.
+Q4A_HD int32_t q4a_state_win_index(const q4a_state & st, int32_t t) {
+    if (st.win == nullptr) return -1;
+    if (st.win_mask == 0) return t;
+    if (t < 0 || t >= 64) return -1;
+    const uint64_t bit = (uint64_t) 1 << t;
+    if ((st.win_mask & bit) == 0) return -1;
+    uint64_t prior = st.win_mask & (bit - 1);
+    prior -= (prior >> 1) & UINT64_C(0x5555555555555555);
+    prior = (prior & UINT64_C(0x3333333333333333)) + ((prior >> 2) & UINT64_C(0x3333333333333333));
+    prior = (prior + (prior >> 4)) & UINT64_C(0x0f0f0f0f0f0f0f0f);
+    return (int32_t) ((prior * UINT64_C(0x0101010101010101)) >> 56);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

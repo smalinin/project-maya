@@ -134,6 +134,7 @@ struct q4_fwd {
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
     uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
+    uint64_t        prompt_win_mask = 0;  // for one eager short prompt step, reuse only selected window slots
     uint8_t *       pages = nullptr;
     const int32_t * page_tab = nullptr;   // [n_slots][max_pages]
     int32_t *       dev_i32 = nullptr;    // [q4_dev_forward_ints]: the chosen experts [T_cap][k0], the picked

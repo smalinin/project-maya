@@ -268,8 +268,9 @@ struct runner {
         s.base       = f.state;
         s.slot_bytes = f.sl->slot_bytes;
         s.off        = off;
-        if (save_win && f.win != nullptr && (st.flags & q4_step_window) != 0 && T > 1) {
-            s.win = f.win;
+        if (save_win && f.win != nullptr && ((st.flags & q4_step_window) != 0 || f.prompt_win_mask != 0) && T > 1) {
+            s.win      = f.win;
+            s.win_mask = f.prompt_win_mask;
         }
         return s;
     }
@@ -843,10 +844,13 @@ struct runner {
         }
         if (last_h != nullptr) {
             f.ops->copy(f.L, last_h, B(B_RES) + (T - 1) * d.D, (size_t) d.D * sizeof(float));
-            if (f.win != nullptr && (st.flags & q4_step_window) != 0 && T > 1) {
+            if (f.win != nullptr && ((st.flags & q4_step_window) != 0 || f.prompt_win_mask != 0) && T > 1) {
+                const q4a_state sw = state_at(f.sl->last_h, true);
                 for (int64_t t = 0; t + 1 < T; ++t) {
-                    f.ops->copy(f.L, f.win + (uint64_t) t * f.sl->slot_bytes + f.sl->last_h,
-                                B(B_RES) + t * d.D, (size_t) d.D * sizeof(float));
+                    const int32_t snap = q4a_state_win_index(sw, (int32_t) t);
+                    if (snap >= 0) {
+                        f.ops->copy(f.L, q4a_state_win_at(sw, snap), B(B_RES) + t * d.D, (size_t) d.D * sizeof(float));
+                    }
                 }
             }
         }

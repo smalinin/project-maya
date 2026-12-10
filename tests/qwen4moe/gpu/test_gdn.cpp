@@ -448,6 +448,49 @@ void bits_case(tally & tl, const char * tag, const q4c_gdn_dims & d, int T, bool
     tl.B(k + " out y", dv.get_y(T), y);
 }
 
+Q4T_CASE(gdn_sparse_checkpoints) {
+    constexpr int T = 33;
+    const q4c_gdn_dims d{2, 4, 16, 4, 1e-6f};
+    q4t::rng r(137);
+    const auto h = random_layer(r, d, T);
+    gdn_dev dv(d, T, 1, true, true, false);
+    dv.put_weights(h.conv_w, h.dt, h.aa, h.norm_w);
+    dv.put_inputs(T, h.qkv, h.z, h.b, h.al);
+    dv.set_step(T, 0);
+    const auto conv0 = q4t::normal_vec(r, dv.conv_floats());
+    const auto ssm0 = q4t::normal_vec(r, dv.ssm_floats());
+    auto run = [&] {
+        gdn_dev::put(dv.conv_state(0), conv0);
+        gdn_dev::put(dv.ssm(0), ssm0);
+        launch(kn::conv, dv.a);
+        launch(kn::prep, dv.a);
+        launch(kn::scan, dv.a);
+    };
+    const int chosen[] = {0, 17, 31};
+    q4t::dev_buf<uint8_t> full(dv.slot_bytes * (T - 1)), packed(dv.slot_bytes * 3);
+    dv.a.st.win = full.p;
+    run();
+    const auto final_conv = gdn_dev::get(dv.conv_state(0), dv.conv_floats());
+    const auto final_ssm = gdn_dev::get(dv.ssm(0), dv.ssm_floats());
+    const auto final_out = gdn_dev::get(dv.a.o, (size_t) T * d.vd());
+    const auto reference = dv.a;
+    dv.a.st.win = packed.p;
+    for (int t : chosen) dv.a.st.win_mask |= (uint64_t) 1 << t;
+    run();
+    tally tl;
+    tl.B("packed: final conv", gdn_dev::get(dv.conv_state(0), dv.conv_floats()), final_conv);
+    tl.B("packed: final ssm", gdn_dev::get(dv.ssm(0), dv.ssm_floats()), final_ssm);
+    tl.B("packed: final output", gdn_dev::get(dv.a.o, (size_t) T * d.vd()), final_out);
+    for (int i = 0; i < 3; ++i) {
+        const auto suffix = " after row " + std::to_string(chosen[i]);
+        tl.B("packed conv" + suffix, gdn_dev::get(q4a_gdn_conv_win(dv.a, i), dv.conv_floats()),
+             gdn_dev::get(q4a_gdn_conv_win(reference, chosen[i]), dv.conv_floats()));
+        tl.B("packed ssm" + suffix, gdn_dev::get(q4a_gdn_ssm_win(dv.a, i), dv.ssm_floats()),
+             gdn_dev::get(q4a_gdn_ssm_win(reference, chosen[i]), dv.ssm_floats()));
+    }
+    tl.flush();
+}
+
 Q4T_CASE(gdn_bits) {
     tally tl;
     struct sh {

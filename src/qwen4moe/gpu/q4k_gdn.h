@@ -144,8 +144,9 @@ Q4_DEV void q4k_gdn_conv(const q4_item & it, unsigned char * lds, const q4a_gdn 
         for (int i = 0; i + 1 < Q4K_GDN_DC_MAX; ++i) {
             win[i] = win[i + 1];
         }
-        if (a.st.win != nullptr && k1 > 0 && t + 1 < T) {
-            float * sw = q4a_gdn_conv_win(a, t) + (size_t) c * (size_t) k1;
+        const int32_t snap = q4a_state_win_index(a.st, t);
+        if (snap >= 0 && k1 > 0 && t + 1 < T) {
+            float * sw = q4a_gdn_conv_win(a, snap) + (size_t) c * (size_t) k1;
             Q4_UNROLL
             for (int j = 0; j < Q4K_GDN_DC_MAX; ++j) {
                 if (j < k1) {
@@ -339,8 +340,9 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
                 m[e] = m[e] + kv[e] * delta;
                 acc  = q4x_fma(m[e], qq[e], acc);
             }
-            if (a.st.win != nullptr && t0 + b + 1 < T) {
-                float * Mw = q4a_gdn_ssm_win(a, t0 + b) + (size_t) row * S + (size_t) l * R;
+            const int32_t snap = q4a_state_win_index(a.st, t0 + b);
+            if (snap >= 0 && t0 + b + 1 < T) {
+                float * Mw = q4a_gdn_ssm_win(a, snap) + (size_t) row * S + (size_t) l * R;
                 Q4_UNROLL
                 for (int e = 0; e < R; ++e) {
                     Mw[e] = m[e];

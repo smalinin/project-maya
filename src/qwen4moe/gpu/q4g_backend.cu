@@ -27,6 +27,7 @@
 #include "q4k_attn.h"
 #include "q4k_attn_fast.h"
 #include "q4k_attn_pf.h"
+#include "q4k_bf16_gdn.h"
 #include "q4k_bf16_head.h"
 #include "q4k_elem.h"
 #include "q4k_fb.h"
@@ -287,6 +288,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_gemv_check();
             q4g_gemv_fast_check();
 #if defined(Q4_GPU_CUDA)
+            q4g_bf16_gdn_check();
             q4g_bf16_head_check();
 #endif
             q4g_gemv_multi_check();
@@ -634,6 +636,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                           q4g_gemv_q8_supported(a.w.type);
         const bool xfast = !canonical && gdnx_ && any_fast_.load(std::memory_order_relaxed) && !gfast && !fast && tls().fast_cls == q4fast_gdn &&
                            a.cols == nullptr && a.w.n_in % 32 == 0 && q4g_gemv_exact_supported(a.w.type);
+#if defined(Q4_GPU_CUDA)
+        if (xfast && bf16_gdn_ && gpu_caps(l.dev).cc >= 80 && q4g_bf16_gdn_supported(a)) {
+            const auto plan = q4f_plan_of(a, q4_gemv_tc(a.T), 0, 0, 0, gpu_caps(l.dev).scale_n_cu());
+            if (plan.nck == 8 && plan.G == (a.w.n_in == 2048 ? 1 : 2)) {
+                q4g_bf16_gdn(s, a);
+                return;
+            }
+        }
+#endif
         pf_span    pf(*this, l, PF_GEMV, a.T > 8);
         q4a_mm     c     = a;
         if (gfast && q4f_quantised(a.w.type)) {  // the activation codes once for every column (q4k_quantf)
@@ -1418,6 +1429,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }();
 #endif
 #if defined(Q4_GPU_CUDA)
+    bool bf16_gdn_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_BF16_GDN");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
     bool bf16_head_ = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_BF16_HEAD");
         return e == nullptr || std::atoi(e) != 0;

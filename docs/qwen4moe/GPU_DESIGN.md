@@ -492,9 +492,15 @@ One fixed block per sequence (the uncuttable part of `q4_backend.h`), FP32: per 
 `[cd][dc − 1]` and the state `[Hv][S][S]` (row j is value dim j, column i key dim i, as `q4_ref.cpp:1111`); the PLE
 conv history `[D][ple_hist]`; per QSA layer the raw keys of the unfinished pool `[kp][idim]` in the KV type (3.6:
 rounded when written, as llama.cpp's cache holds them); `last_h [D]`; with MTP the MTP layer's own share. A restore
-point is a copy of that block (66.2 MB for A35; 44,544 B for q4tiny-full with F16 KV, `test_dev_step`) in a
-slot of a restore-point pool; `rp_take` and `seq_restore` are device-to-device copies on the compute queue, so they
-are ordered with the steps without a host wait.
+point is a copy of that block (66.2 MB for A35; 44,544 B for q4tiny-full with F16 KV, `test_dev_step`). Decode's
+verify window uses device scratch. Conversation restore points are held in host memory (`rp_take` copies out,
+`seq_restore` copies back).
+
+Optional `MAYA_Q4_GPU_SHORT_CHECKPOINTS=1` packs intermediate checkpoints of a 9–64 token BF16 text append into
+the existing verify scratch without splitting the prompt step. Only the requested GDN/PLE and last-hidden rows
+are saved. QSA recovers its unfinished pool from retained raw keys on restore. This uses the recurrent scan and
+changes prompt batching, so the results need not be bit-identical to the split prefill. Explicit small chunks,
+vision positions, `--repeatable`, and longer appends keep the split path.
 
 ### 3.8 Queues and the per-step protocol
 
@@ -967,6 +973,11 @@ entries per token, one per slot.
 
 `gdn_layer`, `q4_ref.cpp:985`. Projections: `mm(qkvz)` → `qkv [T][cd]`, `z [T][vd]` (`:991-1002`); `mm(ssm_beta_alpha)`
 → `[beta | alpha]` (`:1007-1020`).
+
+For the contiguous BF16 2,048 × 12,288 and 4,096 × 2,048 GDN projections at T = 1–3, CUDA can stream aligned
+weights and reuse them across columns. The dispatcher checks the generic exact GEMV's plan and preserves its four
+FP32 accumulation chains and fold. `MAYA_Q4_GPU_BF16_GDN=0` restores the generic path. The CUDA-only
+`q4_real_bf16_gdn.cu` checks bitwise projection outputs and times both full sizes.
 
 - `q4k_gdn_conv<NT = 256>`: thread per channel c, grid `(⌈cd/256⌉)`: window `[state (dc − 1) | qkv of the step]`,
   `sum = Σ_{i<dc} win[t + i]·w[c][i]` (i ascending, mul then add), `silu`, and the last dc − 1 inputs back to the

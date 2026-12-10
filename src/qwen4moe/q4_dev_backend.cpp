@@ -879,11 +879,27 @@ class dev_backend final : public q4::backend {
             cap = std::min<int64_t>(cap, out_cap_);
             rows.resize((size_t) (in.n * V));
         }
+        // A short BF16 text prompt can take all of its internal checkpoints in one forward. Reuse the verify
+        // window's scratch, but don't set the verify flag (the prompt uses prompt projections and QSA scheduling).
+        // The classic split path still handles longer prompts, explicit small chunks, pictures and steer capture.
+        uint64_t prompt_win = 0;
+        if (prompt_win_ && !opt_.repeatable && !opt.verify_window && in.tokens != nullptr && in.pos == nullptr &&
+            opt.logits == q4::logits_mode::last && in.n >= 9 && in.n <= 64 && in.n <= cap && win_cap_ >= 2 &&
+            !opt.snap_at.empty() && opt.snap_at.size() < (size_t) win_cap_ && opt.snap_at.back() < len0 + in.n &&
+            plan_.dev.output.type == q4::T_BF16 && !parts_[0].f.host_sel && tap_ids_.empty() &&
+            !(ablate_on && q4::ablate_capture_on()) &&
+            std::all_of(parts_.begin(), parts_.end(), [](const dev_part & pt) {
+                return pt.di.backend == "cuda" && pt.di.caps.cc >= 80 && pt.f.win != nullptr;
+            })) {
+            for (int64_t pos : opt.snap_at) {
+                prompt_win |= (uint64_t) 1 << (pos - len0 - 1);
+            }
+        }
 
         // Decide whether to use multi-GPU pipelined micro-batching for this append.
         const bool any_host_sel = parts_[0].f.host_sel;
         const bool can_pipe = n_dev_ > 1 && pipe_mb_env_ != 0 && pipe_slots_ >= 2 && hop_cap_ > 0 && !all &&
-                              !opt.verify_window && !any_host_sel && !(ablate_on && q4::ablate_capture_on()) &&
+                              !opt.verify_window && prompt_win == 0 && !any_host_sel && !(ablate_on && q4::ablate_capture_on()) &&
                               tap_ids_.empty();
         int64_t pipe_mb = 0;
         if (can_pipe) {
@@ -909,7 +925,7 @@ class dev_backend final : public q4::backend {
         try {
             int64_t done = 0;
             while (done < in.n) {
-                const int64_t seg_end = snap_i < opt.snap_at.size() ? (opt.snap_at[snap_i] - len0) : in.n;
+                const int64_t seg_end = prompt_win == 0 && snap_i < opt.snap_at.size() ? opt.snap_at[snap_i] - len0 : in.n;
                 const int64_t seg_n   = seg_end - done;
                 if (can_pipe && pipe_mb > 0 && seg_n > pipe_mb) {
                     const bool stopped =
@@ -950,7 +966,7 @@ class dev_backend final : public q4::backend {
                     upload_step_record(parts_[(size_t) d], st, rec, parts_[(size_t) d].L,
                                        parts_[(size_t) d].rec_slots[0]);
                 }
-                run_step(st);
+                run_step(st, prompt_win);
                 if (n_out > 0) {
                     float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
                     ops_->copy(parts_[(size_t) head_dev_].L, dst, parts_[(size_t) head_dev_].f.logits,
@@ -972,7 +988,10 @@ class dev_backend final : public q4::backend {
                     // Non-pipelined multi-GPU steps reuse rec_slots[0] and B_RES across chunks.
                     sync_all();
                 }
-                if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
+                if (prompt_win != 0) {
+                    res.snaps.reserve(opt.snap_at.size());
+                    for (int64_t pos : opt.snap_at) res.snaps.push_back(take_prompt_point(pos, snap_i++));
+                } else if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
                     res.snaps.push_back(rp_take(seq));
                     ++snap_i;
                 }
@@ -1010,21 +1029,7 @@ class dev_backend final : public q4::backend {
         if (len <= 0) {
             throw error("rp_take: the sequence is empty");
         }
-        rp_t r;
-        r.pos = len;
-        r.state.resize((size_t) n_dev_);
-        for (int d = 0; d < n_dev_; ++d) {
-            const dev_part & pt = parts_[(size_t) d];
-            r.state[(size_t) d].resize((size_t) pt.sl.slot_bytes);
-            ops_->copy(pt.L, r.state[(size_t) d].data(), slot_ptr(pt, seq), (size_t) pt.sl.slot_bytes);
-        }
-        const int32_t id = next_rp_++;
-        rps_[id]         = std::move(r);
-        q4::restore_point p;
-        p.id    = id;
-        p.pos   = len;
-        p.bytes = total_slot_bytes_;
-        return p;
+        return take_point(len, seq, -1);
     }
 
     void rp_free(int32_t rp) override { rps_.erase(rp); }
@@ -1391,6 +1396,28 @@ class dev_backend final : public q4::backend {
         bool                              pool = true;
         std::vector<std::vector<uint8_t>> state;  // per device
     };
+
+    q4::restore_point take_prompt_point(int64_t pos, size_t index) {
+        return take_point(pos, -1, (int) index);
+    }
+
+    q4::restore_point take_point(int64_t pos, int32_t seq, int index) {
+        rp_t r;
+        r.pos = pos;
+        // QSA already keeps every raw key. On restore, recover the unfinished pool from those keys at pos,
+        // just like a restore point read back from disk.
+        r.pool = index < 0;
+        r.state.resize((size_t) n_dev_);
+        for (const dev_part & pt : parts_) {
+            auto & state = r.state[(size_t) pt.dev];
+            state.resize((size_t) pt.sl.slot_bytes);
+            const uint8_t * src = index < 0 ? slot_ptr(pt, seq) : pt.f.win + (uint64_t) index * pt.sl.slot_bytes;
+            ops_->copy(pt.L, state.data(), src, state.size());
+        }
+        const int32_t id = next_rp_++;
+        rps_[id] = std::move(r);
+        return q4::restore_point{id, pos, total_slot_bytes_};
+    }
 
     void sync_all() const {
         for (const dev_part & pt : parts_) {
@@ -2266,14 +2293,24 @@ class dev_backend final : public q4::backend {
         ops_->graph_launch(pt.L, it->second);
     }
 
-    void run_step(const q4_step & st) {
+    void run_step(const q4_step & st, uint64_t prompt_win = 0) {
         const size_t hop_bytes = (size_t) st.T * (size_t) m_.hp().hc_dim() * sizeof(float);
         for (int d = 0; d < n_dev_; ++d) {
             if (d > 0) {
                 ops_->copy_peer(d, q4_dev_forward_res(parts_[(size_t) d].f), d - 1,
                                 q4_dev_forward_res(parts_[(size_t) (d - 1)].f), hop_bytes);
             }
-            run_stage(parts_[(size_t) d], st);
+            dev_part & pt = parts_[(size_t) d];
+            if (prompt_win != 0) {
+                struct clear_mask {
+                    uint64_t & v;
+                    ~clear_mask() { v = 0; }
+                } guard{pt.f.prompt_win_mask};
+                pt.f.prompt_win_mask = prompt_win;
+                q4_dev_forward_step(pt.f, st);
+            } else {
+                run_stage(pt, st);
+            }
         }
     }
 
@@ -2865,6 +2902,10 @@ class dev_backend final : public q4::backend {
     int                              pipe_slots_ = 1, pipe_mb_env_ = -1;
     int32_t                          Tc_ = 1, hop_cap_ = 0, n_s_ = 1, page_cells_ = 256, max_pg_ = 1, out_cap_ = 1;
     int32_t                          win_cap_  = 0;
+    bool                             prompt_win_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_SHORT_CHECKPOINTS");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
     int32_t                          win_seq_  = -1;
     int64_t                          win_len0_ = 0, win_len1_ = 0;
     uint32_t                         kv_type_   = q4::T_F16;
