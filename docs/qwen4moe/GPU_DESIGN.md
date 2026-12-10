@@ -836,6 +836,12 @@ Routed experts, decode (T ≤ 8):
   per-lane FMA and reduction order and the same FP32 SwiGLU result. `MAYA_Q4_GPU_BF16_MOE=0` disables just
   this path for an A/B. The CUDA-only `q4_real_bf16_up.cu` compares the results and timings at 2,048 × 512 with eight
   selected experts.
+- For this fully resident BF16 expert shape, CUDA can compute the 512 × 2,048 down products in parallel by routed
+  slot, then fold those products in the original slot order. `MAYA_Q4_GPU_BF16_DOWN=0` restores the old down path.
+  Small prompt batches (9–64 rows) below the grouped Tensor Core cutoff can also use direct slots rather than
+  launching many mostly empty grouped tiles. `MAYA_Q4_GPU_BF16_SHORT=0` restores their grouped dispatch. Decode keeps
+  the old fused slot fold and prefill keeps the canonical separate multiply and add. `q4_real_bf16_down.cu` checks
+  both folds bitwise. Quantized, tiered, repeatable and regular long-batch paths keep their existing dispatch.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one
 work-group: the exclusive prefix sum of `counts` over the experts, and the tile list), `q4k_moe_fill` (slot

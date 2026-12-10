@@ -218,6 +218,75 @@ void q4g_moef_bf16_up(q4g_stream_t s, const q4a_moe & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+// Compute each routed slot independently instead of staging one expert tile after another. Each lane owns one
+// 32-value segment of the 512-value BF16 row, just as in the canonical and fast down dots.
+constexpr int q4m_bf16_down_k = 512;
+__global__ void Q4_LAUNCH_BOUNDS(q4m_bf16_nt) q4k_moe_bf16_down_slots_entry(const q4a_moe a) {
+    const int t = blockIdx.z, j = blockIdx.y, tid = threadIdx.x;
+    const int slot = t * a.k0 + j;
+    const int sel = a.sel[(int64_t) t * a.lsel + j];
+    const int expert = sel >= 0 ? sel : 0;  // the fast decode body's negative-slot convention
+    const int row = blockIdx.x * (q4m_bf16_nt / 16) + tid / 16;
+    const int lane = tid % 16;
+    float * const dst = a.lane + (int64_t) slot * a.ldlane + row;
+    if (expert >= a.n_expert) {
+        if (lane == 0) *dst = 0.0f;
+        return;
+    }
+    const float * input = a.act + (int64_t) slot * a.lda;
+    __shared__ float xs[q4m_bf16_down_k];
+    Q4_UNROLL
+    for (int k = tid; k < q4m_bf16_down_k; k += q4m_bf16_nt) {
+        xs[k ^ (k / 32)] = input[k];
+    }
+    __syncthreads();
+    const uint4 * w = reinterpret_cast<const uint4 *>(q4d_expert(a.down, expert) + (uint64_t) row * a.down.row_bytes);
+    const float * x = xs + 32 * lane;
+    float acc = 0.0f;
+    Q4_UNROLL
+    for (int chunk = 0; chunk < 4; ++chunk) {
+        const uint4 pack = w[4 * lane + chunk];
+        const uint32_t pairs[4] = {pack.x, pack.y, pack.z, pack.w};
+        Q4_UNROLL
+        for (int p = 0; p < 4; ++p) {
+            const int k = 8 * chunk + 2 * p;
+            acc = q4_fma(q4_as_f32(pairs[p] << 16), x[k ^ lane], acc);
+            acc = q4_fma(q4_as_f32(pairs[p] & 0xffff0000u), x[(k + 1) ^ lane], acc);
+        }
+    }
+    acc = q4_sum16(q4_item(), acc);
+    if (lane == 0) *dst = acc;
+}
+
+template <bool FUSED_SUM>
+__global__ void Q4_LAUNCH_BOUNDS(q4m_bf16_nt) q4k_moe_bf16_down_sum_entry(const q4a_moe a) {
+    const int r = blockIdx.x * q4m_bf16_nt + threadIdx.x, t = blockIdx.y;
+    float sum = 0.0f;
+    for (int j = 0; j < a.k_il; ++j) {
+        const float d = a.lane[((int64_t) t * a.k0 + j) * a.ldlane + r];
+        const float w = a.wts[(int64_t) t * a.lwt + j];
+        if constexpr (FUSED_SUM) {
+            sum = q4_fma(w, d, sum);       // fast decode's slot fold
+        } else {
+            const float v = d * w;
+            sum = j == 0 ? v : sum + v;   // canonical grouped prefill's slot fold
+        }
+    }
+    a.out[(int64_t) t * a.ldo + r] = sum + a.sh[(int64_t) t * a.ldh + r];
+}
+
+void q4g_moef_bf16_down(q4g_stream_t s, const q4a_moe & a, bool fused_sum) {
+    q4a_check_moe(a);
+    if (!q4g_moef_bf16_down_supported(a)) {
+        throw q4::error("q4g_moef_bf16_down: unsupported shape or weight layout");
+    }
+    Q4_LAUNCH(q4k_moe_bf16_down_slots_entry, dim3(a.n_embd / (q4m_bf16_nt / 16), a.k_il, a.T),
+              dim3(q4m_bf16_nt), 0, s, a);
+    auto * sum = fused_sum ? &q4k_moe_bf16_down_sum_entry<true> : &q4k_moe_bf16_down_sum_entry<false>;
+    Q4_LAUNCH(sum, dim3(a.n_embd / q4m_bf16_nt, a.T), dim3(q4m_bf16_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 // A lane owns the same 32-value segments as the canonical expert dot. Each distinct
 // IQ4 code maps to its own shared-memory bank, including when lanes request different
 // entries. Loading the packed nibbles once serves both halves of the segment.
@@ -299,6 +368,9 @@ void q4g_moef_iq4xs_up(q4g_stream_t s, const q4a_moe & a) {
 void q4g_moef_check() {
 #if defined(Q4_GPU_CUDA)
     q4g_check_kernel(&q4k_moe_bf16_up_entry, q4m_bf16_nt, "q4k_moe_bf16_up");
+    q4g_check_kernel(&q4k_moe_bf16_down_slots_entry, q4m_bf16_nt, "q4k_moe_bf16_down_slots");
+    q4g_check_kernel(&q4k_moe_bf16_down_sum_entry<true>, q4m_bf16_nt, "q4k_moe_bf16_down_sum<true>");
+    q4g_check_kernel(&q4k_moe_bf16_down_sum_entry<false>, q4m_bf16_nt, "q4k_moe_bf16_down_sum<false>");
     q4g_check_kernel(&q4k_moe_iq4xs_up_entry, q4m_iq4xs_nt, "q4k_moe_iq4xs_up");
 #endif
 #define Q4_CASE(T)                                                                                                      \

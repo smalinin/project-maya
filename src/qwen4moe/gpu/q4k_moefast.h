@@ -575,16 +575,29 @@ void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up
 bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes, bool wide = false);
 void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec);
 #if defined(Q4_GPU_CUDA)
+constexpr int32_t q4_bf16_short_moe_max = 64;
 inline bool q4g_moef_bf16_up_supported(const q4a_moe & a) {
     constexpr uint64_t row_bytes = 2048 * sizeof(uint16_t);
     const auto contiguous = [&](const q4_wdesc & w) {
         return w.type == q4::T_BF16 && w.n_in == 2048 && w.row_bytes == row_bytes && w.experts == nullptr &&
                w.data != nullptr && ((reinterpret_cast<uintptr_t>(w.data) | w.expert_stride) & 15u) == 0;
     };
-    return a.T >= 1 && a.T <= 8 && a.n_embd == 2048 && a.n_ff > 0 && a.n_ff % 8 == 0 && a.k_il > 0 &&
+    return a.T >= 1 && a.T <= q4_bf16_short_moe_max && a.n_embd == 2048 && a.n_ff > 0 && a.n_ff % 8 == 0 &&
+           a.k_il > 0 &&
            (q4a_moe_merged(a) ? contiguous(a.gate_up) : contiguous(a.gate) && contiguous(a.up));
 }
 void q4g_moef_bf16_up(q4g_stream_t s, const q4a_moe & a);
+
+inline bool q4g_moef_bf16_down_supported(const q4a_moe & a) {
+    const q4_wdesc & w = a.down;
+    return a.T >= 1 && a.T <= q4_bf16_short_moe_max && a.n_ff == 512 && a.n_embd == 2048 &&
+           a.k_il > 0 && a.k_il <= a.k0 && a.k0 <= 32 && a.lsel == a.k0 && a.lane != a.out && a.lane != a.act &&
+           a.lane != nullptr && a.act != nullptr && a.out != nullptr &&
+           w.type == q4::T_BF16 && w.n_in == a.n_ff && w.n_out == a.n_embd && w.row_bytes == 1024 &&
+           w.experts == nullptr && w.data != nullptr && w.expert_stride >= w.row_bytes * (uint64_t) w.n_out &&
+           ((reinterpret_cast<uintptr_t>(w.data) | w.expert_stride) & 15u) == 0;
+}
+void q4g_moef_bf16_down(q4g_stream_t s, const q4a_moe & a, bool fused_sum);
 
 inline bool q4g_moef_iq4xs_up_supported(const q4a_moe & a) {
     constexpr int row_bytes = 8 * q4d<q4::T_IQ4_XS>::BYTES;

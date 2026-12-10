@@ -19,7 +19,15 @@ class q4_dev_hcfast_ops {
     virtual bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) = 0;
     virtual bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) = 0;
     virtual bool moe_pf_up(const q4_launch &, const q4a_moe &) { return false; }
+    virtual bool moe_pf_use_slots(const q4_launch &, const q4a_moe &) const { return false; }
 };
+
+inline bool q4_dev_moe_pf_use_slots(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a) {
+    if (const auto * f = dynamic_cast<const q4_dev_hcfast_ops *>(&ops)) {
+        return f->moe_pf_use_slots(l, a);
+    }
+    return false;
+}
 
 inline bool q4_dev_moe_pf_up(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a) {
     if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {

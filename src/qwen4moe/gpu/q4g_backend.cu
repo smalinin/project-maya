@@ -865,6 +865,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         return false;
     }
+    bool moe_pf_use_slots(const q4_launch & l, const q4a_moe & e) const override {
+#if defined(Q4_GPU_CUDA)
+        return bf16_short_ && bf16_moe_ && bf16_down_ && decmm_ && tls().prompt_fast && gemm_env() == 0 &&
+               gpu_caps(l.dev).cc >= 80 && e.T > 8 && e.T * e.k_il < pftc_min_t(l.dev) &&
+               q4g_moef_bf16_up_supported(e) && q4g_moef_bf16_down_supported(e);
+#else
+        (void) l;
+        (void) e;
+        return false;
+#endif
+    }
     bool moe_pf_up(const q4_launch & l, const q4a_moe & e) override {
 #if defined(Q4_GPU_HIP)
         if (!tls().prompt_fast || !gemmtc_ || gemm_env() != 0 || !dev_pf_tc(l.dev) || q4a_moe_merged(e) ||
@@ -922,7 +933,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span            pf(*this, l, PF_MOE_UP, a.T > 8);
         const q4g_stream_t s  = st(l);
 #if defined(Q4_GPU_CUDA)
-        if (bf16_moe_ && decmm_ && gpu_caps(l.dev).cc >= 80 && moe_fast_base(a) && q4g_moef_bf16_up_supported(a)) {
+        if (tls().fast && (moe_pf_use_slots(l, a) ||
+            (bf16_moe_ && decmm_ && gpu_caps(l.dev).cc >= 80 && moe_fast_base(a) && q4g_moef_bf16_up_supported(a)))) {
             q4g_moef_bf16_up(s, a);
             return;
         }
@@ -1013,6 +1025,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void moe_down(const q4_launch & l, const q4a_moe & a) override {
         pf_span            pf(*this, l, PF_MOE_DOWN, a.T > 8);
         const q4g_stream_t s = st(l);
+#if defined(Q4_GPU_CUDA)
+        if (tls().fast && moe_pf_use_slots(l, a)) {
+            q4g_moef_bf16_down(s, a, false);
+            return;
+        }
+#endif
         bool               use_fast    = false;
         bool               use_down_cu = false;
         if (moe_wide_) {
@@ -1036,6 +1054,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_moe_down(s, a);
             return;
         }
+#if defined(Q4_GPU_CUDA)
+        if (bf16_down_ && decmm_ && gpu_caps(l.dev).cc >= 80 && q4g_moef_bf16_down_supported(a)) {
+            q4g_moef_bf16_down(s, a, true);
+            return;
+        }
+#endif
         const int     P   = fast_prec();
         const int64_t ldq = q4_xq_row_floats(a.down.n_in, P);
         float *       qa  = nullptr;
@@ -1400,6 +1424,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }();
     bool bf16_moe_ = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_BF16_MOE");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    bool bf16_down_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_BF16_DOWN");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    bool bf16_short_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_BF16_SHORT");
         return e == nullptr || std::atoi(e) != 0;
     }();
 #endif

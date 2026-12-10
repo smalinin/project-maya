@@ -645,7 +645,9 @@ struct runner {
         // so this is the per-slot path's arithmetic; an expert outside VRAM (its rows would stay unwritten) or an
         // input short of a batch keeps the per-slot path. A routing profile reads the selection back to the host
         // (above) and keeps the batched path: the read-back is accounting, not placement.
-        const bool pf = T > 8 && prefill_on(f) && (f.tiers == nullptr || !f.tiers->has_drive()) &&
+        const bool pf_slots = T > 8 && (f.fast & q4fast_experts) != 0 && !f.host_sel &&
+                              q4_dev_moe_pf_use_slots(*f.ops, f.L, e);
+        const bool pf = T > 8 && prefill_on(f) && !pf_slots && (f.tiers == nullptr || !f.tiers->has_drive()) &&
                         e.down.experts == nullptr && e.down.data != nullptr;
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
         int32_t * const counts = f.dev_i32 + (int64_t) f.T_cap * (k0 + d.n_top_max + 1);
