@@ -5586,6 +5586,18 @@ struct Model::Impl {
         else k::rope(x, T, heads, ld, heads * ld, off, g.rope, gp.pos, base, gp.s);
     }
 
+    // The full model's indexed decode only. Keep the existing path on
+    // short prefixes, unindexed caches, and the separate DFly2 layers.
+    int decode_attention_heads(int T, int64_t end) const {
+        if (T > W || !kv_q8 || end < g.ix_top_k) return 0;
+        static const int heads = [] {
+            const char* setting = std::getenv("HY4_TG_ATTN");
+            return setting ? std::atoi(setting) : -1;
+        }();
+        if (heads >= 0) return heads;
+        return T >= 3 ? 16 : 8;
+    }
+
     const int dsa_tiled_min = [] {
         const char* value = std::getenv("HY4_DSA_TOPK_MIN");
         return value ? std::max(0, std::atoi(value)) : 32768;
@@ -5773,7 +5785,7 @@ struct Model::Impl {
                 const bool vo = vb8 && t0 == 0 && ts == T;
                 k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, 0, gp.keys + (size_t) t0 * maxk, maxk,
                              nullptr, gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
-                             q8o(vo, gp.xq, gp.xd));
+                             q8o(vo, gp.xq, gp.xd), decode_attention_heads(T, p0 + T));
                 vb_pre = vb_pre || vo;
             }
             part(gp, "attn: Hy4 attention over selected keys", T);
@@ -6113,7 +6125,14 @@ struct Model::Impl {
         if (gp.s5 != nullptr && l.tpm >= 0 && T > 2 && (pf_bits & 2) != 0) pf_queue(gp, {&l.rup, &l.sh_down});
         // h's rows: every entry's (the plan form: nu of them; the grouped form: t 16 + j)
         const int rows = T == 1 ? nu : 16 * T;
-        k::q8_rows(gp.eh, ffe, rows, ffe, gp.ehq, gp.ehd, s);
+        static const bool short_rows = [] {
+            const char* setting = std::getenv("HY4_TG_IQ3");
+            return !setting || *setting != '0';
+        }();
+        if (short_rows && T > 1 && nu == 8 && l.tg == iq::kIQ3_XXS)
+            k::q8_expert_rows8(gp.eh, T, ffe, gp.ehq, gp.ehd, s);
+        else
+            k::q8_rows(gp.eh, ffe, rows, ffe, gp.ehq, gp.ehd, s);
         a.hq = gp.ehq;
         a.hd = gp.ehd;
         ok = ok && iq::down(a, groups, ne_max, s);
@@ -8225,6 +8244,32 @@ struct Model::Impl {
             const bool short_route = g.full && lane_on && T > W && T <= kShortPrefillMax && !gp.prompt_stage &&
                                      l.tpm < 0 && fx.mode == 0 && route.mode != 3 &&
                                      (short_prefill == "lane" || !short_cost.empty());
+            // On a mixed decode layer the resident work only needs the device
+            // routes. Queue it after the shared expert, before polling the
+            // earlier D2H event. h_ids, h_w and h_lat stay untouched until then.
+            static const bool overlap = [] {
+                const char* setting = std::getenv("HY4_TG_OVERLAP");
+                return !setting || *setting != '0';
+            }();
+            const bool early = overlap && g.full && lane_on && !fxl && !gp.prompt_stage && T <= W &&
+                               l.tpm < 0 && !dump && !inject && lat == E;
+            const auto wait_routes = [&]() -> bool {
+                const double tw = now_s();
+                // (a token's copies are there within a millisecond or two: polled that long - a thread that sleeps on
+                //  the event comes back late on some hosts, and the lane's threads wait for it - then, a prompt
+                //  chunk's long wait, asleep on the event.  HY4_EV_POLL_US: the polled time, 0 = asleep at once)
+                for (cudaError_t q;;) {
+                    if (ev_poll_s <= 0.0 || (q = cudaEventQuery(gp.ev)) == cudaErrorNotReady) {
+                        if (ev_poll_s > 0.0 && now_s() - tw < ev_poll_s) continue;
+                        CK(cudaEventSynchronize(gp.ev));
+                        break;
+                    }
+                    CK(q);
+                    break;
+                }
+                if (prof) prof_acc[T > W ? " lane: wait for the routes (prompt)" : " lane: wait for the routes (token)"] += now_s() - tw;
+                return true;
+            };
             if (lane_on) {
                 // The same event orders both the device slot table and the evicted expert's pinned RAM copy.
                 if (gp.hot_wait && l.il >= gp.hot_first) {
@@ -8248,20 +8293,7 @@ struct Model::Impl {
                     sh_early = true;
                 }
                 k::submit(s);   // (AMD under Windows: the copies and the shared expert started now, not at the wait)
-                const double tw = now_s();
-                // (a token's copies are there within a millisecond or two: polled that long - a thread that sleeps on
-                //  the event comes back late on some hosts, and the lane's threads wait for it - then, a prompt
-                //  chunk's long wait, asleep on the event.  HY4_EV_POLL_US: the polled time, 0 = asleep at once)
-                for (cudaError_t q;;) {
-                    if (ev_poll_s <= 0.0 || (q = cudaEventQuery(gp.ev)) == cudaErrorNotReady) {
-                        if (ev_poll_s > 0.0 && now_s() - tw < ev_poll_s) continue;
-                        CK(cudaEventSynchronize(gp.ev));
-                        break;
-                    }
-                    CK(q);
-                    break;
-                }
-                if (prof) prof_acc[T > W ? " lane: wait for the routes (prompt)" : " lane: wait for the routes (token)"] += now_s() - tw;
+                if (!early && !wait_routes()) return false;
             }
             const int* slot = lane_on || l.tpm >= 0 ? l.slot_d : nullptr;
             bool streamed = false, lat_pre = false;   // (lat_pre: the experts' sum wrote latout's int8 rows)
@@ -8321,7 +8353,8 @@ struct Model::Impl {
                 ok = ok && routed_token(l, gp, T, nullptr, gp.latout, gp.fxs.eptr, fx.mode == 2 ? gp.fxs.who : nullptr);
             } else {
                 if (lane_on && cost_sample) cost_begin(l, gp);
-                const auto run = [&] { return routed_token(l, gp, T, slot, gp.latout, nullptr, nullptr,
+                // No latent up projection in full Hy4. Write the sum to its final buffer.
+                const auto run = [&] { return routed_token(l, gp, T, slot, early ? gp.y : gp.latout, nullptr, nullptr,
                                             l.tpm >= 0 && model_sum && !lane_on ? &lat_pre : nullptr, forked); };
                 const bool capture = !forked && l.tpm < 0 && (l.partial() || !o.profile_out.empty() || (history && hot.rec));
                 ok = ok && (capture ? decode_graph(l, gp, T, false, run, err) : run());
@@ -8333,6 +8366,7 @@ struct Model::Impl {
             }
             if (lane_on && !streamed) {   // (the GPU's experts run meanwhile)
                 k::submit(s);   // (AMD under Windows: they would sit in the queue until the next wait - after the lane's)
+                if (early && !wait_routes()) return false;
                 count_routes(l.il, T);
                 if (hot.rec) hot_count(l, T);   // (HY4_HOT: a token window of a forward)
                 lane_entries.clear();
@@ -8341,8 +8375,9 @@ struct Model::Impl {
                         const int e = h_ids[t * nu + j];
                         if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e)) lane_entries.push_back({t, e, h_w[t * nu + j]});
                     }
+                const bool cpu_work = !early || !lane_entries.empty();
                 const double tc = now_s();
-                if (l.prompt_ram) {
+                if (cpu_work && l.prompt_ram) {
                     CpuExperts cached = l.cex;
                     cached.packed = l.prompt_ram;
                     cached.packed_slots = l.prompt_slots.data();
@@ -8350,10 +8385,10 @@ struct Model::Impl {
                     cached.packed_up = l.tr[1];
                     cached.packed_down = l.tr[2];
                     cpu_experts(*lane, cached, lane_entries, h_lat, T, h_cpu, g.full && T <= W);
-                } else {
+                } else if (cpu_work) {
                     cpu_experts(*lane, l.cex, lane_entries, h_lat, T, h_cpu, g.full && T <= W);
                 }
-                const double ms = (now_s() - tc) * 1e3;
+                const double ms = cpu_work ? (now_s() - tc) * 1e3 : 0.0;
                 if (costs && !o.trial && !hot.quiet && T <= W) {
                     costs->cpu(l.il, ms, (int) lane_entries.size());
                     if (cost_sample) cost_timing[(size_t) l.il].entries = T * nu - (int) lane_entries.size();
@@ -8364,14 +8399,16 @@ struct Model::Impl {
                 route_side = -1;
                 st.cpu_experts += (int64_t) lane_entries.size();
                 q4x_trial();
-                CK(cudaMemcpyAsync(gp.cpo, h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
-                k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
+                if (cpu_work) {
+                    CK(cudaMemcpyAsync(gp.cpo, h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
+                    k::add(early ? gp.y : gp.latout, gp.cpo, (size_t) T * lat, s);
+                }
             }
             if (lead) {
                 Stats& stats = gp.prompt_stage ? gp.prompt_stage->stats : st;
                 stats.experts += (int64_t) T * nu;
             }
-            dbg("ffn_moe_out", l.il, gp, gp.latout, T, lat);
+            dbg("ffn_moe_out", l.il, gp, early ? gp.y : gp.latout, T, lat);
             if (inject) ref_cmp("ffn_moe_out", l.il, gp, gp.latout, (size_t) T * lat, T);
             if (l.tpm >= 0 && model_sum) {   // (HY4_TP_MODEL_SUM=1: each member's own up-projection, summed after)
                 ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
@@ -8402,8 +8439,9 @@ struct Model::Impl {
                 if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                 return ok;
             }
-            if (g.full) { CK(cudaMemcpyAsync(gp.y, gp.latout, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s)); }
-            else ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E);
+            if (g.full) {
+                if (!early) CK(cudaMemcpyAsync(gp.y, gp.latout, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s));
+            } else ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E);
             dbg("ffn_moe_up", l.il, gp, gp.y, T, E);
             // the shared expert
             if (!sh_early) {

@@ -83,8 +83,10 @@ __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf
 __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 
 // ---------------------------------------------------------------- int8 rows
+template <bool Group8 = false>
 __global__ void q8_kernel(const float* __restrict__ x, size_t ldx, int k, int8_t* __restrict__ q, float* __restrict__ d) {
-    const int r = blockIdx.y, b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int r = Group8 ? (blockIdx.y / 8) * 16 + blockIdx.y % 8 : blockIdx.y;
+    const int b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b * 32 >= k) return;
     const float v = x[(size_t) r * ldx + (size_t) b * 32 + lane];
     const float am = warp_max(fabsf(v));
@@ -1041,17 +1043,44 @@ __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__
 // where attn_kernel made dozens), its scales first.  The tile holds F32 - the F16 values, widened as they are loaded -
 // in half the rows; a key that is not a new maximum (most) leaves the sums unscaled (their factor is expf(0) = 1:
 // x * 1 = x).  Every product, sum and rounding as attn_kernel's: the same bits.
+// A producer warp reads one indexed Q8 row. Keep the following row in registers
+// while all heads consume the current shared tile. The 64 RoPE values stay F16.
+struct Q8Slice {
+    uint4 data;
+    uint16_t scale;
+    __half2 rope;
+};
+__device__ __forceinline__ Q8Slice load_slice(const void* cache, int rb, int pos, int lane) {
+    const auto* row = (const uint8_t*) cache + (size_t) pos * rb;
+    return {((const uint4*) row)[lane], ((const uint16_t*) (row + 512))[lane / 2],
+            ((const __half2*) (row + 544))[lane]};
+}
+__device__ __forceinline__ void unpack_slice(float2* tile, Q8Slice v, int lane) {
+    const float d = __half2float(__ushort_as_half(v.scale));
+    const unsigned words[4] = {v.data.x, v.data.y, v.data.z, v.data.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned u = words[i];
+        const float a = (float) (signed char) u, b = (float) (signed char) (u >> 8);
+        const float c = (float) (signed char) (u >> 16), e = (float) (signed char) (u >> 24);
+        tile[8 * lane + 2 * i] = __half22float2(__floats2half2_rn(d * a, d * b));
+        tile[8 * lane + 2 * i + 1] = __half22float2(__floats2half2_rn(d * c, d * e));
+    }
+    tile[256 + lane] = __half22float2(v.rope);
+}
+
 constexpr int kTile2 = 16;
-template <bool Q8>
-__global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q, int H, const void* __restrict__ cache_v,
+template <bool Q8, int PrefetchHeads = 0>
+__global__ void __launch_bounds__(PrefetchHeads == 16 ? 512 : 256) attn2_kernel(const float* __restrict__ q, int H, const void* __restrict__ cache_v,
                                                     int ring, const int* __restrict__ keys, int ldk,
                                                     const int* __restrict__ lo, const int* __restrict__ nk, float scale,
                                                     int nchunk, int kc, float* __restrict__ ws, int rb) {
-    __shared__ float2 tile[kTile2][kRowW];
-    __shared__ int rows[kTile2];
-    __shared__ float sc[kTile2][16];   // (Q8: a row's 16 scales)
+    constexpr int tile_rows = PrefetchHeads ? PrefetchHeads : kTile2;
+    __shared__ float2 tile[tile_rows][kRowW];
+    __shared__ int rows[tile_rows];
+    __shared__ float sc[tile_rows][16];   // (Q8: a row's 16 scales)
     const int c = blockIdx.x, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int h = blockIdx.y * 8 + w;
+    const int h = blockIdx.y * (PrefetchHeads ? PrefetchHeads : 8) + w;
     const int n = nk[t], k0 = c * kc, k1 = min(n, k0 + kc);
     float qr[18];
     if (h < H) {   // (the head's query: this lane's 18 of its 576 values, in 16-byte loads where they are aligned)
@@ -1066,60 +1095,70 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
     float m = -INFINITY, l = 0.0f, acc[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
-    for (int kt = k0; kt < k1; kt += kTile2) {
-        const int nt = min(kTile2, k1 - kt);
+    Q8Slice pending{};
+    if constexpr (PrefetchHeads) {
+        if (k0 + w < k1) pending = load_slice(cache_v, rb, keys[(size_t) t * ldk + k0 + w], lane);
+    }
+    for (int kt = k0; kt < k1; kt += tile_rows) {
+        const int nt = min(tile_rows, k1 - kt);
         __syncthreads();
-        if ((int) threadIdx.x < nt) {
-            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : lo[t] + kt + (int) threadIdx.x;
-            rows[threadIdx.x] = ring > 0 ? p % ring : p;
-        }
-        __syncthreads();
-        if (Q8) {
-            // a row: 512 int8 (32 words of 16 bytes), its 16 F16 scales (2 words), 64 F16 rotated values (8 words)
-            if ((int) threadIdx.x < 2 * nt) {
-                const int r = threadIdx.x >> 1, hf = threadIdx.x & 1;
-                const uint4 u = *(const uint4*) ((const uint8_t*) cache_v + (size_t) rows[r] * rb + 512 + 16 * hf);
-                const unsigned wd[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-                for (int qd = 0; qd < 4; ++qd) {
-                    sc[r][hf * 8 + 2 * qd] = __half2float(__ushort_as_half((unsigned short) (wd[qd] & 0xffffu)));
-                    sc[r][hf * 8 + 2 * qd + 1] = __half2float(__ushort_as_half((unsigned short) (wd[qd] >> 16)));
-                }
+        if constexpr (PrefetchHeads) {
+            if (w < nt) unpack_slice(tile[w], pending, lane);
+            const int next = kt + tile_rows + w;
+            if (next < k1) pending = load_slice(cache_v, rb, keys[(size_t) t * ldk + next], lane);
+        } else {
+            if ((int) threadIdx.x < nt) {
+                const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : lo[t] + kt + (int) threadIdx.x;
+                rows[threadIdx.x] = ring > 0 ? p % ring : p;
             }
             __syncthreads();
-            for (int it = threadIdx.x; it < nt * 40; it += blockDim.x) {
-                const int r = it / 40, ci = it % 40;
-                const uint8_t* rp = (const uint8_t*) cache_v + (size_t) rows[r] * rb;
-                if (ci < 32) {   // (16 int8: 8 pairs, one scale - the block of 32 values they are in)
-                    const uint4 u = *(const uint4*) (rp + 16 * ci);
+            if (Q8) {
+                // a row: 512 int8 (32 words of 16 bytes), its 16 F16 scales (2 words), 64 F16 rotated values (8 words)
+                if ((int) threadIdx.x < 2 * nt) {
+                    const int r = threadIdx.x >> 1, hf = threadIdx.x & 1;
+                    const uint4 u = *(const uint4*) ((const uint8_t*) cache_v + (size_t) rows[r] * rb + 512 + 16 * hf);
                     const unsigned wd[4] = {u.x, u.y, u.z, u.w};
-                    const float d = sc[r][ci >> 1];
-#pragma unroll
+    #pragma unroll
                     for (int qd = 0; qd < 4; ++qd) {
-                        const float a0 = (float) (signed char) (wd[qd] & 0xffu), a1 = (float) (signed char) ((wd[qd] >> 8) & 0xffu);
-                        const float a2 = (float) (signed char) ((wd[qd] >> 16) & 0xffu), a3 = (float) (signed char) (wd[qd] >> 24);
-                        tile[r][8 * ci + 2 * qd] = __half22float2(__floats2half2_rn(d * a0, d * a1));
-                        tile[r][8 * ci + 2 * qd + 1] = __half22float2(__floats2half2_rn(d * a2, d * a3));
+                        sc[r][hf * 8 + 2 * qd] = __half2float(__ushort_as_half((unsigned short) (wd[qd] & 0xffffu)));
+                        sc[r][hf * 8 + 2 * qd + 1] = __half2float(__ushort_as_half((unsigned short) (wd[qd] >> 16)));
                     }
-                } else {         // (the rotated part: 4 pairs of F16)
-                    const uint4 u = *(const uint4*) (rp + 544 + 16 * (ci - 32));
-                    const unsigned wd[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-                    for (int qd = 0; qd < 4; ++qd)
-                        tile[r][256 + 4 * (ci - 32) + qd] =
-                            make_float2(__half2float(__ushort_as_half((unsigned short) (wd[qd] & 0xffffu))),
-                                        __half2float(__ushort_as_half((unsigned short) (wd[qd] >> 16))));
                 }
-            }
-        } else {   // (F16 rows: 72 words of 4 pairs)
-            for (int it = threadIdx.x; it < nt * 72; it += blockDim.x) {
-                const int r = it / 72, ci = it % 72;
-                const uint4 u = *(const uint4*) ((const uint8_t*) cache_v + ((size_t) rows[r] * kRowW + 4 * ci) * 4);
-                const unsigned wd[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-                for (int qd = 0; qd < 4; ++qd)
-                    tile[r][4 * ci + qd] = make_float2(__half2float(__ushort_as_half((unsigned short) (wd[qd] & 0xffffu))),
-                                                       __half2float(__ushort_as_half((unsigned short) (wd[qd] >> 16))));
+                __syncthreads();
+                for (int it = threadIdx.x; it < nt * 40; it += blockDim.x) {
+                    const int r = it / 40, ci = it % 40;
+                    const uint8_t* rp = (const uint8_t*) cache_v + (size_t) rows[r] * rb;
+                    if (ci < 32) {   // (16 int8: 8 pairs, one scale - the block of 32 values they are in)
+                        const uint4 u = *(const uint4*) (rp + 16 * ci);
+                        const unsigned wd[4] = {u.x, u.y, u.z, u.w};
+                        const float d = sc[r][ci >> 1];
+    #pragma unroll
+                        for (int qd = 0; qd < 4; ++qd) {
+                            const float a0 = (float) (signed char) (wd[qd] & 0xffu), a1 = (float) (signed char) ((wd[qd] >> 8) & 0xffu);
+                            const float a2 = (float) (signed char) ((wd[qd] >> 16) & 0xffu), a3 = (float) (signed char) (wd[qd] >> 24);
+                            tile[r][8 * ci + 2 * qd] = __half22float2(__floats2half2_rn(d * a0, d * a1));
+                            tile[r][8 * ci + 2 * qd + 1] = __half22float2(__floats2half2_rn(d * a2, d * a3));
+                        }
+                    } else {         // (the rotated part: 4 pairs of F16)
+                        const uint4 u = *(const uint4*) (rp + 544 + 16 * (ci - 32));
+                        const unsigned wd[4] = {u.x, u.y, u.z, u.w};
+    #pragma unroll
+                        for (int qd = 0; qd < 4; ++qd)
+                            tile[r][256 + 4 * (ci - 32) + qd] =
+                                make_float2(__half2float(__ushort_as_half((unsigned short) (wd[qd] & 0xffffu))),
+                                            __half2float(__ushort_as_half((unsigned short) (wd[qd] >> 16))));
+                    }
+                }
+            } else {   // (F16 rows: 72 words of 4 pairs)
+                for (int it = threadIdx.x; it < nt * 72; it += blockDim.x) {
+                    const int r = it / 72, ci = it % 72;
+                    const uint4 u = *(const uint4*) ((const uint8_t*) cache_v + ((size_t) rows[r] * kRowW + 4 * ci) * 4);
+                    const unsigned wd[4] = {u.x, u.y, u.z, u.w};
+    #pragma unroll
+                    for (int qd = 0; qd < 4; ++qd)
+                        tile[r][4 * ci + qd] = make_float2(__half2float(__ushort_as_half((unsigned short) (wd[qd] & 0xffffu))),
+                                                           __half2float(__ushort_as_half((unsigned short) (wd[qd] >> 16))));
+                }
             }
         }
         __syncthreads();
@@ -2640,6 +2679,11 @@ void q8_rows(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, c
     q8_kernel<<<dim3((unsigned) ((k / 32 + 7) / 8), (unsigned) rows), 256, 0, s>>>(x, ldx, k, q, d);
     check("q8_rows");
 }
+void q8_expert_rows8(const float* x, int T, int k, int8_t* q, float* d, cudaStream_t s) {
+    if (T <= 0) return;
+    q8_kernel<true><<<dim3((unsigned) ((k / 32 + 7) / 8), (unsigned) (T * 8)), 256, 0, s>>>(x, k, k, q, d);
+    check("q8_expert_rows8");
+}
 void q8_heads(const float* x, size_t ldt, size_t ldh, int T, int H, int k, int8_t* q, float* d, cudaStream_t s) {
     if (T <= 0 || H <= 0) return;
     q8_heads_kernel<<<dim3((unsigned) ((k / 32 + 7) / 8), (unsigned) (T * H)), 256, 0, s>>>(x, ldt, ldh, T, k, q, d);
@@ -2814,7 +2858,7 @@ int attn_heads_a_block() {
 }  // namespace
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
-               float* out, cudaStream_t s, bool q8, Q8Out q8o) {
+               float* out, cudaStream_t s, bool q8, Q8Out q8o, int prefetch_heads) {
     if (kv_lora != 512 || n_rot != 64) {
         std::fprintf(stderr, "maya-hy4-full attention: kv_lora %d + rope %d (512 + 64 only)\n", kv_lora, n_rot);
         g_err.fetch_add(1);
@@ -2829,6 +2873,16 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
     //  attn_kernel, as before.  16 / 32 - AMD: attn_kernel over that many heads.  The same bits every way)
     static const bool old = std::getenv("HY4_ATTN_OLD") != nullptr;
     const dim3 grid((unsigned) nchunk, (unsigned) ((H + hb - 1) / hb), (unsigned) T);
+#if !defined(MAYA_USE_HIP)
+    const int prefetch = prefetch_heads;
+    if (!old && q8 && keys && !ring && H == 64 && T <= kMaxWin && (prefetch == 8 || prefetch == 16)) {
+        const dim3 blocks((unsigned) nchunk, (unsigned) (H / prefetch), (unsigned) T);
+        if (prefetch == 16)
+            attn2_kernel<true, 16><<<blocks, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb);
+        else
+            attn2_kernel<true, 8><<<blocks, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb);
+    } else
+#endif
     if (hb == 32) {
         if (q8) attn_kernel<true, 32><<<grid, 1024, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb);
         else attn_kernel<false, 32><<<grid, 1024, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb);

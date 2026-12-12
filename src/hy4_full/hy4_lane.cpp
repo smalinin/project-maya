@@ -742,7 +742,25 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         for (int a = i; a < j; a += gn) groups.push_back({e, a, std::min(gn, j - a), q4});
         i = j;
     }
-    const int gu_step = fuse_h_quant ? kQ8Block : kRowChunk;
+    // A single IQ3_XXS expert gives only eight 256-row jobs on Hy4. Split
+    // the matrix work more finely on 12-core hosts, then quantize the full
+    // activation in its original Q8_K blocks (a 96-row job is not a block).
+    int gu_step = fuse_h_quant ? kQ8Block : kRowChunk;
+#if defined(MAYA_NATIVE_EXPERTS)
+    if (fuse_h_quant && f.tg == GGML_TYPE_IQ3_XXS && F == 2048 && E == 6144) {
+        static const int rows = [] {
+            const char* setting = std::getenv("HY4_TG_CPU_ROWS");
+            return setting ? std::atoi(setting) : -1;
+        }();
+        const int threads = lane.threads() + 1;
+        if (rows == 64 || rows == 96 || rows == 128) gu_step = rows;
+        else if (rows < 0 && threads >= 9 && threads <= 16) {
+            if (T == 1 && groups.size() <= 2) gu_step = 96;
+            else if (T > 1 && groups.size() >= 2 && groups.size() <= 3) gu_step = 64;
+        }
+        fuse_h_quant = gu_step == kQ8Block;
+    }
+#endif
     const int gu_chunks = (F + gu_step - 1) / gu_step, dn_chunks = (E + kRowChunk - 1) / kRowChunk;
     sc.hq.resize((size_t) n * f.h_bytes);
     // each group's expert's NUMA node - e % nodes, where place_experts puts its pages - the work items routed by it

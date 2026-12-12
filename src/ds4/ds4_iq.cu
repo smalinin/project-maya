@@ -2215,8 +2215,24 @@ static bool ne56() {
     static const bool on = !(std::getenv("MAYA_IQ_NE56") && std::getenv("MAYA_IQ_NE56")[0] == '0');
     return on;
 }
+#if defined(MAYA_HY4_FULL) && !defined(MAYA_USE_HIP)
+static bool hy4_short_groups() {
+    static const char* setting = std::getenv("HY4_TG_IQ3");
+    return !setting || *setting != '0';
+}
+#endif
 template <int T, int EPI = 0>
 void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+#if defined(MAYA_HY4_FULL) && !defined(MAYA_USE_HIP)
+    // In a Hy4 verification window an expert occurs at most once per token.
+    // Avoid the four-entry register footprint for the common shorter windows.
+    if constexpr (T == kIQ3_XXS && EPI == 0) {
+        if (hy4_short_groups()) {
+            if (ne == 2) return launch_gu<T, 2, EPI>(a, grid, s);
+            if (ne == 3) return launch_gu<T, 3, EPI>(a, grid, s);
+        }
+    }
+#endif
     if (ne <= 1) launch_gu<T, 1, EPI>(a, grid, s);
     else if (ne <= 4) launch_gu<T, 4, EPI>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_gu<T, 5, EPI>(a, grid, s);
@@ -2226,6 +2242,16 @@ void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
 }
 template <int T>
 void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+#if defined(MAYA_HY4_FULL) && !defined(MAYA_USE_HIP)
+    // In a Hy4 verification window an expert occurs at most once per token.
+    // Avoid the four-entry register footprint for the common shorter windows.
+    if constexpr (T == kIQ3_XXS) {
+        if (hy4_short_groups()) {
+            if (ne == 2) return launch_dn<T, 2>(a, grid, s);
+            if (ne == 3) return launch_dn<T, 3>(a, grid, s);
+        }
+    }
+#endif
     if (ne <= 1) launch_dn<T, 1>(a, grid, s);
     else if (ne <= 4) launch_dn<T, 4>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_dn<T, 5>(a, grid, s);
@@ -2517,6 +2543,30 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (max_k > 1024 && max_k <= 2048 && mv_reg_launch<2>(J, nj, max_c, s)) return;
             if (max_k > 2048 && max_k <= 3072 && mv_reg_launch<3>(J, nj, max_c, s)) return;
         }
+#endif
+#if defined(MAYA_HY4_FULL) && !defined(MAYA_USE_HIP)
+    if constexpr (T == kQ5_K) {
+        // Full Hy4 q_b and output projections. Both rows use the same activation
+        // loads, with the original sub-block order and warp reduction per row.
+        static const int rows = [] {
+            const char* value = std::getenv("HY4_TG_Q5_ROWS");
+            return value ? std::atoi(value) : 2;
+        }();
+        if (nj == 1 && max_c >= 2 && max_c <= 4 && rows > 0 &&
+            ((J.j[0].k == 16384 && max_n == 6144) || (J.j[0].k == 2048 && max_n == 16384))) {
+            const dim3 pairs((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)));
+            if (rows == 1) {
+                if (max_c == 2) pdl_launch(mv_kernel<T, 2>, grid, kThreads, 0, s, J);
+                else if (max_c == 3) pdl_launch(mv_kernel<T, 3>, grid, kThreads, 0, s, J);
+                else pdl_launch(mv_kernel<T, 4>, grid, kThreads, 0, s, J);
+            } else {
+                if (max_c == 2) pdl_launch(mv_rows_kernel<T, 2, 2>, pairs, kThreads, 0, s, J);
+                else if (max_c == 3) pdl_launch(mv_rows_kernel<T, 3, 2>, pairs, kThreads, 0, s, J);
+                else pdl_launch(mv_rows_kernel<T, 4, 2>, pairs, kThreads, 0, s, J);
+            }
+            return;
+        }
+    }
 #endif
     if constexpr (T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
         const int R = rows_a_warp(max_n, max_c, T == kQ6_K);

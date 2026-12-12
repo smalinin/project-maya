@@ -86,7 +86,7 @@ float silu(float x) { return x / (1.0f + std::exp(-x)); }
 
 // (lane false: the GPU forms alone - the draws added for the forms' bits, the CPU lane's tolerance is not their test)
 void run_case(int tg, int td, int n_exp, int T, std::mt19937& rng, int F = 1536, bool lane = true) {
-    const int E = 1536, nu = 4;
+    const int E = 1536, nu = tg == iq::kIQ3_XXS && T >= 2 && T <= 4 ? 8 : 4;
     const float limit = 10.0f;
     const size_t gb = iq::row_bytes(tg, E) * F, db = iq::row_bytes(td, F) * E;
     auto al = [](size_t b) { return (b + 255) / 256 * 256; };
@@ -267,7 +267,8 @@ void run_case(int tg, int td, int n_exp, int T, std::mt19937& rng, int F = 1536,
             a.xd = dd2;
             const int groups = std::min(nu * T, n_exp);
             CHECK(iq::gate_up(a, groups, T, s));
-            hy4_full::k::q8_rows(dh, F, 16 * T, F, dhq, dhd, s);
+            if (nu == 8) hy4_full::k::q8_expert_rows8(dh, T, F, dhq, dhd, s);
+            else hy4_full::k::q8_rows(dh, F, 16 * T, F, dhq, dhd, s);
             a.hq = dhq;
             a.hd = dhd;
             CHECK(iq::down(a, groups, T, s));
@@ -439,8 +440,7 @@ void run_case(int tg, int td, int n_exp, int T, std::mt19937& rng, int F = 1536,
 
 // ds4_iq's dense GEMV (iq::mv): a column alone and as one of a window's 4 / 16 - the same bits (the verify windows
 // of the drafts rely on it)
-void mv_columns(int type, std::mt19937& rng) {
-    const int k = 3072, n = 1536;
+void mv_columns(int type, std::mt19937& rng, int k = 3072, int n = 1536) {
     const size_t rb = iq::row_bytes(type, k);
     std::vector<uint8_t> w(rb * n);
     std::uniform_int_distribution<int> byte(0, 255);
@@ -487,7 +487,7 @@ void mv_columns(int type, std::mt19937& rng) {
     CU(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
     cudaStream_t s = nullptr;
     std::vector<float> y1((size_t) n);
-    for (int nc : {1, 4, 16}) {
+    for (int nc : {1, 2, 3, 4, 16}) {
         hy4_full::k::q8_rows(dx, k, nc, k, dq, dd, s);
         iq::MvJob j;
         j.w = dw;
@@ -811,8 +811,42 @@ void test_embedding_rows() {
     }
 }
 
+void test_decode_lane() {
+    // Single and grouped IQ3_XXS misses at the real full-model dimensions.
+    // The finer CPU partition must preserve the original Q8_K block scales.
+#if defined(MAYA_NATIVE_EXPERTS)
+    std::mt19937 rng(43);
+    constexpr int E = 6144, F = 2048;
+    hy4_full::CpuExperts cx;
+    std::string err;
+    const bool initialized = cx.init(iq::kIQ3_XXS, iq::kIQ3_XXS, E, F, err);
+    CHECK(initialized);
+    if (!initialized) return;
+    std::vector<uint8_t> gate(2 * cx.g_stride), up(gate.size()), down(2 * cx.d_stride);
+    random_k(iq::kIQ3_XXS, 2 * E * F, gate.data(), rng);
+    random_k(iq::kIQ3_XXS, 2 * E * F, up.data(), rng);
+    random_k(iq::kIQ3_XXS, 2 * E * F, down.data(), rng);
+    cx.gate = gate.data();
+    cx.up = up.data();
+    cx.down = down.data();
+    cx.limit = 10.0f;
+    hy4_full::Lane cpu(11);
+    std::vector<float> x(3 * E), base(x.size()), split(x.size());
+    std::normal_distribution<float> nd;
+    for (auto& f : x) f = nd(rng);
+    for (int t : {1, 3}) {
+        std::vector<hy4_full::CpuEntry> entries{{0, 0, 0.3f}};
+        if (t == 3) entries.insert(entries.end(), {{1, 1, 0.4f}, {2, 0, 0.2f}});
+        hy4_full::cpu_experts(cpu, cx, entries, x.data(), t, base.data(), false);
+        hy4_full::cpu_experts(cpu, cx, entries, x.data(), t, split.data(), true);
+        CHECK(std::memcmp(base.data(), split.data(), t * E * sizeof(float)) == 0);
+    }
+#endif
+}
+
 int main() {
     lane_waits_cases();
+    test_decode_lane();
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         if (fails) return 1;
@@ -865,6 +899,12 @@ int main() {
         for (int T : {1, 5, 16, 80}) run_case(ty, ty, 24, T, rng);
         std::mt19937 rng2(7);
         mv_columns(ty, rng2);
+    }
+    // Actual output and q_b sizes take the paired Q5_K GEMV on CUDA.
+    {
+        std::mt19937 matrix_rng(21);
+        mv_columns(iq::kQ5_K, matrix_rng, 16384, 6144);
+        mv_columns(iq::kQ5_K, matrix_rng, 2048, 16384);
     }
     // the verify windows' sizes (a token and 1 .. 3 drafts), the types of Maya's sizes
     for (int ty : {iq::kIQ2_XXS, iq::kIQ3_XXS, iq::kIQ4_XS, iq::kQ4_K, iq::kQ5_K, iq::kQ8_0})

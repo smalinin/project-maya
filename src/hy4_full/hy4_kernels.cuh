@@ -14,6 +14,8 @@ constexpr int kMaxWin = 16;   // the token / window path's tokens at most (ds4_i
 
 /// int8 rows with an F32 scale a 32 values (ds4_iq's GEMV / expert input): q[r][k], d[r][k / 32]; k % 32 == 0
 void q8_rows(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s);
+// Grouped decode keeps a stride of 16 entries per token. Only slots 0..7 are used by full Hy4.
+void q8_expert_rows8(const float* x, int T, int k, int8_t* q, float* d, cudaStream_t s);
 /// A kernel's own output as q8_rows' int8 rows as well (the token path: the GEMV after it then needs no q8_rows launch):
 /// q [rows][k] and d [rows][k / 32] as q8_rows writes them - the same arithmetic on the values the kernel stores - and
 /// q2 / d2 a second copy (another stream's GEMVs).  Taken where the kernel's rows are a multiple of 32 values: each
@@ -137,7 +139,7 @@ size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys);
 /// (q8: the cache's rows are kv_store's Q8_0 rows, dequantized as they are read)
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
-               float* out, cudaStream_t s, bool q8 = false, Q8Out q8o = {});
+               float* out, cudaStream_t s, bool q8 = false, Q8Out q8o = {}, int prefetch_heads = 0);
 /// The same over keys[t][0 .. nk[t]) on an RDNA GPU's matrix cores (gfx11; HY4_ATTN_WMMA=0 off, =1 also gfx12): a
 /// prompt's tokens past the dense span - within rounding of attention's sums (F16 products of a split query and
 /// split probabilities, in another order), so never a token window's.  false: not taken (another GPU, H not a

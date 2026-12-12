@@ -149,7 +149,7 @@ void test_hc(int E) {
 
 // the latent rows and the attention over them: a window ring (positions mod R) and a key list
 void test_attention() {
-    const int T = 5, H = 32, KL = 512, R = 64, KR = KL + R, ring = 40, n_swa = 16;
+    const int T = 5, H = 64, KL = 512, R = 64, KR = KL + R, ring = 40, n_swa = 16;
     const float eps = 1e-5f, base = 1e4f, scale = 1.0f / 16.0f;
     const int p0 = 50;   // (positions 50 .. 54; the ring holds 40, the window 16)
     std::vector<int> pos(T);
@@ -365,6 +365,16 @@ void test_attention() {
         const double ek = rel(host(out, (size_t) T * H * KL), ref8(keys2));
         std::printf("  attention q8, key list: rel %.2e\n", ek);
         CHECK(ek < 1e-5);
+#if !defined(MAYA_USE_HIP)
+        const auto reference = host(out, (size_t) T * H * KL);
+        for (int heads : {8, 16}) {
+            cudaMemset(out, 0, reference.size() * sizeof(float));
+            hy4_full::k::attention(dq, T, H, KL, R, q8f, 0, dk, ldk, nullptr, dnk2, ldk, scale, dsink, ws2, out, 0,
+                                   true, {}, heads);
+            const auto prefetch = host(out, reference.size());
+            CHECK(std::memcmp(reference.data(), prefetch.data(), reference.size() * sizeof(float)) == 0);
+        }
+#endif
         cudaMemset(out, 0, sizeof(float) * (size_t) T * H * KL);
         if (hy4_full::k::attention_wmma(dq, T, H, KL, R, q8f, 0, dk, ldk, dnk2, scale, dsink, out, 0, true)) {
             const double ew = rel(host(out, (size_t) T * H * KL), ref8(keys2));
