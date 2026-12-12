@@ -47,6 +47,7 @@
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
 #include "ds4_tp_kind.hpp"
+#include "ds4_decode.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
@@ -2416,8 +2417,8 @@ struct Model::Impl {
         const bool chunk_sample = chunk;
         bool sample_ok = !prof_failed;
         bool any = false;
-        double sample_ms[8] = {};
-        double dev_ms[2][8] = {};   // (CUDA0 / CUDA1 apart: a tensor-parallel pair's members run the same layer at once)
+        Stats::Profile sample_ms{};
+        std::vector<Stats::Profile> dev_ms(prof_pool.size());
         std::vector<std::pair<int, cudaEvent_t>> last;
         std::vector<std::pair<int, cudaEvent_t>> done;   // (the collected marks' events: every one of them, back to its pool)
         std::vector<ProfMark> keep;   // (the other class's marks, left for their own collect)
@@ -2455,8 +2456,13 @@ struct Model::Impl {
                         sample_ok = false;
                         break;
                     }
-                    sample_ms[m.stage] += ms;
-                    if (m.dev < 2) dev_ms[m.dev][m.stage] += ms;
+                    int stage = m.stage;
+                    if (!chunk_sample && stage >= Stats::Engram) {
+                        dev_ms[m.dev][stage] += ms;
+                        stage = stage <= Stats::AttnTP ? 1 : 5;
+                    }
+                    sample_ms[stage] += ms;
+                    dev_ms[m.dev][stage] += ms;
                     it->second = m.ev;
                 } else {
                     last.push_back({m.dev, m.ev});
@@ -2469,8 +2475,8 @@ struct Model::Impl {
                 const int stages = chunk_sample ? 8 : 6;
                 for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
                 if (!chunk_sample) {
-                    for (int dv = 0; dv < 2; ++dv)
-                        for (int i = 0; i < 6; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
+                    for (size_t dv = 0; dv < dev_ms.size(); ++dv)
+                        for (int i = 0; i < Stats::Stages; ++i) st.prof_dev_ms[dv][i] += dev_ms[dv][i];
                     st.prof_rows += prof_T;
                     ++st.prof_tokens;
                 }
@@ -3846,6 +3852,7 @@ struct Model::Impl {
         devs.resize(ids.size());
         if (prof_on) {
             prof_pool.resize((size_t) ndev);
+            st.prof_dev_ms.resize((size_t) ndev);
             // the tax of a mark a stage a layer a window a GPU: the records are stream ops the launch queue carries
             // beside the kernels, and a record a stage stops the queue folding - measured on a TP pair (v1.1.93,
             // dualcard L40S, L0 vs L0N): C8 128.6 vs 169.5 tok/s (-24%), one stream 73.3 vs 93.0 (-21%)
@@ -4125,6 +4132,31 @@ struct Model::Impl {
         // the groups' width: o.tp, less while the experts' blocks do not split in it (a member takes n_ff / tp of each
         // expert: the down's inputs in whole blocks - a GGUF's 256-value types split n_ff 2304 in 1, 3 or 9 parts)
         int tp = o.tp;
+        // Preserve explicit placements and the previous behaviour on other backends,
+        // pooled engines and partial-offload configurations. Large Engram tables
+        // live outside the GPU weight budget.
+        bool tg_auto = false;
+#if !defined(MAYA_USE_HIP)
+        const char* tg = ds4_env("DS4_TG_AUTO");
+        if (pk.gguf && tp == 2 && o.seqs == 1 && devs.size() >= 2 && !helper_shared &&
+            !part_srv && !part_link() && !rh_only() && (!tg || std::atoi(tg) != 0)) {
+            double need = 0, room = 0;
+            bool pair = false;
+            for (const auto& kt : pk.t) {
+                const std::string& n = kt.first;
+                if (n.find(".engram.embed.") != std::string::npos || n.rfind("vision.", 0) == 0 ||
+                    n == "embed.weight" || (!o.dspark && n.rfind("mtp.", 0) == 0)) continue;
+                need += (double) kt.second.bytes;
+            }
+            for (size_t i = 0; i < devs.size(); ++i) {
+                const Dev& d = devs[i];
+                if (i && tp_same_kind(devs[i-1].total, d.total)) pair = true;
+                room += std::max(0.0, (double) d.free0 - (double) keep_b(d) - 2.0 * (1 << 30)) * o.vram_experts;
+            }
+            tg_auto = pair && need <= room;
+        }
+#endif
+        if (tg_auto && ds4_env("DS4_HOST_FREE_TP") == nullptr) host_free_tp = true;
         // MAYA_DS4_TP_GGUF_UNEVEN=1 (or DS4_TP_GGUF_UNEVEN): a GGUF's experts split
         // in whole blocks, as even as they go (no flow on its groups yet)
         const char* tpu = std::getenv("MAYA_DS4_TP_GGUF_UNEVEN");
@@ -4148,6 +4180,9 @@ struct Model::Impl {
             }
             // (DS4_TP_GGUF_UNEVEN: whole blocks, as many as members at least - n_ff 2304 in 256s: 5 + 4)
             ffn_blk = blk;
+            if (tg_auto && !tpu && !std::getenv("DS4_SPLIT") && blk == 256 && g.ff % blk == 0 &&
+                g.ff / blk >= 2 && (g.ff / blk) % 2 == 1)
+                tp_uneven = true;
             if (!tp_shares().empty()) tp_uneven = true;   // (DS4_TP_SHARES: on the whole-block member ranges)
             // (#766: the parts from the first pass - their units whole blocks of these, checked at the split)
             if (!tp_auto.empty() && tp_auto_unit > 0 && tp_auto_unit % blk == 0 && g.ff % tp_auto_unit == 0)
@@ -4427,6 +4462,42 @@ struct Model::Impl {
                     const double dense = (pd[(size_t) b] - pd[(size_t) a]) * (nm > 1 ? 1.3 : 1.0);
                     return std::max(0.0, pe[(size_t) b] - pe[(size_t) a] - (cap[(size_t) gi] - dense)) / nm;
                 };
+                // Resolve the ties in the old minimax objective only when every
+                // group can keep its own weights. Include headroom for KV replicas,
+                // uneven halves and the drafter on the first member.
+                std::vector<int> resident;
+#if !defined(MAYA_USE_HIP)
+                if (tg_auto && tp == 2 && G <= NL) {
+                    std::vector<double> rate(devs.size());
+                    for (size_t di = 0; di < devs.size(); ++di) {
+                        int clock = 0, bus = 0, sms = 0, core = 0;
+                        const int id = devs[di].id;
+                        CK(cudaDeviceGetAttribute(&clock, cudaDevAttrMemoryClockRate, id));
+                        CK(cudaDeviceGetAttribute(&bus, cudaDevAttrGlobalMemoryBusWidth, id));
+                        CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, id));
+                        CK(cudaDeviceGetAttribute(&core, cudaDevAttrClockRate, id));
+                        // Relative bandwidth and compute throughput, weighted towards GEMV bandwidth.
+                        rate[di] = std::max(1.0, (double) clock * bus + 3.0 * sms * core);
+                    }
+                    const double fastest = *std::max_element(rate.begin(), rate.end());
+                    std::vector<double> time(G);
+                    for (int gi = 0; gi < G; ++gi) {
+                        const auto& mm = groups[(size_t) gi].mem;
+                        double slowest = 1;
+                        for (int m : mm) slowest = std::max(slowest, fastest / rate[m]);
+                        time[gi] = decode::layer_time((int) mm.size(), slowest);
+                    }
+                    resident = decode::resident_split(NL, time, [&](int gi, int a, int b) {
+                        const double dense = (pd[b] - pd[a]) * (groups[gi].mem.size() > 1 ? 1.3 : 1.0);
+                        return pe[b] - pe[a] + dense <= cap[gi] * 0.90;
+                    });
+                    if (!resident.empty()) {
+                        std::fprintf(stderr, "ds4: TG resident split (DS4_TG_AUTO):");
+                        for (int n : resident) std::fprintf(stderr, " %d", n);
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+#endif
                 // best[gi][b]: the least max cost of layers [0, b) over groups 0..gi (each at least one layer)
                 std::vector<std::vector<double>> best((size_t) G, std::vector<double>((size_t) NL + 1, 1e300));
                 std::vector<std::vector<int>> cut((size_t) G, std::vector<int>((size_t) NL + 1, 0));
@@ -4442,7 +4513,7 @@ struct Model::Impl {
                         }
                 int b = NL;
                 for (int gi = G - 1; gi >= 0; --gi) {
-                    const int a = gi > 0 ? cut[(size_t) gi][(size_t) b] : 0;
+                    const int a = !resident.empty() ? b - resident[gi] : (gi > 0 ? cut[(size_t) gi][(size_t) b] : 0);
                     for (int il = a; il < b; ++il) L[(size_t) il].grp = gi;
                     b = a;
                 }
@@ -4706,6 +4777,8 @@ struct Model::Impl {
             d.attn_scr.cap = (int) topk_stride();
             if (!dalloc(d, d.attn_scr.rows, (size_t) kAttnScratchT * topk_stride() * g.hd, err)) return false;
             d.tks.T = (int) kTksRows, d.tks.P = (int) tks_p(), d.tks.K = g.ix_topk;
+            const char* fast16 = ds4_env("DS4_CANDIDATE_16K");
+            d.tks.decode16 = fast16 == nullptr || std::atoi(fast16) != 0;
             if ((decode_trim & 1) && !(dalloc(d, d.shq8, (size_t) kWin * g.ff, err) &&
                                        dalloc(d, d.shd8, (size_t) kWin * g.ff / 32, err)))
                 return false;
@@ -8023,11 +8096,34 @@ struct Model::Impl {
             for (const Layer& l : L)
                 if (l.grp == (int) gi && l.mtp && l.n_cls == 1)
                     for (int e = 0; e < l.n_exp; ++e) dseen = dseen || prof[(size_t) l.il * g.n_exp + e] > 0;
+            // The profile rule protects a pair's tightest member from a drafter
+            // displacing trunk slots. When both fit, charge the actual FFN share
+            // on each device, including the odd blocks, and keep every draft.
+            bool full_draft = false;
+            if (dseen && gm.size() > 1 && draft_vram.empty() && !rh_only()) {
+                std::vector<double> need(gm.size()), trunk(gm.size());
+                double mean = 0;
+                for (const Layer& l : L) {
+                    if (l.grp != (int) gi || l.n_cls != 1 || away(l.il)) continue;
+                    if (l.mtp) {
+                        need[bm(l)] += ucount(l) * l.n_exp;
+                    } else {
+                        mean += ucount(l) * l.n_exp;
+                        for (int m = 0; m < l.nm; ++m)
+                            trunk[(size_t) m] += (double) unit(member(l, m)) * l.n_exp;
+                    }
+                }
+                // The slot allocator budgets the mean before checking actual
+                // bytes. Odd blocks alternate, so compare totals across layers.
+                for (size_t m = 0; m < gm.size(); ++m) need[m] += std::max(mean, trunk[m]);
+                full_draft = decode::fits_every_member(mroom, need);
+                if (full_draft) std::fprintf(stderr, "ds4: group %zu has room for all DSpark and trunk experts\n", gi);
+            }
             // (DS4_DRAFT_VRAM: each block's hottest up to its cap, as room goes - the profile's rule below not asked)
             if (rh_only()) {   // (MAYA_MIXED_HELPER's experts-only helper: the lead runs its drafter, none here)
                 for (Layer& l : L)
                     if (l.grp == (int) gi && l.mtp && l.n_cls == 1) l.n_vram = 0;
-            } else if (mroom.size() == 1 || !dseen || std::getenv("DS4_PLACE_UNIFORM") != nullptr || !draft_vram.empty()) {
+            } else if (full_draft || mroom.size() == 1 || !dseen || std::getenv("DS4_PLACE_UNIFORM") != nullptr || !draft_vram.empty()) {
                 for (Layer& l : L)   // all of them, as room goes (DS4_DRAFT_VRAM: up to vram_cap)
                     if (l.grp == (int) gi && l.mtp && l.n_cls == 1) {
                         double& r = mroom[bm(l)];
@@ -22613,8 +22709,17 @@ struct Model::Impl {
         return true;
     }
 
+    // Owned by one invocation of a single device's layer loop. Its rows cannot survive a
+    // window boundary (including rollback / retry), a different sequence or a group hand-off.
+    struct Selection {
+        int layer = -2;
+        const void* packed = nullptr;
+    };
+    bool reuse_kv_rows = ds4_env("DS4_REUSE_KV_ROWS") == nullptr || std::atoi(ds4_env("DS4_REUSE_KV_ROWS")) != 0;
+
     // one thread: the layers device after device, the hand-offs through pinned memory and events
     bool forward_serial(int64_t p0, int T, std::string& err) {
+        Selection selected;
         const int D = g.dim, H = g.hc;
         int cur = L[0].dev;
         {
@@ -22647,9 +22752,10 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
                 cur = l.dev;
+                selected = {};
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
-            if (!layer(l, 0, p0, T, wplan, err)) return false;
+            if (!layer(l, 0, p0, T, wplan, err, &selected)) return false;
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
                 Dev& dd = devs[(size_t) l.dev];
                 std::vector<float> hv((size_t) T * H * D);
@@ -22707,6 +22813,7 @@ struct Model::Impl {
     }
 
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        Selection selected;
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
@@ -22768,7 +22875,7 @@ struct Model::Impl {
                 if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
             }
             if (mi == 0 && !tap(d, il, T, err)) return false;
-            if (!layer(L0, mi, p0, T, wp, err)) return false;
+            if (!layer(L0, mi, p0, T, wp, err, &selected)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
             if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
@@ -22962,7 +23069,7 @@ struct Model::Impl {
                             nmax = std::max(nmax, wp.cand[l.il][r0 + t] * g.cand_blk);
                         }
                         index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
-                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
+                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s, kKvFp4p, true, d.tks.decode16);
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
                         Rows tr;
@@ -23047,7 +23154,7 @@ struct Model::Impl {
     // (a verify window - spec_win - keeps its backups at its rows r0 .. of the ring's and the compressor's rows, and
     //  the compressor's state in snapshot `snap`: a multi step's windows each their own)
     bool attn_core(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
-                   std::string& err, int snap = 0) {
+                   std::string& err, int snap = 0, Selection* selected = nullptr) {
         cudaStream_t s = d.st;
         const int HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -23096,7 +23203,9 @@ struct Model::Impl {
         }
         const void* ckv = nullptr;
         int ckv_fmt = kKvFp4;
+        if (prof_window) prof_mark(d, Stats::Qkv);
         if (!attn_sel(l, mi, d, p0, T, r0, wp, A, err, snap, ar.nsel, ckv)) return false;
+        if (prof_window) prof_mark(d, Stats::Select);
         if (l.mtp) {   // the block's rows (BF16), after the ring's in ext, as every query's selection
             ckv = d.ext + (size_t) g.win * HD;
             ckv_fmt = kKvBf16;
@@ -23110,10 +23219,24 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             fo.quant = 1;
+            // The ring, queries, sink and output are per layer. Only the unpacked compressed
+            // selection is common until the next indexer or KV source writes new rows.
+            bool reuse = false;
+            if (selected && reuse_kv_rows && ckv && ckv_fmt == kKvFp4 &&
+                attn_few(T, (int) topk_stride(), &d.attn_scr)) {
+                reuse = !l.kv_src && !l.ix_src && !l.back && selected->layer + 1 == l.il && selected->packed == ckv;
+                *selected = {l.il, ckv};
+            }
+            if (prof_window && !reuse && ckv_fmt == kKvFp4 && attn_few(T, (int) topk_stride(), &d.attn_scr)) {
+                unpack_selected(ckv, topk_r, (int) topk_stride(), ar, T, d.attn_scr, s);
+                prof_mark(d, Stats::Unpack);
+                reuse = true;
+            }
             bool fd = false;   // (DS4_FIN_FOLD: the few-queries kernel finished the output itself)
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
-                        1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr, fin_fold ? &fo : nullptr, &fd);
+                        1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr, fin_fold ? &fo : nullptr, &fd, reuse);
             if (!fd) finish(o_r, T * NHL, HD, HD, fo, s);
+            if (prof_window) prof_mark(d, Stats::Attention);
         }
         return true;
     }
@@ -23306,7 +23429,7 @@ struct Model::Impl {
 
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
-    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err, Selection* selected = nullptr) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -23344,6 +23467,7 @@ struct Model::Impl {
             if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
             engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
         }
+        if (prof_window && l.eg >= 0) prof_mark(d, Stats::Engram);
         // attention
         // (hc_side: hc_mix + hc_split on st2 beside the attention - the pre norm takes the lagged pre, a_post / a_comb /
         // a_pre are read from the attention's hc_post on, where st waits for them)
@@ -23432,7 +23556,7 @@ struct Model::Impl {
                 }
         }
         if (wp.nrow == 0) {
-            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
+            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err, 0, selected)) return false;
         } else if (ma) {   // (DS4_MULTI_ATTN: the rows' attention in one launch a step)
             if (!attn_multi(L0, mi, d.mplan, wp, err)) return false;
             if (!multi_put(l, mi, d, wp, err)) return false;
@@ -23454,6 +23578,7 @@ struct Model::Impl {
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
+        if (prof_window) prof_mark(d, Stats::Projection);
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
             if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty())) {
@@ -23467,6 +23592,7 @@ struct Model::Impl {
                 ap = allreduce_post(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, hp);
             } else
                 allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+            if (prof_window) prof_mark(d, Stats::AttnTP);
         }
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
         ablate(d, d.ao, T, wp, s);
@@ -23716,7 +23842,9 @@ struct Model::Impl {
             }
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
+            if (prof_window) prof_mark(d, Stats::Experts);
             if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+            if (prof_window && nm > 1) prof_mark(d, Stats::MoETP);
             if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
                 // (DS4_ATTN_PF: the wait reads the next layer's weights ahead beside it - the same results)
                 const PfSet* ps = attn_pf != 0 && T <= kWin && (size_t) L0.il < pf_sets.size() &&

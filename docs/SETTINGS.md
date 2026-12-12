@@ -1045,7 +1045,7 @@ that. It applies to prompts of ~3,700 new tokens or more, on one GPU (several GP
 | `MAYA_DS4_YOCO_TP` | off | `1`: the skip also for one tensor-parallel group that holds every layer and reads its prompts on the flow (`DS4_FLOW_TP=1`), its rows cut anywhere in a chunk as on one GPU (off the flow a group skips already) |
 | `MAYA_DS4_DSPARK_CUM` | 0.5 | DSpark drafting: a draft is verified only while the chance that it and every draft before it are kept (the product of their confidences) stays at least this, so a window whose later drafts would likely be lost is not verified whole. The same tokens; a Radeon 8065S with Maya-S decoded 12.04 -> 12.82 tok/s (+6.5%). `0` = off (only each draft's own floor, `--dspark-conf`); a request's `strata_tune` `spec_cum` sets it for that request |
 | `MAYA_DS4_LOOKUP_TRUST` | on (1) | with the prompt lookup (`--suffix-draft`) beside DSpark: a lookup whose match is long (12 tokens or more) and whose windows of that match length measured holding (90% of their drafts) is verified alone, DSpark's draft not made that round (`verify()` seeds the drafter with the kept tokens as after any window); its round counts in the policy with the draft's measured time added. Greedy, decode tok/s vs the lookup off, code / tool calls: Gorgon Halo Maya-S +17% with it, +14% without; 3x V100 `--tp 2` Maya-XS +7.2% / +1.6%; 1x V100 + RAM +10% / +11%; chat within +-2% either way. `0`: every round drafts first; a request's `strata_tune` `lookup_trust` (0/1) sets it for that request |
-| `MAYA_DS4_DRAFT_COST` | off (0) | opt-in until measured on GPUs. `1`: DSpark's window by what a verified row costs on this PC, in place of the cut above. Of the drafts above their own floor (`--dspark-conf`), a round verifies as many as commit the most tokens a millisecond: the chance each draft holds (its confidence, moved towards what drafts of that confidence at that position did) against the measured round time of a window of that many rows, kept apart for contexts under 8K, under 64K and longer. A round far slower than its size is known to take (a stall, a cold read) counts as twice that at most; a size measured in a slow stretch, or not yet, is tried again when its drafts are likely to hold. With `--parallel` the windows of a step are planned together at the measured time of a step of that many requests by its rows in all: one request's extra rows are charged for the time they add to the others, and a request whose drafts are likelier to hold may take more than its even share of the 16 rows. The same tokens: every draft is still verified, only how many are verified changes. A request's own `spec_cum` keeps the fixed cut for it. The engine log gives the measured costs after each request (`draft cost (DS4_DRAFT_COST)`); `DS4_DRAFT_COST=1` works too |
+| `MAYA_DS4_DRAFT_COST` | automatic for a single sequence with DSpark | `0` keeps fixed thresholds. `1` forces the following cost policy. DSpark's window by what a verified row costs on this PC, in place of the cut above. Of the drafts above their own floor (`--dspark-conf`), a round verifies as many as commit the most tokens a millisecond: the chance each draft holds (its confidence, moved towards what drafts of that confidence at that position did) against the measured round time of a window of that many rows, kept apart for contexts under 8K, under 64K and longer. A round far slower than its size is known to take (a stall, a cold read) counts as twice that at most; a size measured in a slow stretch, or not yet, is tried again when its drafts are likely to hold. With `--parallel` the windows of a step are planned together at the measured time of a step of that many requests by its rows in all: one request's extra rows are charged for the time they add to the others, and a request whose drafts are likelier to hold may take more than its even share of the 16 rows. The model verifies each draft. Changes in verification width can affect floating point rounding. A request's own `spec_cum` keeps the fixed cut for it. The engine log gives the measured costs after each request (`draft cost (DS4_DRAFT_COST)`); `DS4_DRAFT_COST=1` works too |
 | `DS4_DSPARK_LAZY` | on (1) | DSpark drafting: the drafter's head, markov steps and confidences run only for the rows the round's cut (`--dspark-conf`, `MAYA_DS4_DSPARK_CUM`, `DS4_DSPARK_MAX`) can still keep, in up to three steps, the cut checked on the host after each; a head on one device only (a tensor-parallel head group and `DS4_DSPARK_DUMP` run every row). The same drafts and tokens. `0`: every row, as before |
 | `--suffix-draft` (maya-ds4) | 3 (on, NVIDIA and AMD) | (the dashboard's Models page: Prompt lookup) prompt lookup beside DSpark: where the answer repeats earlier context (code edits, quoted text), a round verifies the tokens that followed that earlier occurrence (up to 15, past DSpark's block) instead of DSpark's drafts, when its first token agrees with DSpark's and the measured round times and acceptance say it commits more tokens a millisecond. The same tokens (greedy: identical; sampled: every token still the model's own draw). 9 GPUs (RTX 3090 + 8x RTX 5060 Ti), Mix-256G, `--tp 8`: whole-file edits 84 -> 111 and 96 -> 144 tok/s, ordinary answers unchanged. Without DSpark (`--dspark none` or `off`, or a round after DSpark's drafts all fell below their confidence) the lookup's drafts are weighed against a plain step the same way: EXL3 3.5 bpw, `--tp 8`, no DSpark, a whole-file edit 48 -> 166 tok/s, a JSON list 57 -> 154, prose unchanged. The value is the shortest match it proposes from; `--suffix-draft 0` turns it off; a request's `strata_tune` `suffix_draft` (0/1) sets it for that request. On AMD its long verify windows (up to 16 tokens) do not always give the same bits as the short ones, so a greedy answer can take another word at a near-tie (the same quality); a Strix Halo with DSpark: a whole-file edit 46 -> 58 tok/s, ordinary answers unchanged |
 
@@ -1503,7 +1503,7 @@ next all-reduce. The tokens are the same either way.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_HOST_FREE_TP` | off | `1`: a tensor-parallel group's layer with every expert in VRAM decodes without the host, as a one-GPU layer does (the same tokens) |
+| `MAYA_DS4_HOST_FREE_TP` | on with automatic resident TP2 | `1`: a tensor-parallel group's layer with every expert in VRAM decodes without the host, as a one-GPU layer does (the same tokens) |
 
 ## DeepSeek: a decoded token's small launches fused
 
@@ -1713,10 +1713,34 @@ thinking off and on pooled, fitted on UD-Q4_K_XL; `fit`'s own pick (the layer wh
 prompts best, 17) still refused 88% of 25 held-out prompts at scale 1 and 12% at 1.5, so the layer and the scale came
 from measured refusal rates, not from the separation score.
 
+## DeepSeek single-sequence generation
+
+With `--tp 2` on CUDA, Maya estimates whether a local GGUF fits the available VRAM. It can split an odd
+number of expert blocks across compatible GPUs and bypass the CPU lane on fully resident layers. For
+resident splits, the planner estimates each group's decode time from its slowest GPU and penalizes
+unbalanced prompt work. The load log shows the chosen layer counts under `TG resident split`. This is a
+hardware estimate. To compare it to a measured split, set `DS4_SPLIT` and explicitly enable uneven
+splitting if needed. Changing tensor parallelism can change the order of sums and the tokens sampled.
+
+With DSpark and one sequence, Maya compares the usual 0.50 thresholds, a wider 0.35 window and the
+measured cost policy at a 0.35 floor. It tracks committed tokens per millisecond separately for greedy
+and sampled requests in each context range (under 8K, 8K to 64K, 64K or more). The first 36 eligible
+rounds alternate policies. Every 16th round afterwards tests a policy again. The engine log shows the
+preferred policy for each range. The history lasts until the engine exits. Setting `--dspark-conf` or
+`MAYA_DS4_DSPARK_CUM` disables automatic selection. An explicit `dspark_conf` or `dspark_cum` in a request
+overrides it for that request.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `MAYA_DS4_TG_AUTO` | on | Set to 0 for the previous TP and layer placement defaults. Explicit TP options take precedence. |
+| `MAYA_DS4_REUSE_KV_ROWS` | on | Reuse the unpacked compressed rows on consecutive layers with the same KV source and selection within a single decode window. |
+| `MAYA_DS4_CANDIDATE_16K` | on for CUDA | Specialize scoring and selection for 2048 candidate blocks of eight rows. The model's configured number of selected rows stays unchanged. |
+| `DS4_PROF` | unset | Set to 1 to record per-GPU window timings including selection, unpack, attention and TP reductions. Extra CUDA events slow down generation. Unset for throughput measurements. |
+
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 
 `--tp n` splits each expert's FFN between the group's GPUs, and a GGUF's experts split only in whole blocks of their
-type: Maya's quants use 256-value blocks, n_ff 2304 = 9 blocks, so `--tp 2` (or 4 or 8) falls back to 1 with
+type: Maya's quants use 256-value blocks, n_ff 2304 = 9 blocks, so without uneven splitting `--tp 2` (or 4 or 8) falls back to 1 with
 "tensor parallel 2 -> 1". `MAYA_DS4_TP_GGUF_UNEVEN=1` lets a member take whole blocks as even as they go, 5 + 4 for
 two GPUs, with the odd block going round the members layer by layer, as EXL3's split128 does. Each member loads,
 streams and swaps its own range, the shared expert is split at the same range, and each member's exact expert bytes
@@ -1749,7 +1773,7 @@ split change does.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_TP_GGUF_UNEVEN` | off | `1`: a GGUF's experts split in whole blocks, as even as they go, so its group can form; with `MAYA_DS4_HELPER`, the helper takes the group's layers too (on its lead). On PCIe without NVLink, compare prompt speed with Maya's automatic layer split before enabling ([#888](https://github.com/mw00/project-maya/issues/888)) |
+| `MAYA_DS4_TP_GGUF_UNEVEN` | automatic for resident TP2 | `1`: a GGUF's experts split in whole blocks, as even as they go, so its group can form; with `MAYA_DS4_HELPER`, the helper takes the group's layers too (on its lead). On PCIe without NVLink, compare prompt speed with Maya's automatic layer split before enabling ([#888](https://github.com/mw00/project-maya/issues/888)) |
 | `MAYA_DS4_TP_CHECK` | off | `1`: each member's parts checked against the whole expert at load |
 | `DS4_TP_SHARES` | from the members' rooms (GGUF packs) | the parts by hand instead, in whole blocks: `w0,w1,..` a member's share of each layer's FFN, `:` between patterns that go round the layers, `/` between groups (`4,5`: the lead 4 of 9 blocks); `off`: the split as before (even, or `MAYA_DS4_TP_GGUF_UNEVEN`'s) |
 | `MAYA_DS4_FLOW_DOWN_SHARE` | off | `1` (with `DS4_FLOW_TP=1`): a group's members read each streamed expert's down from the files once, through the page cache (dropped once every member read it), where each member read it from the disk itself - the same bytes |
@@ -1809,9 +1833,11 @@ tightest member's room), so the tightest member has more left for the trunk. Eac
 itself; between two blocks on different GPUs their rows go through pinned host memory, as a layer split's groups
 hand theirs. The load line names the blocks a GPU holds (`+ blocks 0`).
 
-How many of a block's experts VRAM keeps: on one GPU, all of them as the room goes; on a group of several, once the
-expert profile has seen the drafter, those that take 99% of the block's routes, and more only while its member keeps
-the room of the group's next tightest member - the rest on the CPU lane. `MAYA_DS4_DRAFT_VRAM` sets it instead: each
+If the trunk and all DSpark experts fit in each member's available space, Maya keeps the full drafter on the GPUs.
+An explicit `MAYA_DS4_DRAFT_VRAM` always takes precedence. With less space, one GPU keeps as many as fit.
+On a group of several GPUs, once the expert profile has seen the drafter, Maya prioritizes the experts covering
+99% of a block's routes. It adds more if the member retains as much room as the group's next tightest member.
+The CPU lane handles the remaining experts. `MAYA_DS4_DRAFT_VRAM` sets it instead: each
 block keeps up to that many, the profile's hottest, as the room goes; the rest on the CPU lane, so the trunk keeps the
 room. A request's log then says how many of the drafter's picks took the CPU lane.
 

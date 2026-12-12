@@ -31,6 +31,7 @@
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
+#include "ds4_draft_tune.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
@@ -269,15 +270,26 @@ void prof_line(const maya::ds4::Stats& s0, const maya::ds4::Stats& s) {
                  (s.prof_ms[4] - s0.prof_ms[4]) / pr, (s.prof_ms[5] - s0.prof_ms[5]) / pr);
     // (each GPU apart, a step - a window now, plain or verify alike - and its rows)
     const double rows = pr / pw;
-    for (int dv = 0; dv < 2; ++dv) {
-        double d[6], sd = 0;
-        for (int i = 0; i < 6; ++i) sd += (d[i] = (s.prof_dev_ms[dv][i] - s0.prof_dev_ms[dv][i]) / pw);
+    using Stage = maya::ds4::Stats;
+    for (int dv = 0; dv < (int) s.prof_dev_ms.size(); ++dv) {
+        Stage::Profile d{};
+        double sd = 0;
+        for (int i = 0; i < Stage::Stages; ++i) {
+            double before = dv < (int) s0.prof_dev_ms.size() ? s0.prof_dev_ms[dv][i] : 0;
+            d[i] = (s.prof_dev_ms[dv][i] - before) / pw;
+            if (i < 6) sd += d[i];
+        }
         if (sd <= 0) continue;
         std::fprintf(stderr, "GPU%d per window (DS4_PROF): %.3f ms - between layers %.3f, attention %.3f, routing + "
                              "shared expert %.3f, experts gate/up %.3f, waiting for the CPU lane %.3f, down + post "
                              "%.3f; %.2f rows a window, %lld windows\n",
                      dv, sd, d[0], d[1], d[2], d[3], d[4], d[5], rows,
                      (long long) (s.prof_tokens - s0.prof_tokens));
+        std::fprintf(stderr, "GPU%d detail ms/window (DS4_PROF): Engram %.3f, QKV + ring %.3f, compression + index %.3f, "
+                             "KV unpack %.3f, sparse attention %.3f, projection %.3f, attention TP %.3f, "
+                             "routed experts (remaining) %.3f, MoE TP %.3f\n",
+                     dv, d[Stage::Engram], d[Stage::Qkv], d[Stage::Select], d[Stage::Unpack], d[Stage::Attention],
+                     d[Stage::Projection], d[Stage::AttnTP], d[Stage::Experts], d[Stage::MoETP]);
     }
 }
 
@@ -317,6 +329,7 @@ std::string positions_kv(const maya::ds4::Stats& s0, const maya::ds4::Stats& s1)
 float dspark_cum_default() {
     static const float v = [] {
         const char* e = std::getenv("MAYA_DS4_DSPARK_CUM");
+        if (e == nullptr) e = std::getenv("DS4_DSPARK_CUM");
         return e != nullptr ? (float) std::atof(e) : 0.5f;
     }();
     return v;
@@ -404,14 +417,25 @@ const char* ds4_env(const char* name) {
 // --parallel the windows of a step are planned together at the measured time of a step of that many requests by its
 // rows in all, so a request's extra rows are charged for the time they add to the others' tokens too, and a request
 // whose drafts are likelier to hold may take more than an even share of the 16 rows.  Every draft is still verified:
-// the same tokens, only the speed moves.  A request's own dspark_cum key keeps the fixed cut for it.  Off by default
-// (opt-in until measured on GPUs: a choice made from timings)
+// all final picks still come from the target. An explicit dspark_cum always fixes the cut.
+// Automatic mode compares both fixed policies and this policy, for one sequence only.
 struct DraftCost {
+    bool automatic = false;
+    maya::ds4::DraftTune tune;
     maya::spec::DraftPolicy alone;                 // a request alone (and the drafter's acceptance table for all)
     std::vector<maya::spec::DraftPolicy> shared;   // --parallel: steps of n requests at [n - 2], by their rows in all
     explicit DraftCost(int max_t) : alone(max_t), shared(7, maya::spec::DraftPolicy(max_t)) {}
     std::string text() const {   // (the log's line: the measured round times by rows, ms (rounds))
         std::string s = "alone " + alone.cost_text();
+        if (automatic) {
+            for (int sample = 0; sample < 2; ++sample)
+                for (int i = 0; i < 3; ++i) {
+                    const auto& band = tune.bands[sample][i];
+                    if (band.rounds == 0) continue;
+                    s += std::string(sample ? " sample" : " greedy") + (i == 0 ? "<8K" : i == 1 ? "<64K" : ">=64K") +
+                         " best=" + maya::ds4::DraftTune::name(band.best) + " rounds=" + std::to_string(band.rounds);
+                }
+        }
         for (size_t i = 0; i < shared.size(); ++i)
             if (!shared[i].cost_text().empty()) s += "; " + std::to_string(i + 2) + " at once " + shared[i].cost_text();
         return s;
@@ -433,7 +457,11 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     RoundLog& rl = round_log();   // (DS4_ROUND_LOG, --spec-eval)
     const long long pos0 = rl.on() ? (long long) m.pos() : 0;
     if (rl.on()) rl.made = -1;
+    using Tune = maya::ds4::DraftTune;
+    Tune::Band* band = nullptr;
+    Tune::Mode mode = Tune::Standard;
     if (drafter) {
+        if (dc) dc->alone.set_context(m.pos());
         std::vector<int> drafts;
         std::vector<float> conf;
         // (the lookup's proposal first: with one, the drafter makes its first row even past the cut - the lazy head
@@ -468,6 +496,16 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         }
         // the round's cut for the lazy drafter: the drafts-cost window keeps the drafts under the floor alone (no
         // running product), the plain cut the product too
+        if (dc && dc->automatic && cum_min < 0) {
+            if (room > m.draft_block()) {
+                band = &dc->tune.band(m.pos(), temperature);
+                mode = band->choose();
+            }
+            // Let the cost policy consider the wider set too. The verifier still
+            // sees the target's unchanged sampling settings on every round.
+            conf_min = mode == Tune::Standard ? 0.5f : 0.35f;
+            if (mode != Tune::Cost) cum_min = conf_min;
+        }
         const bool dc_win = dc != nullptr && cum_min < 0;
         if (!dc_win && cum_min < 0) cum_min = dspark_cum_default();
         const int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
@@ -478,7 +516,6 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         if (lk != nullptr) lk->draft_ms = lk->draft_ms > 0.0 ? 0.9 * lk->draft_ms + 0.1 * (now_ms() - td) : now_ms() - td;
         const int made = (int) drafts.size();
         int keep = 0;
-        if (dc != nullptr) dc->alone.set_context(m.pos());
         if (dc != nullptr && cum_min < 0) {   // (the drafts under the floor; of those, the window that pays best)
             int n = 0;
             while (n < (int) drafts.size() && n < room - 1 && n < maya::spec::DraftPolicy::kMaxT - 1 &&
@@ -519,7 +556,10 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             accepted = acc;
             if (dc != nullptr) {   // (the round's time by its rows, the lookup's windows too; DSpark's drafts' verdicts)
                 dc->alone.observe_cost(keep + 1, now_ms() - t0);
-                if (!from_lk) dc->alone.observe_drafts(conf.data(), keep, acc);
+                if (!from_lk) {
+                    dc->alone.observe_drafts(conf.data(), keep, acc);
+                    if (band) band->observe(mode, acc, now_ms() - t0);
+                }
             }
             if (lk != nullptr) {
                 lk->policy.observe(from_lk, keep + 1, acc, match, now_ms() - t0);
@@ -561,6 +601,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     if (!m.step(tok, true, err)) return false;
     out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
     if (lk != nullptr) lk->policy.observe(false, 1, 0, match, now_ms() - t0);
+    if (band) band->observe(mode, 0, now_ms() - t0);
     if (dc != nullptr && drafter) dc->alone.observe_cost(1, now_ms() - t0);   // (drafted, none verified)
     return true;
 }
@@ -2067,7 +2108,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (lk != nullptr) lk->trust_req = r.trust;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc)) {
+                           off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk,
+                           dc && dc->automatic && (r.conf >= 0 || r.cum >= 0) ? nullptr : dc)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err + " - after " + std::to_string(produced) + " tokens, at position " +
                                 std::to_string(m.pos()) + " of a " + std::to_string(m.max_context()) +
@@ -3887,6 +3929,7 @@ int main(int argc, char** argv) {
     }
 #endif
     maya::ds4::Options o;
+    bool conf_given = false;
     std::string ids_s, dump, eos = "1", ppl;
     int n = 0, window = 16, suffix_draft = 3;
     bool spec = true;
@@ -3938,8 +3981,10 @@ int main(int argc, char** argv) {
             o.dspark = v != "none";   // none: not even loaded
             dspark_on_asked = v == "on";
             dspark_set = true;
-        } else if (a == "--dspark-conf") o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
-        else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val("--suffix-draft").c_str()));
+        } else if (a == "--dspark-conf") {
+            conf_given = true;
+            o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
+        } else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val("--suffix-draft").c_str()));
         else if (a == "--tp") o.tp = std::max(1, std::atoi(val("--tp").c_str()));
         else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
         else if (a == "--threads") o.threads = val("--threads") != "off";
@@ -4133,11 +4178,16 @@ int main(int argc, char** argv) {
     if (suffix_draft > 0)
         lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096);
     std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)
-    if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
+    const char* forced_cost = ds4_env("DS4_DRAFT_COST");
+    const bool adaptive = !forced_cost && !conf_given && !ds4_env("DS4_DSPARK_CUM") && o.seqs == 1 &&
+                          m.draft_block() > 0 && spec_eval_path.empty();
+    if ((adaptive || (forced_cost && std::atoi(forced_cost) != 0)) && m.draft_block() > 0) {
         dc = std::make_unique<DraftCost>(m.verify_max());
-        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (opt-in; the "
-                             "same tokens)\n");
-    } else if (ds4_env("DS4_DRAFT_COST") != nullptr && std::atoi(ds4_env("DS4_DRAFT_COST")) != 0)
+        dc->automatic = adaptive;
+        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: %s\n", adaptive ?
+                     "automatic DSpark windows (0.50, 0.35, cost), by committed tokens/ms" :
+                     "DSpark window by measured cost of its rows");
+    } else if (forced_cost && std::atoi(forced_cost) != 0)
         std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: no DSpark drafter loaded, nothing to size\n");
     if (ds4_env("DS4_RHELPER_SERVE") != nullptr) {   // MAYA_MIXED_HELPER: a lead engine's experts, then the end
         if (!m.rhelper_serve(err)) {

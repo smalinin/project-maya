@@ -219,7 +219,7 @@ struct Rows {
 /// DS4_INDEX_TC=0 off; CUDA (8.0+) with DS4_INDEX_TC=1. The same products, FP32 sums in another order.
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
-                 int kfmt = kKvFp4p, bool tc = true);
+                 int kfmt = kKvFp4p, bool tc = true, bool decode16 = false);
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k) - those above the k-th value, then of the values equal to it the
 /// first, each run in position order (the same every run).  r.k[t] >= r.n[t] takes them all.
@@ -233,6 +233,7 @@ struct TopkScratch {
     int* cnt = nullptr;     // [T][P]
     uint32_t* kth = nullptr;   // [T][P]: each segment's k-th (ordered key)
     int T = 0, P = 0, K = 0;
+    bool decode16 = false;  // CUDA: 2048 candidate blocks of eight, decode only
 };
 constexpr int kTopkSeg = 16384, kTopkSegMin = 32768, kTopkSegMax = 64;
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
@@ -266,10 +267,12 @@ struct AttnRows {
     int gen = 0, t0 = 0, win = 0, R = 0, kcap = 0;
     long long p0 = 0, lo = 0;
 };
+void unpack_selected(const void* ckv, const int* sel, int sel_stride, const AttnRows& a,
+                     int T, const AttnScratch& scr, cudaStream_t s);
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
-                 const Finish* fin = nullptr, bool* fin_done = nullptr);
+                 const Finish* fin = nullptr, bool* fin_done = nullptr, bool reuse_rows = false);
 /// (fin, DS4_FIN_FOLD: the few-queries path's plain kernel applies finish(out vectors, fin) in the same launch and sets
 /// *fin_done; elsewhere *fin_done stays false and the caller runs finish)
 /// Whether sparse_attn (kKvFp4, heads_per_block 0) takes T queries through the few-queries path: the selected rows

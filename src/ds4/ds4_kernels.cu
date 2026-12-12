@@ -1530,7 +1530,7 @@ void index_tc_launch(int gx, int gy, cudaStream_t s, const float* q, const float
 
 // a thread a position: its key row (KF: kKvFp4p packed, or BF16) against every head's query (shared memory), relu,
 // weighted sum
-template <int HD, int KF>
+template <int HD, int KF, bool Fixed = false>
 __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                                                const uint8_t* __restrict__ kc, int heads, int n,
                                                                const int* __restrict__ cand, int cand_stride, int blk,
@@ -1538,6 +1538,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
                                                                long long out_stride) {
     pdl_wait();
     pdl_trigger();
+    if constexpr (Fixed) { heads = 32; blk = 8; n = 16384; }
     extern __shared__ float qs[];   // heads * HD, then heads weights
     const int t = blockIdx.y;
     for (int i = threadIdx.x; i < heads * HD; i += blockDim.x) qs[i] = q[(size_t) t * heads * HD + i];
@@ -1699,6 +1700,97 @@ __device__ __forceinline__ uint32_t topk_block(int n, int k, Key key, Emit emit)
     }
     return thr;
 }
+
+#if !defined(MAYA_USE_HIP)
+// One row of 2048 candidate blocks of eight. Each warp owns 512 consecutive
+// positions, keeping 16 keys per lane for all four radix passes and emission.
+__global__ void __launch_bounds__(1024) topk_16k_kernel(const float* vals, long long stride, Rows r,
+                                                       const int* cand, int cand_stride, int* out, int out_stride) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int k = r.k[t], start = w * 512 + lane;
+    vals += t * stride;
+    cand += (size_t) t * cand_stride;
+    out += (size_t) t * out_stride;
+    unsigned keys[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) keys[j] = ord_key(vals[start + j * 32]);
+    __shared__ unsigned hist[8][256], counts[32], prefix, remaining;
+    if (tid == 0) { prefix = 0; remaining = k; }
+    __syncthreads();
+    unsigned mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        const unsigned p = prefix, rank = remaining;
+        hist[tid >> 8][tid & 255] = hist[(tid >> 8) + 4][tid & 255] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if ((keys[j] & mask) == p) atomicAdd(&hist[w & 7][(keys[j] >> shift) & 255], 1u);
+        __syncthreads();
+        // Descending inclusive prefix over 256 bins. Only the bin containing rank writes.
+        unsigned n = 0, sum = 0;
+        if (tid < 256) {
+#pragma unroll
+            for (int b = 0; b < 8; ++b) n += hist[b][255 - tid];
+            sum = n;
+#pragma unroll
+            for (int d = 1; d < 32; d *= 2) {
+                unsigned v = __shfl_up_sync(0xffffffffu, sum, d);
+                if (lane >= d) sum += v;
+            }
+            if (lane == 31) counts[w] = sum;
+        }
+        __syncthreads();
+        if (tid < 256) {
+            for (int u = 0; u < w; ++u) sum += counts[u];
+            if (sum >= rank && sum - n < rank) {
+                prefix = p | (unsigned(255 - tid) << shift);
+                remaining = rank - (sum - n);
+            }
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    // Both counts fit in 16 bits. Scan the 32 warp totals together, then
+    // emit > threshold before ties, in original candidate order within each.
+    const unsigned thr = prefix, ties = remaining;
+    unsigned total = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        total += __popc(__ballot_sync(0xffffffffu, keys[j] > thr));
+        total += unsigned(__popc(__ballot_sync(0xffffffffu, keys[j] == thr))) << 16;
+    }
+    if (lane == 0) counts[w] = total;
+    __syncthreads();
+    if (w == 0) {
+        const unsigned orig = counts[lane];
+        unsigned v = orig;
+#pragma unroll
+        for (int d = 1; d < 32; d *= 2) {
+            unsigned a = __shfl_up_sync(0xffffffffu, v, d);
+            if (lane >= d) v += a;
+        }
+        counts[lane] = v - orig;
+    }
+    __syncthreads();
+    const unsigned below = (1u << lane) - 1;
+    unsigned gt = counts[w] & 65535, eq = counts[w] >> 16;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const unsigned g = __ballot_sync(0xffffffffu, keys[j] > thr);
+        const unsigned e = __ballot_sync(0xffffffffu, keys[j] == thr);
+        const unsigned pos = eq + __popc(e & below);
+        if (keys[j] > thr || (keys[j] == thr && pos < ties)) {
+            const int i = start + j * 32;
+            const unsigned slot = keys[j] > thr ? gt + __popc(g & below) : k - ties + pos;
+            out[slot] = cand[i / 8] * 8 + i % 8;
+        }
+        gt += __popc(g);
+        eq += __popc(e);
+    }
+}
+#endif
 
 // a block a row: the k-th largest key by four 8-bit radix passes, then everything above it and enough of its ties
 __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ vals, long long stride, Rows r,
@@ -4701,7 +4793,7 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
-                 int kfmt, bool tc) {
+                 int kfmt, bool tc, bool decode16) {
     if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 index_score: %d heads of %d (keys %d) not covered\n", heads, hd, kfmt);
         return;
@@ -4789,6 +4881,14 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         }
     }
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
+#if !defined(MAYA_USE_HIP)
+    // Keep the order of the CUDA-core dot products, even at the last partial block.
+    if (decode16 && T <= 5 && !lim.gen && cand && blk == 8 && heads == 32 && n == 16384 && kfmt == kKvFp4p) {
+        pdl_launch(index_score_kernel<128, kKvFp4p, true>, dim3(128, T), 128, smem, s, q, w, (const uint8_t*) k,
+                   heads, n, cand, cand_stride, blk, lim, out, out_stride);
+        return;
+    }
+#endif
     const dim3 grid(cdiv(n, kThreads), T);
     if (kfmt == kKvFp4p)
         pdl_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads, n, cand,
@@ -4816,6 +4916,16 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
             }
             nmax = std::max(nmax, n), kmax = std::max(kmax, k);
         }
+#if !defined(MAYA_USE_HIP)
+        if (sc->decode16 && cand && blk == 8 && !r.gen && nmax == 16384 && kmax <= sc->K) {
+            bool full = true;
+            for (int t = 0; t < T; ++t) full &= r.n[t] == 16384 && r.k[t] > 0 && r.k[t] < 16384;
+            if (full) {
+                pdl_launch(topk_16k_kernel, T, 1024, 0, s, vals, stride, r, cand, cand_stride, out, out_stride);
+                return;
+            }
+        }
+#endif
         if (nmax >= kTopkSegMin && kmax <= sc->K) {
             const int P = std::min(sc->P, std::max(2, (nmax + kTopkSeg - 1) / kTopkSeg));
             pdl_launch(topk_seg_kernel, dim3(P, T), 1024, 0, s, vals, stride, r, P, sc->K, sc->val, sc->idx, sc->cnt, sc->kth);
@@ -5219,9 +5329,15 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
     return T <= kAttnScratchT && attn_scr_fits(T, sel_stride, scr);
 }
 
+void unpack_selected(const void* ckv, const int* sel, int sel_stride, const AttnRows& a,
+                     int T, const AttnScratch& scr, cudaStream_t s) {
+    pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel,
+               sel_stride, a, scr.cap, scr.rows);
+}
+
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done) {
+                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done, bool reuse_rows) {
     if (fin_done != nullptr) *fin_done = false;
     if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
@@ -5263,8 +5379,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     // the BF16 rows' kernel itself (heads_per_block -1: this way at any T)
     const bool few = heads_per_block == -1 || (heads_per_block == 0 && T <= kAttnScratchT);   // (0: attn_few)
     if (few && attn_scr_fits(T, sel_stride, scr)) {
-        pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
-                   scr->cap, scr->rows);
+        if (!reuse_rows) unpack_selected(ckv, sel, sel_stride, a, T, *scr, s);
 #if !defined(MAYA_USE_HIP)
         if (T == 1)   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
             pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
