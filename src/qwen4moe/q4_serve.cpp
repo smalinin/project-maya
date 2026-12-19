@@ -2696,10 +2696,12 @@ int serve_session::run() {
                        num((double) (v.weights + v.drafter) / k_gib, 2).c_str(), (long long) v.ctx,
                        num((double) v.kv / k_gib, 2).c_str()));
             s += strf("VRAM dev=%d pci=%s%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=%llu act=%llu "
-                      "drafter=%llu window=0 pool=%llu tail=0 borrow=0 vision=0 slots=%llu layers=%d-%d ctx=%lld\n",
+                      "prompt=%llu verify=%llu drafter=%llu window=0 pool=%llu tail=0 borrow=0 vision=0 "
+                      "slots=%llu layers=%d-%d ctx=%lld\n",
                       v.dev, v.pci.empty() ? "-" : v.pci.c_str(), v.integrated ? " integrated=1" : "",
                       (unsigned long long) v.total, (unsigned long long) v.free, (unsigned long long) v.weights,
                       (unsigned long long) v.kv, (unsigned long long) v.kv_ram, (unsigned long long) v.act,
+                      (unsigned long long) v.prompt, (unsigned long long) v.verify,
                       (unsigned long long) v.drafter, (unsigned long long) v.pool, (unsigned long long) v.slots,
                       v.layer_a, v.layer_b, (long long) v.ctx);
         }

@@ -728,7 +728,11 @@ class dev_backend final : public q4::backend {
                 vr.free       = dj.mem_free;
                 vr.kv         = pt.kv_vram_bytes;
                 vr.kv_ram     = pt.kv_ram_bytes;
-                vr.act        = pt.alloc_bytes > pt.kv_vram_bytes ? (pt.alloc_bytes - pt.kv_vram_bytes) : 0;
+                vr.prompt     = pt.pipeline_bytes;
+                vr.verify     = pt.verify_bytes;
+                vr.drafter    = pt.draft_bytes;  // MTP weights are added separately below.
+                const uint64_t classified = vr.kv + vr.prompt + vr.verify + vr.drafter;
+                vr.act        = pt.alloc_bytes > classified ? pt.alloc_bytes - classified : 0;
                 vr.layer_a    = pt.il0;
                 vr.layer_b    = pt.il1;
                 vr.ctx        = opt.n_ctx;
@@ -2225,6 +2229,7 @@ class dev_backend final : public q4::backend {
         uint64_t              alloc_bytes   = 0;
         uint64_t              kv_vram_bytes = 0;
         uint64_t              kv_ram_bytes  = 0;
+        uint64_t              pipeline_bytes = 0, verify_bytes = 0, draft_bytes = 0;
         std::vector<void *>   taps_dev;
         std::map<uint64_t, int> graphs_map;
         bool                  graphs = false;
@@ -3462,6 +3467,8 @@ class dev_backend final : public q4::backend {
             pt.f.mtp       = pt.has_mtp;
             pt.f.tiers     = tiers_.get();
 
+            // take() counts device allocations only, excluding any pinned host hop buffers.
+            const uint64_t before_pipeline = pt.alloc_bytes;
             pt.rec_slots.resize((size_t) pipe_slots_, nullptr);
             for (int s = 0; s < pipe_slots_; ++s) {
                 pt.rec_slots[(size_t) s] = static_cast<uint8_t *>(take(pt, lay.bytes, "the step record"));
@@ -3511,6 +3518,7 @@ class dev_backend final : public q4::backend {
                 }
             }
 
+            pt.pipeline_bytes = pt.alloc_bytes - before_pipeline;
             const uint64_t b_state = pt.sl.slot_bytes * (uint64_t) n_s_;
             pt.f.state             = static_cast<uint8_t *>(take(pt, b_state, "the sequences' state"));
             pt.kv_vram_bytes      += b_state;
@@ -3518,6 +3526,7 @@ class dev_backend final : public q4::backend {
             if (win_cap_ >= 2) {
                 const uint64_t b_win = pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1);
                 pt.f.win             = static_cast<uint8_t *>(take(pt, b_win, "the verify window snapshots"));
+                pt.verify_bytes      = b_win;
                 ops_->fill(pt.L, pt.f.win, 0, (size_t) b_win);
             }
             if (pt.has_attn && kv_bytes[(size_t) d] > 0) {
@@ -3664,12 +3673,14 @@ class dev_backend final : public q4::backend {
                 }
             }
             if (pt.has_mtp) {
+                const uint64_t before_draft = pt.alloc_bytes;
                 draft_buf_ = static_cast<uint8_t *>(
                     take(pt, 128 + 64 * (uint64_t) Q4A_DRAFT_K * sizeof(q4a_top), "the MTP draft pick scratch"));
                 if (pt.sl.pool.size() > hp.n_layer && pt.sl.pool[hp.n_layer] != q4_none) {
                     const uint64_t pb = (uint64_t) hp.kpool * q4_kv_row_bytes(kv_type_, (int32_t) hp.indexer_head_size);
                     mtp_pool_save_    = static_cast<uint8_t *>(take(pt, pb, "the MTP pool save"));
                 }
+                pt.draft_bytes = pt.alloc_bytes - before_draft;
             }
             if (!mm_reserved) {
                 reserve_mm(d);
@@ -4009,7 +4020,8 @@ class dev_backend final : public q4::backend {
                 }
             }
             pt.allocs.clear();
-            pt.alloc_bytes = 0;
+            pt.alloc_bytes = pt.kv_vram_bytes = pt.kv_ram_bytes = 0;
+            pt.pipeline_bytes = pt.verify_bytes = pt.draft_bytes = 0;
             pt.rec_slots.clear();
             pt.hop_in.clear();
             if (pt.hop_out_pinned) {

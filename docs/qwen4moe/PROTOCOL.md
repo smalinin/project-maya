@@ -909,7 +909,7 @@ the turn token itself.
   layers=<a>-<b> ctx=<tokens> total=<B> free=<B> weights=<B> pool=<B> slots=<n> kv=<B> kv_ram=<B> act=<B>
   prompt=<B> verify=<B> drafter=<B>`. The trunk layer range is half-open. The server matches the PCI address to
   telemetry when available. `slots` counts resident trunk experts. The byte counts separate dense weights,
-  the expert pool, device KV pages and index buffers, recurrent state and scratch (`act`), step/pipeline buffers
+  the expert pool, device KV pages, index buffers and recurrent state (`kv`), scratch (`act`), step/pipeline buffers
   (`prompt`), verify snapshots and MTP weights plus private scratch. MTP's KV is included in KV, not in `drafter`.
   `kv_ram` is pinned host KV and is excluded from the VRAM bar. Prompt lookup runs on the CPU and has no GPU
   drafter bytes, even when the GPUs hold verification buffers. The CPU backend does not emit VRAM lines.

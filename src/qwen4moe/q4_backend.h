@@ -67,8 +67,10 @@ struct backend_vram {
     uint64_t    weights    = 0;   // dense trunk weights
     uint64_t    kv         = 0;   // KV cache + state slots + raw indexer keys in VRAM
     uint64_t    kv_ram     = 0;   // KV pages / raw indexer keys in pinned RAM
-    uint64_t    act        = 0;   // working buffers / scratch / record / logits
-    uint64_t    drafter    = 0;   // MTP block weights
+    uint64_t    act        = 0;   // remaining working buffers / scratch / logits
+    uint64_t    prompt     = 0;   // step records and device-side pipeline transfers
+    uint64_t    verify     = 0;   // verify window snapshots, also used by prompt lookup
+    uint64_t    drafter    = 0;   // MTP block weights and private scratch
     uint64_t    pool       = 0;   // routed expert pool on this device
     uint64_t    slots      = 0;   // routed expert slots on this device
     int32_t     layer_a    = 0;   // first layer (inclusive)

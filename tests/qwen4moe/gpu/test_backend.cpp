@@ -1062,6 +1062,16 @@ void test_multi_gpu(const std::string & name) {
     q4::gpu_backend_options o2 = o1;
     o2.devices                 = {0, 1};
     auto          g2           = q4::make_gpu_backend(*m, o2);
+    const auto & devices = g2->info().vram;
+    CHECK(devices.size() == 2, "multi: expected two device memory reports");
+    uint64_t reported = 0, draft = 0;
+    for (const auto & vr : devices) {
+        CHECK(vr.prompt > 0 && vr.verify > 0, "multi: missing pipeline or verification memory on GPU %d", vr.dev);
+        reported += vr.weights + vr.pool + vr.kv + vr.act + vr.prompt + vr.verify + vr.drafter;
+        draft += vr.drafter;
+    }
+    CHECK((draft > 0) == o2.mtp, "multi: MTP memory inconsistent with drafter selection");
+    CHECK(reported <= g2->memory().vram_used, "multi: duplicate VRAM accounting");
     const int32_t s2           = g2->seq_new();
     const std::vector<float> r2_prompt = append(*g2, s2, prompt, q4::logits_mode::last, 3);
     {
