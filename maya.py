@@ -18049,10 +18049,7 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     if config_family(prev) != "nemochonk":
         prev = {}
     inst = prev.get("installer") or {}
-    a.gpus_before = prev.get("gpu")
-
-    pc = check_pc(a, "nemochonk")                      # 1
-    step(2, "your choices")                            # 2
+    # Show Add downloaded model immediately after the family, before check_pc asks which GPUs to use.
     choice = choose_nemochonk_quant(a, prev)
     linked = choice if isinstance(choice, dict) else None
     key = None if linked else choice
@@ -18062,6 +18059,9 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
         prev = next((c for c in map(read_json, configs()) if config_family(c) == "nemochonk" and
                      (c.get("installer") or {}).get("nemochonk_quant") == key), {})
         inst = prev.get("installer") or {}
+    a.gpus_before = prev.get("gpu")
+    pc = check_pc(a, "nemochonk")                      # 1
+    step(2, "your choices")                            # 2
     prev_args = [str(x) for x in (prev.get("args") or [])]
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "auto"

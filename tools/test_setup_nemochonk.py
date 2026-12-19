@@ -740,6 +740,16 @@ class NemoChonkPlatformSetup(unittest.TestCase):
                 self.assertEqual(maya.choose_nemochonk_quant(a_dir, {}), "maya-m")
             m_choose.assert_not_called()
 
+    def test_add_downloaded_model_precedes_gpu_selection(self):
+        a = SimpleNamespace(yes=False, backend="cuda")
+        with mock.patch.object(maya, "setup_gpus", return_value=[]), \
+             mock.patch.object(maya, "choose", side_effect=KeyboardInterrupt) as menu, \
+             mock.patch.object(maya, "check_pc") as check_pc:
+            with self.assertRaises(KeyboardInterrupt):
+                maya.set_up_nemochonk(a, {})
+        check_pc.assert_not_called()
+        self.assertEqual(menu.call_args.args[2][0][0], "0) Add downloaded model")
+
     def test_link_nemochonk_with_external_mtp_and_vision(self):
         from test_setup_glm_local import gguf
         with tempfile.TemporaryDirectory() as td:

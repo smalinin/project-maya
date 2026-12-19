@@ -261,6 +261,7 @@ class ModelName(unittest.TestCase):
                     patch.object(maya, "set_up_mm3", return_value=None), \
                     patch.object(maya, "set_up_qwen", return_value=None), \
                     patch.object(maya, "set_up_qwen4moe", return_value=None), \
+                    patch.object(maya, "choose_nemochonk_quant", return_value="maya-l"), \
                     patch("step5.setup_local.setup", return_value=None), \
                     patch("ergo.setup_local.setup", return_value=None), \
                     patch.object(maya, "choose_model", return_value=("download", "Maya-S-v2-IQ2_XXS")), \
