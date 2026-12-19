@@ -647,6 +647,15 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     return None
 
 
+NC_FLASH_SHOWN = "NemoChonk Flash 422B-A24B"
+
+
+def is_nemochonk_flash(cfg: dict) -> bool:
+    inst = cfg.get("installer") or {}
+    return (inst.get("family") == "nemochonk" and inst.get("variant") == "flash") or \
+        Path(str(cfg.get("exe", ""))).stem == "maya-nemochonk-flash"
+
+
 def family_of(cfg: dict) -> str:
     """"minimax" for a MiniMax-M3.1-Flash config (maya-mm3), "qwen" for CYBER-FROST-3.8-PS (the `maya` engine with its
     n-gram table, --ple-gguf), "qwen4moe" for Qwen4-35B-A3B (maya-qwen4moe, its GGUF read in place), "hy4" for
@@ -833,6 +842,9 @@ def config_label(cfg: dict) -> str | None:
         return None
     if cfg["installer"].get("local_model") and family_of(cfg) in ("hy4", "ik2"):
         return cfg["installer"]["local_model"]
+    if is_nemochonk_flash(cfg):
+        quant = str(cfg["installer"].get("quant") or "").removeprefix("NemoChonk-Flash-422B-A24B-Preview-")
+        return NC_FLASH_SHOWN + (SEP + quant if quant else "")
     if is_glm53(cfg):
         what = glm53_quant(config_key(cfg))
         return _g53.LABEL + (SEP + what if what else "")

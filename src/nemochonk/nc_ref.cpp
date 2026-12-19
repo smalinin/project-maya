@@ -512,7 +512,8 @@ struct ref_engine::impl {
                 for (int64_t i = 0; i < K; ++i) { qn[(size_t) i] *= 1.0f / std::sqrt((float) K); }
                 const float g = l.ssm_a[(size_t) hh] *
                                 softplusf_(decay_log[(size_t) (t * h + hh)] + l.ssm_dt[(size_t) hh]);
-                const float decay = std::exp(std::max(g, -80.0f));  // exp(g) where g is negative
+                const float decay = std::exp(hp.ssm_decay_min < 0.0f
+                    ? std::min(0.0f, std::max(g, hp.ssm_decay_min)) : std::max(g, -80.0f));
                 float * sm = gs.s.data() + (size_t) (hh * v * K);
                 for (int64_t q = 0; q < v * K; ++q) { sm[q] *= decay; }
                 for (int64_t step = 0; step < R; ++step) {
@@ -815,9 +816,14 @@ struct ref_engine::impl {
                 for (int64_t i = 0; i < T * F; ++i) { act[(size_t) i] = clamped_relu2f_(act[(size_t) i], 16.0f); }
                 matmul(l.ffn_down, act.data(), F, T, ffn_out.data(), E);
             } else {
-                std::vector<float> shortcut_norm((size_t) (T * E));
-                rms_norm_rows(shortcut_in.data(), l.ffn_pre_exp_norm, T, shortcut_norm.data());
-                moe_forward(l, normed_ffn.data(), shortcut_norm.data(), T, ffn_out.data());
+                std::vector<float> shortcut_norm;
+                const float * routed = normed_ffn.data();
+                if (!l.ffn_pre_exp_norm.empty()) {
+                    shortcut_norm.resize((size_t) (T * E));
+                    rms_norm_rows(shortcut_in.data(), l.ffn_pre_exp_norm, T, shortcut_norm.data());
+                    routed = shortcut_norm.data();
+                }
+                moe_forward(l, normed_ffn.data(), routed, T, ffn_out.data());
             }
             for (int64_t i = 0; i < T * E; ++i) { res[(size_t) i] += ffn_out[(size_t) i]; }
         }

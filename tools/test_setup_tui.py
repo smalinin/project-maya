@@ -261,7 +261,7 @@ class ModelName(unittest.TestCase):
                     patch.object(maya, "set_up_mm3", return_value=None), \
                     patch.object(maya, "set_up_qwen", return_value=None), \
                     patch.object(maya, "set_up_qwen4moe", return_value=None), \
-                    patch.object(maya, "choose_nemochonk_quant", return_value="maya-l"), \
+                    patch.object(maya, "set_up_nemochonk", return_value=None), \
                     patch("step5.setup_local.setup", return_value=None), \
                     patch("ergo.setup_local.setup", return_value=None), \
                     patch.object(maya, "choose_model", return_value=("download", "Maya-S-v2-IQ2_XXS")), \
@@ -368,6 +368,62 @@ class Screen(unittest.IsolatedAsyncioTestCase):
                     await pilot.pause(0.02)
         self.assertEqual(app.return_value, ("done", ("deepseek", None)))
         bridge.log.close()
+
+    async def test_flash_local_only_menu_and_optional_files(self):
+        from test_setup_nemochonk_flash import make
+        folder = Path(self.dir.name) / "flash"
+        model = make(folder / "trunk.gguf")
+        make(folder / "draft.gguf", mtp=True)
+        (folder / "chat_template.jinja").write_text("[MODEL_SETTINGS][INST]")
+        a = SimpleNamespace(model=None, gguf_dir=None, draft=None, model_dir=None, yes=False,
+                            models_dir=str(Path(self.dir.name) / "models"))
+
+        def body():
+            return maya.choose_nemochonk_flash(a, {}) if maya.choose_family(a, {}) == maya.NC_FLASH else None
+
+        bridge = Bridge(self.log)
+        self.addCleanup(bridge.log.close)
+        S.UI = bridge
+        app = T.SetupApp(bridge, body, "1.0", "./maya.sh", self.log)
+        async with app.run_test(size=(110, 40)) as pilot:
+            async def until(question):
+                deadline = time.monotonic() + 10
+                while app.pending is None or question not in str(app.query_one("#ask").border_title):
+                    self.assertLess(time.monotonic(), deadline, question)
+                    await pilot.pause(0.02)
+
+            with patch.object(maya.S, "gpus", return_value=[]), patch.object(maya, "mem_gb", return_value=(189, 170)):
+                await until("Model?")
+                options = app.query_one("#options")
+                idx = next(i for i in range(options.option_count)
+                           if maya.Q.NC_FLASH_SHOWN in str(options.get_option_at_index(i).prompt))
+                options.highlighted = idx
+                await pilot.press("enter")
+                await until("Which files")
+                await pilot.press("escape")
+                await until("Model?")
+                self.assertEqual(app.query_one("#options").highlighted, idx)
+                await pilot.press("enter")
+                await until("Which files")
+                await pilot.press("0")
+                await until("Directory with downloaded model files")
+                app.query_one("#text-answer", T.Input).value = str(folder)
+                await pilot.press("enter")
+                await until("Detected model files")
+                self.assertEqual(app.query_one("#options").option_count, 4)
+                await pilot.press("2")
+                await until("Drafter file?")
+                await pilot.press("3")  # None
+                await until("Detected model files")
+                await pilot.press("4")  # Link files
+                deadline = time.monotonic() + 10
+                while app.return_value is None:
+                    self.assertLess(time.monotonic(), deadline)
+                    await pilot.pause(0.02)
+        status, linked = app.return_value
+        self.assertEqual(status, "done")
+        self.assertEqual(linked["model"].resolve(), model)
+        self.assertNotIn("drafter", linked)
 
     async def test_add_downloaded_model_accepts_path_and_returns_to_files_menu(self):
         a = SimpleNamespace(models_dir=str(Path(self.dir.name) / "models"), copy=False, yes=False)
@@ -864,8 +920,14 @@ class Screen(unittest.IsolatedAsyncioTestCase):
                     await pilot.pause(0.05)
                 self.assertEqual(app.state[T.SERVE], "ready")
                 bridge.stop()
+                # Process the child exit while the tabs still exist.
+                deadline = time.monotonic() + 10
+                while app.state[T.SERVE] == "ready":
+                    self.assertLess(time.monotonic(), deadline, "missing server exit event")
+                    await pilot.pause(0.05)
         finally:
             httpd.shutdown()
+            httpd.server_close()
         bridge.finish(10)
         bridge.log.close()
 

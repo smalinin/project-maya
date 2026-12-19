@@ -516,11 +516,6 @@ function UpdateCard() {
     title = "Up to date";
     text = `v${u.current} is the latest release. Checked on GitHub${when ? ` at ${when}` : ""}.`;
     acts = again("Check again");
-  } else if (eng.engine_kind === "nemochonk") {
-    const cpu = nemochonkOnCpu(eng), t = eng.kv_type || (cpu ? "f32" : eng.kv);
-    kv = `${{f32: "32-bit (FP32)", f16: "16-bit (F16)", q8: "8-bit (Q8)"}[t] || t}, ` +
-         `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}` : "all in VRAM"}` +
-         " (8 attention layers; the other 40 keep a fixed-size state)";
   } else {
     title = "Checking for updates…";
   }
@@ -561,9 +556,10 @@ export function facts() {   // (exported for serve/test_dashboard.py)
          " (10 attention layers; the other 30 keep a fixed-size state)";
   } else if (eng.engine_kind === "nemochonk") {
     const cpu = nemochonkOnCpu(eng), t = eng.kv_type || (cpu ? "f32" : eng.kv);
+    const streamed = (m.gpu_map || []).some((g) => g.kv_ram > 0);
     kv = `${{f32: "32-bit (FP32)", f16: "16-bit (F16)", q8: "8-bit (Q8)"}[t] || t}, ` +
-         `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}` : "all in VRAM"}` +
-         " (8 attention layers; the other 40 keep a fixed-size state)";
+         `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}` : streamed ? "in VRAM and pinned RAM" : "all in VRAM"}` +
+         ` (${eng.nc_flash ? 12 : 8} attention layers and 40 fixed-size states)`;
   } else {
     const k = (eng.engine_kind === "mm3"   // (MiniMax's: maya-mm3's KV formats)
       ? {bf16: "16-bit (BF16)", int8: "8-bit (INT8)", fp8: "8-bit (FP8)", fp4: "4-bit (FP4)", nvfp4: "4-bit (NVFP4)",
@@ -582,7 +578,7 @@ export function facts() {   // (exported for serve/test_dashboard.py)
   return [
     ["Version", ver ? `Project Maya v${ver}${eng.version ? ` · engine ${eng.version}` : ""}` : null],
     ["Model", eng.model || S.health.model],
-    ["Engine", eng.engine_kind ? (ENGINES[eng.engine_kind] || eng.engine_kind) : null],
+    ["Engine", eng.nc_flash ? "NemoChonk Flash (maya-nemochonk-flash)" : eng.engine_kind ? (ENGINES[eng.engine_kind] || eng.engine_kind) : null],
     // Keep these notices identical to each engine's --version output (LICENSES.md).
     ["Licence", eng.engine_kind === "qwen4moe"
                 ? "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya"

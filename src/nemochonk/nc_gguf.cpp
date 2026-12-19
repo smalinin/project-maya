@@ -969,6 +969,47 @@ bool gguf_model_file::is_mapped() const {
     return false;
 }
 
+void gguf_model_file::sequential_read(bool enable) {
+#if defined(__linux__)
+    const long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
+    reclaim_uploads_ = enable && pages > 0 && page_size > 0 &&
+                       file_bytes() > (uint64_t) pages * (uint64_t) page_size;
+    // During GPU upload the mapped model can exceed host RAM. Allow clean pages
+    // to be reclaimed promptly, then restore random access for any SSD experts.
+    for (const auto & p : parts_) {
+        if (p && p->data()) {
+            (void) madvise(const_cast<uint8_t *>(p->data()), (size_t) p->size(),
+                           enable ? MADV_SEQUENTIAL : MADV_NORMAL);
+        }
+    }
+#else
+    (void) enable;
+#endif
+}
+
+void gguf_model_file::release_uploaded(const gguf_tensor * t) const {
+#if defined(__linux__)
+    // Drop only whole clean pages of a fully uploaded tensor. MADV_DONTNEED
+    // releases this process's PTEs; fadvise lets Linux discard the file cache.
+    if (!reclaim_uploads_ || !t || !t->data || t->part >= parts_.size()) { return; }
+    const auto & part = parts_[t->part];
+    if (!part || t->file_offset >= part->size() || t->data != part->data() + t->file_offset) { return; }
+    const long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) { return; }
+    const uint64_t start = (t->file_offset + ps - 1) / ps * ps;
+    const uint64_t end = (t->file_offset + t->nbytes) / ps * ps;
+    if (end <= start || end > part->size()) { return; }
+    (void) madvise(const_cast<uint8_t *>(part->data()) + start, end - start, MADV_DONTNEED);
+    const int fd = ::open(part->path().c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void) posix_fadvise(fd, start, end - start, POSIX_FADV_DONTNEED);
+        ::close(fd);
+    }
+#else
+    (void) t;
+#endif
+}
+
 void gguf_model_file::unmap_files() {
     parts_.clear();
     for (gguf_tensor & t : tensors_) {

@@ -58,8 +58,9 @@ std::unique_ptr<mmproj> mmproj::load(const std::string & path, const mmproj_opti
     if (!f->get("clip.projector_type", proj)) {
         f->get("nemochonk.vision_encoder.mm_projector_id", proj);
     }
-    if (!proj.empty() && proj != "nemochonk" && proj != "patch_merge") {
-        throw error("mmproj: unsupported projector type '" + proj + "' (expected 'nemochonk' or 'patch_merge')");
+    const bool pixtral = proj == "pixtral";
+    if (!proj.empty() && !pixtral && proj != "nemochonk" && proj != "patch_merge") {
+        throw error("mmproj: unsupported projector type '" + proj + "' (expected 'nemochonk', 'pixtral' or 'patch_merge')");
     }
     hp.projector = proj.empty() ? "nemochonk" : proj;
 
@@ -89,7 +90,7 @@ std::unique_ptr<mmproj> mmproj::load(const std::string & path, const mmproj_opti
     get_u32("clip.vision.spatial_merge_size", "nemochonk.vision_encoder.spatial_merge_size", hp.spatial_merge_size);
     get_u32("clip.vision.projection_dim", nullptr, hp.n_out);
     get_u32("nemochonk.vision_encoder.num_channels", nullptr, hp.n_channels);
-    get_f32("clip.vision.rope.freq_base", "nemochonk.vision_encoder.rope_theta", hp.rope_theta);
+    get_f32("clip.vision.rope.freq_base", pixtral ? "clip.rope.freq_base" : "nemochonk.vision_encoder.rope_theta", hp.rope_theta);
     get_f32("clip.vision.attention.layer_norm_epsilon", nullptr, hp.eps);
     get_bool("nemochonk.vision_encoder.add_pre_mm_projector_layer_norm", nullptr, hp.pre_proj_norm);
     get_bool("nemochonk.vision_encoder.adapter_bias", nullptr, hp.adapter_bias);
@@ -128,7 +129,12 @@ std::unique_ptr<mmproj> mmproj::load(const std::string & path, const mmproj_opti
     }
 
     mmproj_tensors & w = mp->w_;
-    w.patch_conv = req_tensor(*f, "vision_encoder.patch_conv.weight");
+    // llama.cpp Pixtral exports the same ViT under v.* / mm.* names.
+    if (pixtral && f->tensor("v.token_embd.img_break")) {
+        w.image_break = req_tensor(*f, "v.token_embd.img_break");
+        check_1d(w.image_break, hp.n_out);
+    }
+    w.patch_conv = req_tensor(*f, pixtral ? "v.patch_embd.weight" : "vision_encoder.patch_conv.weight");
     const int64_t patch_in = (int64_t) hp.n_channels * (int64_t) hp.patch_size * (int64_t) hp.patch_size;
     if (!((w.patch_conv->n_dims == 4 && w.patch_conv->ne[0] == (int64_t) hp.patch_size &&
            w.patch_conv->ne[1] == (int64_t) hp.patch_size && w.patch_conv->ne[2] == (int64_t) hp.n_channels &&
@@ -138,22 +144,22 @@ std::unique_ptr<mmproj> mmproj::load(const std::string & path, const mmproj_opti
         throw error("mmproj: patch_conv.weight has unexpected shape " + w.patch_conv->shape_str());
     }
 
-    w.ln_pre = req_tensor(*f, "vision_encoder.ln_pre.weight");
+    w.ln_pre = req_tensor(*f, pixtral ? "v.pre_ln.weight" : "vision_encoder.ln_pre.weight");
     check_1d(w.ln_pre, (int64_t) hp.n_embd);
 
     w.layers.resize(hp.n_layer);
     for (uint32_t i = 0; i < hp.n_layer; ++i) {
-        const std::string p = "vision_encoder.transformer.layers." + std::to_string(i) + ".";
+        const std::string p = (pixtral ? "v.blk." : "vision_encoder.transformer.layers.") + std::to_string(i) + ".";
         mmproj_layer & l = w.layers[i];
-        l.attn_norm = req_tensor(*f, p + "attention_norm.weight");
-        l.wq        = req_tensor(*f, p + "attention.wq.weight");
-        l.wk        = req_tensor(*f, p + "attention.wk.weight");
-        l.wv        = req_tensor(*f, p + "attention.wv.weight");
-        l.wo        = req_tensor(*f, p + "attention.wo.weight");
-        l.ffn_norm  = req_tensor(*f, p + "ffn_norm.weight");
-        l.w1        = req_tensor(*f, p + "feed_forward.w1.weight");
-        l.w2        = req_tensor(*f, p + "feed_forward.w2.weight");
-        l.w3        = req_tensor(*f, p + "feed_forward.w3.weight");
+        l.attn_norm = req_tensor(*f, p + (pixtral ? "ln1.weight" : "attention_norm.weight"));
+        l.wq        = req_tensor(*f, p + (pixtral ? "attn_q.weight" : "attention.wq.weight"));
+        l.wk        = req_tensor(*f, p + (pixtral ? "attn_k.weight" : "attention.wk.weight"));
+        l.wv        = req_tensor(*f, p + (pixtral ? "attn_v.weight" : "attention.wv.weight"));
+        l.wo        = req_tensor(*f, p + (pixtral ? "attn_out.weight" : "attention.wo.weight"));
+        l.ffn_norm  = req_tensor(*f, p + (pixtral ? "ln2.weight" : "ffn_norm.weight"));
+        l.w1        = req_tensor(*f, p + (pixtral ? "ffn_gate.weight" : "feed_forward.w1.weight"));
+        l.w2        = req_tensor(*f, p + (pixtral ? "ffn_down.weight" : "feed_forward.w2.weight"));
+        l.w3        = req_tensor(*f, p + (pixtral ? "ffn_up.weight" : "feed_forward.w3.weight"));
         check_1d(l.attn_norm, (int64_t) hp.n_embd);
         check_2d(l.wq, (int64_t) hp.n_embd, (int64_t) hp.n_embd);
         check_2d(l.wk, (int64_t) hp.n_embd, (int64_t) hp.n_embd);
@@ -166,21 +172,21 @@ std::unique_ptr<mmproj> mmproj::load(const std::string & path, const mmproj_opti
     }
 
     if (hp.pre_proj_norm) {
-        w.pre_proj_norm = req_tensor(*f, "pre_mm_projector_norm.weight");
+        w.pre_proj_norm = req_tensor(*f, pixtral ? "mm.input_norm.weight" : "pre_mm_projector_norm.weight");
         check_1d(w.pre_proj_norm, (int64_t) hp.n_embd);
     } else {
-        w.pre_proj_norm = f->tensor("pre_mm_projector_norm.weight");
+        w.pre_proj_norm = f->tensor(pixtral ? "mm.input_norm.weight" : "pre_mm_projector_norm.weight");
         if (w.pre_proj_norm) { check_1d(w.pre_proj_norm, (int64_t) hp.n_embd); }
     }
 
     if (hp.spatial_merge_size > 1) {
-        w.patch_merger = req_tensor(*f, "patch_merger.merging_layer.weight");
+        w.patch_merger = req_tensor(*f, pixtral ? "mm.patch_merger.weight" : "patch_merger.merging_layer.weight");
         const int64_t m2 = (int64_t) hp.spatial_merge_size * (int64_t) hp.spatial_merge_size;
         check_2d(w.patch_merger, (int64_t) hp.n_embd * m2, (int64_t) hp.n_embd);
     }
 
-    w.adapter_w_in  = req_tensor(*f, "vision_language_adapter.w_in.weight");
-    w.adapter_w_out = req_tensor(*f, "vision_language_adapter.w_out.weight");
+    w.adapter_w_in  = req_tensor(*f, pixtral ? "mm.1.weight" : "vision_language_adapter.w_in.weight");
+    w.adapter_w_out = req_tensor(*f, pixtral ? "mm.2.weight" : "vision_language_adapter.w_out.weight");
     if (hp.n_out == 0) {
         if (w.adapter_w_out->n_dims != 2 || w.adapter_w_out->ne[1] <= 0 || w.adapter_w_out->ne[1] > 65536) {
             throw error("mmproj: adapter w_out has invalid output dimension");
@@ -190,8 +196,8 @@ std::unique_ptr<mmproj> mmproj::load(const std::string & path, const mmproj_opti
     check_2d(w.adapter_w_in, (int64_t) hp.n_embd, (int64_t) hp.n_out);
     check_2d(w.adapter_w_out, (int64_t) hp.n_out, (int64_t) hp.n_out);
 
-    w.adapter_b_in  = f->tensor("vision_language_adapter.w_in.bias");
-    w.adapter_b_out = f->tensor("vision_language_adapter.w_out.bias");
+    w.adapter_b_in  = f->tensor(pixtral ? "mm.1.bias" : "vision_language_adapter.w_in.bias");
+    w.adapter_b_out = f->tensor(pixtral ? "mm.2.bias" : "vision_language_adapter.w_out.bias");
     if (hp.adapter_bias) {
         if (!w.adapter_b_in || !w.adapter_b_out) {
             throw error("mmproj: adapter_bias is true but bias tensors are missing");

@@ -1423,7 +1423,9 @@ class StrataEngine:
             draft = paths.get("--draft") if loaded else None
             self.info["drafter_name"] = Path(draft).name if draft else None
             self.info["drafter_format"] = fmt if draft else None
-        if self.info.get("engine_kind") == "qwen4moe":
+        if self.info.get("engine_kind") == "nemochonk":
+            self.info["nc_flash"] = Path(exe).stem == "maya-nemochonk-flash"
+        if self.info.get("engine_kind") in ("qwen4moe", "nemochonk"):
             self.info["drafting_requested"] = paths.get("--drafting", "auto")
             # INFO reports the mode selected at load. Mention the external head only when MTP is active.
             if self.info.get("mtp") == 1 and (head := paths.get("--mtp")) and not head.startswith("--"):

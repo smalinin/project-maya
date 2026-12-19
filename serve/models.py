@@ -571,7 +571,7 @@ def nemochonk_has_mtp(cfg: dict) -> bool | None:
     p = qwen4moe_gguf(cfg)
     if p is None:
         return None
-    if p.parent.is_dir():
+    if not maya_quants.is_nemochonk_flash(cfg) and p.parent.is_dir():
         try:
             if any(p.parent.glob("mtp-*.gguf")):
                 return True
@@ -1621,6 +1621,8 @@ def describe(path: Path, running: str | None) -> dict:
     # indexer's keys) - keys only its configs have
     own = {"shown": G53.LABEL, "kv_bytes": glm53_kv_bytes(cfg), "kv_index_bytes": glm53_kv_index_bytes(cfg)} \
         if G53.config_is_glm_dsa(cfg) else {}
+    if maya_quants.is_nemochonk_flash(cfg):
+        own.update(shown=maya_quants.NC_FLASH_SHOWN, nc_flash=True)
     if family(cfg) == "hy4":
         # (never said on the page: from which context the engine keeps its cache in the smaller rows - the Context
         #  size's GB figure counts them; and whether a context above the largest offered needs more VRAM - one line)

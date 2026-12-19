@@ -149,6 +149,8 @@ public:
     // Releases all OS file mappings (UnmapViewOfFile/CloseHandle on Windows, munmap on POSIX) and nulls every
     // tensor's data pointer while keeping parsed metadata (KVs, shapes, paths, byte counts) intact. Idempotent.
     void                unmap_files();
+    void                sequential_read(bool enable);
+    void                release_uploaded(const gguf_tensor * t) const;
     size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
     // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
     const std::vector<std::string> & notes() const { return notes_; }
@@ -189,6 +191,7 @@ public:
 
 private:
     gguf_model_file();
+    bool reclaim_uploads_ = false;
     friend struct fitq_view_builder;
 
     std::string                                  path_;

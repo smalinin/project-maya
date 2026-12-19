@@ -89,6 +89,22 @@ def main() -> int:
             print(f"{backend}: trunk argmax ref={ref.argmax()} engine={eng.argmax()} maxdiff={diff:.3e}")
             ok = ok and same and diff < 1e-3
 
+        # Use a deliberately tight bound to make missing GDP clipping observable.
+        bounded = d / "bounded.gguf"
+        make_tiny_gguf.write_tiny_gguf(bounded, seed=0, write_checkpoint=d / "bounded",
+                                       decay_min=-0.01, router_bias_space="logit")
+        bounded_ref = R.NemoChonk(d / "bounded").forward([1, 2, 3, 4, 5]).astype(np.float32)[:, -1]
+        for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:
+            out = d / f"bounded-{backend}.bin"
+            cmd = [a.engine, "--model", str(bounded), "--ids", "1,2,3,4,5", "-n", "0", "--kv", "f32",
+                   "--dump-logits", str(out), "--max-context", "64", "--backend", backend]
+            if backend != "cpu":
+                cmd += ["--gpus", "0"]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+            eng = np.fromfile(out, dtype="<f4", offset=8).reshape(len(bounded_ref), -1)[:, -1]
+            np.testing.assert_allclose(eng, bounded_ref, atol=1e-3, rtol=0)
+            print(f"{backend}: bounded GDP + logit router maxdiff={np.max(np.abs(eng - bounded_ref)):.3e}")
+
         # Sidecar MTP test (auto-discovery + explicit) + Python ref_nemochonk MTP logits parity
         trunk_gguf = d / "tiny-trunk.gguf"
         sidecar_gguf = d / "mtp-tiny-trunk.gguf"
@@ -107,6 +123,17 @@ def main() -> int:
             subprocess.run([a.mtp_test, str(trunk_gguf)], check=True)
             print("Running nc_test_mtp (explicit --mtp)...")
             subprocess.run([a.mtp_test, str(trunk_gguf), str(sidecar_gguf)], check=True)
+
+            # Flash uses post-attention FFN input for both routed and shared experts.
+            flash_head = d / "flash-head.gguf"
+            make_tiny_gguf.write_tiny_gguf(d / "flash-trunk.gguf", seed=0, mtp=True,
+                                           mtp_sidecar=flash_head, mtp_shortcut=False)
+            subprocess.run([a.mtp_test, str(trunk_gguf), str(flash_head), "--dump-row", str(mtp_dump)], check=True)
+            mref.cfg.mtp.latent_moe_shortcut = False
+            flash_ref = mref.mtp_logits(mref.h_nextn, [2, 3, 4, 5, next_tok]).astype(np.float32)[:, -1]
+            flash_row = np.frombuffer(mtp_dump.read_bytes(), dtype="<f4")
+            np.testing.assert_allclose(flash_row, flash_ref, atol=1e-3, rtol=0)
+            print(f"Flash MTP without shortcut maxdiff={np.max(np.abs(flash_row - flash_ref)):.3e}")
 
         # Serve protocol test with MTP
         for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:

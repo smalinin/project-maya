@@ -20,7 +20,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from gguf_reader import GGUFFile  # noqa: E402
 
 
-def extract(gguf: pathlib.Path, out: pathlib.Path) -> None:
+def extract(gguf: pathlib.Path, out: pathlib.Path, *, flash: bool = False) -> None:
     md = GGUFFile(gguf).metadata
     out.mkdir(parents=True, exist_ok=True)
     toks = md["tokenizer.ggml.tokens"]
@@ -53,7 +53,12 @@ def extract(gguf: pathlib.Path, out: pathlib.Path) -> None:
     (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
     tpl_md = md.get("tokenizer.chat_template", "")
     tpl_file = pathlib.Path(__file__).resolve().parent / "nemochonk" / "chat_template.jinja"
-    if isinstance(tpl_md, str) and "MODEL_SETTINGS" in tpl_md:
+    if flash:
+        external = gguf.parent / "chat_template.jinja"
+        tpl = external.read_text(encoding="utf-8") if external.is_file() else tpl_md
+        if not isinstance(tpl, str) or "MODEL_SETTINGS" not in tpl or "[INST]" not in tpl:
+            raise ValueError("Flash requires a compatible chat_template.jinja beside the GGUF or in its metadata")
+    elif isinstance(tpl_md, str) and "MODEL_SETTINGS" in tpl_md:
         tpl = tpl_md
     elif tpl_file.is_file():
         tpl = tpl_file.read_text(encoding="utf-8")
@@ -74,8 +79,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("gguf", type=pathlib.Path)
     ap.add_argument("out", type=pathlib.Path)
+    ap.add_argument("--flash", action="store_true")
     a = ap.parse_args()
-    extract(a.gguf, a.out)
+    extract(a.gguf, a.out, flash=a.flash)
     return 0
 
 

@@ -232,9 +232,10 @@ def speed(m: dict, width: int):
         badge += f" · {live['queued']} queued"
     lines.append(Text.assemble(("● ", tone), (badge, f"bold {tone}"), ("  " + what, MUTED)))
     lines.append(bar(frac, width))
-    if q4 and state != "unloaded":
+    mtp_status = q4 or eng.get("engine_kind") == "nemochonk"
+    if mtp_status and state != "unloaded":
         lines.extend(qwen4_drafting(eng, live, tn or {}, last, width))
-    elif not q4 and (draft := eng.get("drafter_name")):
+    elif not mtp_status and (draft := eng.get("drafter_name")):
         if draft_format := eng.get("drafter_format"):
             draft += f" · {draft_format}"
         if eng.get("engine_kind") in ("step5", "ergo") and (gpu := eng.get("drafter_gpu")) is not None:

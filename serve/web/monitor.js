@@ -94,7 +94,8 @@ function Throughput({m}) {
   const draftGpu = draftCard?.index ?? eng.drafter_gpu;
   const resident = live.state !== "unloaded" && eng.expert_slots != null && +eng.experts > 0
     ? `${fmt(eng.expert_slots)} / ${fmt(eng.experts)}` : null;
-  const draftLabel = q4 ? qwen4DraftLabel(eng, live) : draft ? eng.engine_kind === "step5" ? `MTP · GPU ${eng.drafter_gpu}`
+  const mtpStatus = q4 || eng.engine_kind === "nemochonk";
+  const draftLabel = mtpStatus ? qwen4DraftLabel(eng, live) : draft ? eng.engine_kind === "step5" ? `MTP · GPU ${eng.drafter_gpu}`
     : ["DSpark", eng.drafter_format, eng.engine_kind === "ergo" && draftGpu != null ? `GPU ${draftGpu}` : null].filter(Boolean).join(" · ")
     : spec.state === "none" || spec.state === "off" ? "" : drafterName(spec.name);
   // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
@@ -129,7 +130,7 @@ function Throughput({m}) {
       <div class="stat" title="Answers finished since the server started: the one being written counts when it ends"><span class="stat__label">Requests served</span><${Num} v=${m.totals && m.totals.requests != null ? fmt(m.totals.requests) : null}/></div>
       <div class="stat stat--spec" title=${spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
           : "Drafting proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's."}>
-        <span class="stat__label">${q4 ? "Drafter" : "Speculation"}</span>
+        <span class="stat__label">${mtpStatus ? "Drafter" : "Speculation"}</span>
         ${/* the share kept is the figure; the drafter (DSpark / MTP / DFlash2 - the prompt lookup beside it is not named) the note */ ""}
         <span class="stat__value num">${spec.state === "kept" ? spec.short : spec.state === "off" ? "off" : "–"}</span>
         ${draftLabel ? html`<span class="stat__note">${draftLabel}${spec.state === "kept" ? " · drafts kept" : ""}</span>` : null}
@@ -610,7 +611,7 @@ function gpuDetail(g, segs, m) {
     prompt: q4 ? "step records and transfers between GPUs" : eng.engine_kind === "ergo" ? "workspace for prompt attention and batched projections"
       : "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",
-    drafter: q4 ? [eng.drafter_name || "built-in MTP", "weights and private scratch; KV counted separately"].join(" · ")
+    drafter: (q4 || eng.engine_kind === "nemochonk") ? [eng.drafter_name || "built-in MTP", "weights and private scratch; KV counted separately"].join(" · ")
       : ["ik2", "ergo"].includes(eng.engine_kind) ? eng.drafter_name
       : [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
     verify: "model state snapshots used to verify drafts",
@@ -630,8 +631,8 @@ function gpuDetail(g, segs, m) {
 }
 // Qwen4's lookup has no model weights, and mapped KV pages are not part of a card's VRAM total.
 export function qwen4MemoryNotes(eng, live, map) {
-  if (eng.engine_kind !== "qwen4moe" || live.state === "unloaded") return [];
-  const cpu = qwen4moeOnCpu(eng), modes = eng.speculation || [];
+  if (!["qwen4moe", "nemochonk"].includes(eng.engine_kind) || live.state === "unloaded") return [];
+  const cpu = qwen4moeOnCpu(eng) || nemochonkOnCpu(eng), modes = eng.speculation || [];
   const quant = eng.kv ? ` (${String(eng.kv).toUpperCase()})` : "";
   const sum = (gs, f) => gs.reduce((a, g) => a + f(g), 0);
   const kv = map.filter((g) => g.parts?.kv > 0), pinned = map.filter((g) => g.kv_ram > 0);

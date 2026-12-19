@@ -766,8 +766,10 @@ function qwen4moeFields(m, d, s, ch, gpus) {
 
 function nemochonkFields(m, d, s, ch, gpus) {
   const cpu = qwen4moeBackend(m.command && m.command.args) === "CPU";
-  const kb = NEMOCHONK_KV_BYTES, kv = d.kv === "q8" ? "q8" : "f16";
   const mtp = m.choices.draft.includes("mtp");
+  const layers = 12 + Number(mtp && !["off", "none", "lookup"].includes(d.draft));
+  const kb = m.nc_flash ? {cpu: layers * 2560, f16: layers * 1280, q8: layers * 680} : NEMOCHONK_KV_BYTES;
+  const kv = d.kv === "q8" ? "q8" : "f16";
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),

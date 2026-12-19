@@ -1995,8 +1995,13 @@ st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "cpu", kv: "f16", ex
 const cpuFacts = Object.fromEntries(set.facts());
 st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "hip", kv: "f16", experts: 128, expert_slots: 64, ram_slots: 64, spec: "mtp+lookup", max_context: 32768, trained_context: 1048576, images: true}};
 const hipFacts = Object.fromEntries(set.facts());
+st.S.metrics = {engine: {engine_kind: "nemochonk", nc_flash: true, backend: "cuda", kv: "f16", spec: "mtp",
+                        drafter_name: "head.gguf", speculation: ["MTP"], max_context: 131072, trained_context: 1048576}};
 console.log(JSON.stringify({
   name: lib.modelName("nemochonk-nano-95b-a7b-preview"),
+  flash: lib.modelName("nemochonk-flash-422b-a24b-preview-mxfp4_moe"),
+  flashFacts: Object.fromEntries(set.facts()),
+  flashDraft: mon.qwen4DraftLabel(st.S.metrics.engine, {state: "idle"}),
   shortName: lib.modelName("nemochonk-nano-95b"),
   fam, thinking: st.THINKING, titles,
   kv: sv.NEMOCHONK_KV_BYTES,
@@ -2010,6 +2015,10 @@ console.log(JSON.stringify({
   cpuFacts, hipFacts,
 }));""", fields=True)
         self.assertEqual(got["name"], "NemoChonk Nano 95B-A7B")
+        self.assertEqual(got["flash"], "NemoChonk Flash 422B-A24B · MXFP4_MOE")
+        self.assertIn("maya-nemochonk-flash", got["flashFacts"]["Engine"])
+        self.assertIn("12 attention layers", got["flashFacts"]["KV cache"])
+        self.assertEqual(got["flashDraft"], "External MTP")
         self.assertEqual(got["shortName"], "NemoChonk Nano 95B")
         self.assertEqual(got["fam"], "nemochonk")
         self.assertEqual(got["thinking"], ["low", "high", "max"])

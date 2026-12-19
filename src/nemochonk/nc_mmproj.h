@@ -53,6 +53,7 @@ struct mmproj_layer {
 };
 
 struct mmproj_tensors {
+    const gguf_tensor * image_break    = nullptr;  // optional Pixtral row separator
     const gguf_tensor * patch_conv     = nullptr;  // [ps, ps, 3, n_embd] or [3*ps*ps, n_embd]
     const gguf_tensor * ln_pre         = nullptr;  // [n_embd]
     const gguf_tensor * pre_proj_norm  = nullptr;  // [n_embd] optional

@@ -991,6 +991,9 @@ NEMOCHONK_MIN_CC = 70
 NEMOCHONK_PASCAL_MIN_CC = 60                       # (Pascal-only rigs: sm_60/sm_61 build, no WMMA paths)
 NEMOCHONK_MODEL_NAME = "nemochonk-nano-95b"
 NEMOCHONK_DIR = "maya-nemochonk"
+NC_FLASH = "nemochonk_flash"
+NC_FLASH_TARGET = "maya-nemochonk-flash"
+NC_FLASH_NAME = "NemoChonk-Flash-422B-A24B-Preview"
 NEMOCHONK_MANIFEST = ROOT / "tools" / "nemochonk" / "download.json"
 NEMOCHONK_QUANTS = {k: Q.full_name("nemochonk", k) for f, k, _, _ in Q.QUANTS if f == "nemochonk"}
 NEMOCHONK_SAMPLING, NEMOCHONK_EFFORT = Q.MODEL_DEFAULTS["nemochonk"]
@@ -1017,7 +1020,7 @@ def nemochonk_normalize_kv(kv: str | None) -> str:
 
 
 def nemochonk_kv_bytes(ctx: int, kv: str = "auto", layers: int = 9) -> int:
-    """Planned KV + sparse-indexer cache bytes for NemoChonk at ctx tokens across `layers` sparse layers (8 trunk + 1 MTP).
+    """Planned KV + sparse-indexer cache bytes for NemoChonk at ctx tokens across `layers` sparse layers (8 Nano or 12 Flash, plus optional MTP).
     In `auto` mode, K/V is sized for max(f16 at min(ctx, 512K), q8 at ctx) and indexer keys stay in f16."""
     n = max(0, int(ctx))
     mode = nemochonk_normalize_kv(kv)
@@ -1047,7 +1050,7 @@ def nemochonk_min_cc(found: list) -> int:
         return NEMOCHONK_MIN_CC
     return NEMOCHONK_PASCAL_MIN_CC
 FAMILIES = ("glm", "glm53", "deepseek", "minimax", "qwen", "qwen4moe", "hy4", "hy4_full", "ik2", "ik2_small",
-            "step5", "ergo", "ling", "nemochonk")
+            "step5", "ergo", "ling", "nemochonk", NC_FLASH)
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf(?:_file)?$")
 
 
@@ -1056,7 +1059,7 @@ def exe_for_target(target: str) -> Path:
     fresh on every call since select_build_backend() reassigns EXE/DS4_EXE once the backend (cuda/hip) is known."""
     if target == "maya-glm-helper":                    # (GLM's AMD helper program for the two-GPU mode: mixed_builds)
         return BUILD / ("maya-glm-helper.exe" if WIN else "maya-glm-helper")
-    if target in ("maya-ling", "maya-step5", "maya-ergo"):
+    if target in ("maya-ling", "maya-step5", "maya-ergo", NC_FLASH_TARGET):
         return BUILD / (target + (".exe" if WIN else ""))
     if target == "maya-qwen4moe":
         return QWEN4_EXE
@@ -2585,7 +2588,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
                      f"sudo apt-get install --no-install-recommends {INTEL_OCLOC_APT}   then {ME} --setup again")
             conf[-1] = f"-DMAYA_DS4_SYCL_TARGETS=spir64,{aot}"
             ok(f"ocloc: {ocloc} (maya-ds4's kernels compiled ahead of time for {aot})")
-    elif target == "maya-nemochonk":
+    elif target in ("maya-nemochonk", NC_FLASH_TARGET):
         conf += ["-DMAYA_NEMOCHONK=ON", "-DMAYA_NC_SYCL_TARGETS="]   # (Windows: spir64 JIT, matching maya-ds4)
         if not WIN:   # (Linux / WSL2: AOT for the detected Arc chip via intel-ocloc)
             aot = intel_ds4_aot_target(pc)
@@ -2646,7 +2649,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     #  so a start of its model does not compile it again - the two share one stamp)
     was = read_json(STAMP)
     others = [t for t in (was.get("targets") or []) if t != target
-              and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe", "maya-ds4", "maya-nemochonk")
+              and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe", "maya-ds4", "maya-nemochonk", NC_FLASH_TARGET)
               and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists()]
     meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp), "llama": str(llama),
             "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
@@ -3367,6 +3370,8 @@ def setup_family(cfg: dict) -> str:
     """The model's setup menu entry for an existing runtime config."""
     inst = cfg.get("installer") or {}
     from serve.models import hy4_full
+    if Q.is_nemochonk_flash(cfg):
+        return NC_FLASH
     if hy4_full(cfg):
         return "hy4_full"
     if inst.get("quant") in G53_MODELS or G53.config_is_glm_dsa(cfg):
@@ -3376,7 +3381,7 @@ def setup_family(cfg: dict) -> str:
 
 
 # each model's name on the setup's screen, under its logo (Qwen's: the model, whichever of its files - never its id)
-FAMILY_TITLE = {**Q.MODEL, "glm53": G53.SHOWN, "qwen": "Qwen-3.8-Flash-Next",
+FAMILY_TITLE = {**Q.MODEL, NC_FLASH: NC_FLASH_NAME, "glm53": G53.SHOWN, "qwen": "Qwen-3.8-Flash-Next",
                 "ik2_small": IK2_SMALL, "hy4_full": HY4_FULL, "step5": "Step-5-Preview"}
 
 
@@ -3419,11 +3424,27 @@ def g53_offered() -> list:
     return [q for q in G53_MODELS if q in glm_downloads()]
 
 
+def nemochonk_flash_folder(a) -> bool:
+    folder = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None)
+    if folder:
+        from gguf_reader import GGUFFile
+        for path in Path(folder).expanduser().glob("*.gguf"):
+            try:
+                md = GGUFFile(path).metadata
+            except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error):
+                continue
+            if md.get("general.architecture") == "nemochonk" and md.get("nemochonk.embedding_length") == 5632:
+                return True
+    return False
+
+
 def choose_family(a, prev: dict) -> str:
     """The setup's model choice, or the model named by options; an earlier setup is the default."""
     if a.model:
         if a.model == "Step-5-Preview":
             return "step5"
+        if a.model == NC_FLASH_NAME:
+            return NC_FLASH
         if a.model == "Ergo":
             return "ergo"
         if a.model == HY4_FULL:
@@ -3446,6 +3467,8 @@ def choose_family(a, prev: dict) -> str:
     fam = qwen4_family(getattr(a, "model_dir", None)) or qwen4_family(getattr(a, "gguf_dir", None))
     if fam:
         return fam
+    if nemochonk_flash_folder(a):
+        return NC_FLASH
     metal = getattr(a, "backend", None) == "metal"
     if a.gguf_dir or a.draft or (metal and not a.model_dir):     # (Metal runs GLM only: no question)
         return "glm"
@@ -3515,7 +3538,7 @@ def choose_family(a, prev: dict) -> str:
     rows.append((IK2_SMALL, None, ik2_about(small=True) + " Add downloaded model accepts local GGUFs."))
     rows.append(("Step-5-Preview", None, "Local Step-5 GGUF on the native Maya CUDA runtime."))
     rows.append(("Ergo", None, "Local Amazon Ergo GGUF on the native Maya CUDA runtime."))
-    keys = tuple(k for k in FAMILIES if k not in ("ling", "qwen4moe", "nemochonk"))
+    keys = tuple(k for k in FAMILIES if k not in ("ling", "qwen4moe", "nemochonk", NC_FLASH))
     if default == "ling" or any(map(ling_published, LING_QUANTS)):
         rows.append((LING_SHOWN, None, ling_about()))
         keys += ("ling",)
@@ -3529,7 +3552,8 @@ def choose_family(a, prev: dict) -> str:
         keys = keys[:at] + ("qwen4moe",) + keys[at:]
     at = keys.index("hy4")
     rows.insert(at, (NEMOCHONK_SHOWN, None, nemochonk_about()))
-    keys = keys[:at] + ("nemochonk",) + keys[at:]
+    rows.insert(at + 1, (Q.NC_FLASH_SHOWN, None, "Local Flash GGUF with optional MTP and Pixtral vision."))
+    keys = keys[:at] + ("nemochonk", NC_FLASH) + keys[at:]
     was1214 = default == "deepseek" and bool(prev) and Q.ds4_checkpoint(prev) == "1214"
     xs1214 = ds4_maya_published("1214-maya-xs")
     s1214 = ds4_maya_published("1214-maya-s")
@@ -3625,8 +3649,9 @@ def choose_with_add(a, question: str, intro: list, rows: list, default: int, yes
     """A model-files menu with 0 to link by type or import, then choose from the same list."""
     if yes:
         return choose(question, intro, rows, default, yes)
-    options = [("0) Add downloaded model", None,
-                "Choose a directory, then link files by model type or import them with full verification.")] + rows
+    help_text = ("Choose a directory and link the selected Flash files." if family == NC_FLASH else
+                 "Choose a directory, then link files by model type or import them with full verification.")
+    options = [("0) Add downloaded model", None, help_text)] + rows
     while True:
         pick = choose(question, intro, options, default if rows else -1, False)
         if pick < len(rows):
@@ -4723,7 +4748,7 @@ def compile_engine_qwen4moe_cpu(llama: Path, src: str, target: str = "maya-qwen4
     conf = [cmake]
     if ninja and gen in (None, "Ninja"):
         conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
-    nc_only = target == "maya-nemochonk"
+    nc_only = target in ("maya-nemochonk", NC_FLASH_TARGET)
     conf += ["-S", str(ROOT), "-B", str(BUILD),
              f"-DMAYA_QWEN4MOE_ONLY={'OFF' if nc_only else 'ON'}",
              f"-DMAYA_NEMOCHONK_ONLY={'ON' if nc_only else 'OFF'}",
@@ -4739,7 +4764,7 @@ def compile_engine_qwen4moe_cpu(llama: Path, src: str, target: str = "maya-qwen4
         return stop(stopped)
     was = read_json(STAMP)
     others = [t for t in (was.get("targets") or []) if t != target
-              and t in ("maya-qwen4moe", "maya-nemochonk")
+              and t in ("maya-qwen4moe", "maya-nemochonk", NC_FLASH_TARGET)
               and was.get("backend") == "cpu" and was.get("src") == src and exe_for_target(t).exists()]
     meta = {"backend": "cpu", "src": src, "llama": str(llama), "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": [target] + others, "lib_dirs": []}
@@ -4748,7 +4773,7 @@ def compile_engine_qwen4moe_cpu(llama: Path, src: str, target: str = "maya-qwen4
     return meta
 
 
-ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-step5", "maya-ergo", "maya-qwen4moe", "maya-nemochonk")
+ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-step5", "maya-ergo", "maya-qwen4moe", "maya-nemochonk", NC_FLASH_TARGET)
 
 
 def target_of_exe(exe) -> str | None:
@@ -5528,12 +5553,12 @@ def review_candidates(src: Path, family: str) -> dict[str, list[dict]]:
     for path, _ in listing:
         role = review_role(path, src)
         suffix = path.suffix.lower()
-        if family == "nemochonk":
+        if family in ("nemochonk", NC_FLASH):
             split = SHARD_RE.search(path.name)
             if suffix != ".gguf" or (split and int(split.group(1)) != 1):
                 continue
             try:
-                info = nemochonk_local_info(path)
+                info = nemochonk_local_info(path, flash=family == NC_FLASH)
             except ValueError as exc:
                 if gguf_head(path)[0] == "nemochonk":
                     warn(str(exc))
@@ -5651,9 +5676,9 @@ def review_pick_file(src: Path, role: str, candidates: list[dict], current: dict
             if path is not None and path.is_file():
                 files = [p for p in path.parent.iterdir() if p.is_file()]
                 candidate = review_candidate(path, role, files, family)
-                if family == "nemochonk":
+                if family in ("nemochonk", NC_FLASH):
                     try:
-                        info = nemochonk_local_info(candidate["anchor"])
+                        info = nemochonk_local_info(candidate["anchor"], flash=family == NC_FLASH)
                     except ValueError as exc:
                         warn(str(exc))
                         continue
@@ -5693,7 +5718,7 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
         chosen["drafter"] = None
     while True:
         model = chosen["model"]
-        if family == "nemochonk":
+        if family in ("nemochonk", NC_FLASH):
             embedded = bool(model and model.get("embedded"))
         elif family == "qwen4moe":
             embedded = bool(model and (model.get("detection") or QD.detect(model["anchor"])).has_mtp)
@@ -5712,8 +5737,9 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
                 (f"Vision: {shown('vision')}", None, "Choose a vision file, if present.")]
         if "engram" in found:
             rows.append((f"Engram: {shown('engram')}", None, "Choose a separate PLE table or use the model's own."))
-        rows += [("Link files", None, "Check model type only; create symbolic links without size or SHA-256 checks."),
-                 ("Import Model", None, "Verify selected published files by size and SHA-256, then move or copy them.")]
+        rows.append(("Link files", None, "Check model type only; create symbolic links without size or SHA-256 checks."))
+        if family != NC_FLASH:  # Flash has no published manifest for a verified import.
+            rows.append(("Import Model", None, "Verify selected published files by size and SHA-256, then move or copy them."))
         pick = choose("Detected model files", [f"Directory: {src}", "Review the files before adding them:"],
                       rows, len(roles), False)
         if pick < len(roles):
@@ -5726,8 +5752,9 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
             if model is None:
                 warn("select a model file before linking")
                 continue
-            if family in ("qwen4moe", "nemochonk"):
-                local = link_nemochonk_local(models, chosen) if family == "nemochonk" else link_qwen4_local(models, chosen)
+            if family in ("qwen4moe", "nemochonk", NC_FLASH):
+                local = (link_qwen4_local(models, chosen) if family == "qwen4moe" else
+                         link_nemochonk_local(models, chosen, flash=family == NC_FLASH))
                 if local is not None:
                     return local
                 continue
@@ -8458,7 +8485,7 @@ DISPLAY_MIB = 1536
 
 # Maya's engines as the GPU's process list names them (and the names they had before the rename)
 ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-step5", "maya-ergo", "maya-glm-helper", "strata", "strata-ds4")
-ENGINE_PROCESSES += ("maya-qwen4moe", "maya-nemochonk")   # (Qwen4-35B-A3B and NemoChonk engines)
+ENGINE_PROCESSES += ("maya-qwen4moe", "maya-nemochonk", NC_FLASH_TARGET)   # (Qwen4-35B-A3B and NemoChonk engines)
 
 
 def maya_engines_on(cfg: dict) -> list:
@@ -10207,7 +10234,7 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           # maya-mm3's: where the model went (its --serve start) and each answer's prompt / decode speed
                           r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4(?:-full)?:|^maya-ling:|^ling |"
                           # maya-qwen4moe's and maya-nemochonk's: where the model went and each answer's prompt / decode speed
-                          r"^maya-qwen4moe:|^qwen4moe serve: |^maya-nemochonk:|^nemochonk serve: |"
+                          r"^maya-qwen4moe:|^qwen4moe serve: |^maya-nemochonk(?:-flash)?:|^nemochonk serve: |"
                           # the Monitor's GPU readings: a reading that failed, a reader that stopped and why
                           r"^\[maya\] (?:a GPU reading failed|the GPU readings)",
                           re.I)
@@ -10422,7 +10449,7 @@ def bench_exe(cfg: dict) -> Path:
     """Which engine binary a HIP config's --bench should relaunch - config_family(cfg)'s target, through the same
     exe_for_target every build step uses, so this can't drift out of sync with either."""
     return exe_for_target({"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4-full" if setup_family(cfg) == "hy4_full" else "maya-hy4",
-                           "ik2": "maya-ik2", "ling": "maya-ling", "step5": "maya-step5", "ergo": "maya-ergo", "qwen4moe": "maya-qwen4moe", "nemochonk": "maya-nemochonk"}.get(config_family(cfg), "maya"))
+                           "ik2": "maya-ik2", "ling": "maya-ling", "step5": "maya-step5", "ergo": "maya-ergo", "qwen4moe": "maya-qwen4moe", "nemochonk": NC_FLASH_TARGET if Q.is_nemochonk_flash(cfg) else "maya-nemochonk"}.get(config_family(cfg), "maya"))
 
 
 
@@ -10965,8 +10992,8 @@ def _set_up(a, prev: dict) -> Path | None:
         return set_up_ling(a, prev)
     if family == "qwen4moe":
         return set_up_qwen4moe(a, prev)
-    if family == "nemochonk":
-        return set_up_nemochonk(a, prev)
+    if family in ("nemochonk", NC_FLASH):
+        return set_up_nemochonk(a, prev, flash=family == NC_FLASH)
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
@@ -17690,7 +17717,7 @@ def nemochonk_about() -> str:
             "SYCL (Windows JIT / Linux WSL2 AOT); 3-tier VRAM/RAM/SSD offload; reasoning efforts low / high / max.")
 
 
-def nemochonk_local_info(first: Path) -> dict:
+def nemochonk_local_info(first: Path, *, flash: bool = False) -> dict:
     """Distinguish the trunk from a separate MTP with the same architecture, across split GGUF headers."""
     from gguf_reader import GGUFFile
     parts = shard_set(first)
@@ -17709,7 +17736,10 @@ def nemochonk_local_info(first: Path) -> dict:
             meta = md
             arch = md.get("general.architecture")
             if arch == "clip" and md.get("clip.projector_type") == "pixtral" and len(parts) == 1:
-                return {"role": "vision", "width": md.get("clip.vision.projection_dim")}
+                width = md.get("clip.vision.projection_dim")
+                if (width == 5632) != flash:
+                    raise ValueError(f"{part.name}: Pixtral projector for the other NemoChonk variant")
+                return {"role": "vision", "width": width}
         if md.get("general.architecture", arch) != "nemochonk":
             raise ValueError(f"{part.name}: expected a NemoChonk model, MTP or Pixtral projector")
         names.update(t.name for t in g.tensors)
@@ -17722,17 +17752,21 @@ def nemochonk_local_info(first: Path) -> dict:
            (nextn > 0 and f"blk.{blocks - nextn}.nextn.eh_proj.weight" in names))
     if not trunk and not mtp:
         raise ValueError(f"{first.name}: no NemoChonk trunk or MTP block found")
+    is_flash = meta.get("nemochonk.embedding_length") == 5632 and blocks - nextn == 52
+    if is_flash != flash:
+        expected = Q.NC_FLASH_SHOWN if flash else NEMOCHONK_SHOWN
+        raise ValueError(f"{first.name}: expected {expected}")
     return {"role": "model" if trunk else "drafter", "embedded": trunk and mtp,
             "width": meta.get("nemochonk.embedding_length"), "layers": blocks - nextn}
 
 
-def link_nemochonk_local(models: Path, chosen: dict) -> dict | None:
+def link_nemochonk_local(models: Path, chosen: dict, *, flash: bool = False) -> dict | None:
     """Link only the selected GGUFs. Keep sidecars out of the engine's automatic MTP search path."""
     paths = {r: chosen[r]["anchor"] for r in ("model", "drafter", "vision") if chosen.get(r)}
     info, subdirs = {}, {}
     for role, first in paths.items():
         try:
-            item = nemochonk_local_info(first)
+            item = nemochonk_local_info(first, flash=flash)
         except ValueError as exc:
             warn(str(exc))
             return None
@@ -17747,14 +17781,18 @@ def link_nemochonk_local(models: Path, chosen: dict) -> dict | None:
         for part in shard_set(first):
             subdirs[part] = "" if role == "model" else role
     first = paths["model"]
-    dest = local_model_folder(models, first, "NemoChonk", subdirs=subdirs)
+    template = first.parent / "chat_template.jinja"
+    if flash and template.is_file():
+        subdirs[template] = ""
+    prefix = "NemoChonk-Flash" if flash else "NemoChonk"
+    dest = local_model_folder(models, first, prefix, subdirs=subdirs)
     for path, subdir in subdirs.items():
         _, why = MI.link_file(path, dest / subdir / path.name)
         if why:
             warn(why)
             return None
     ok(f"{len(subdirs)} local files linked in {dest}; no size or SHA-256 verification")
-    return {"folder": dest, "embedded": info["model"]["embedded"],
+    return {"folder": dest, "flash": flash, "embedded": info["model"]["embedded"],
             **{role: dest / subdirs[p] / p.name for role, p in paths.items()}}
 
 
@@ -17844,17 +17882,23 @@ def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: s
     return args
 
 
-def nemochonk_tokenizer_step(a, home: Path, gguf: Path) -> Path:
+def nemochonk_tokenizer_step(a, home: Path, gguf: Path, *, flash: bool = False) -> Path:
     """Extract Tekken tokenizer and Mistral v15 chat_template.jinja from shard 1 into <home>/maya-nemochonk/tokenizer."""
     step(6, "the tokenizer")
-    out = home / NEMOCHONK_DIR / "tokenizer"
+    out = home / (NC_FLASH_TARGET if flash else NEMOCHONK_DIR) / "tokenizer"
     need = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja")
-    if all((out / n).is_file() for n in need) and not getattr(a, "rebuild", False):
+    local_template = gguf.parent / "chat_template.jinja"
+    cached_template = out / "chat_template.jinja"
+    if (all((out / n).is_file() for n in need) and not getattr(a, "rebuild", False)
+            and (not flash or (local_template.is_file() and local_template.read_bytes() == cached_template.read_bytes()))):
         ok(f"tokenizer already extracted: {out}")
         return out
     out.mkdir(parents=True, exist_ok=True)
     script = ROOT / "tools" / "nemochonk_extract_tokenizer.py"
-    r = subprocess.run([sys.executable, str(script), str(gguf), str(out)], capture_output=True, text=True)
+    cmd = [sys.executable, str(script), str(gguf), str(out)]
+    if flash:
+        cmd.append("--flash")
+    r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         fail(f"failed to extract NemoChonk tokenizer from {gguf.name}", (r.stderr or r.stdout or "").strip())
     ok(f"tokenizer extracted: {out}")
@@ -17871,9 +17915,13 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
     old = read_json(cfg_path) if cfg_path.exists() else {}
     gpus = [int(g["index"]) for g in pc.get("gpus") or []]
-    flags = nemochonk_engine_flags(NEMOCHONK_EXE)
+    flash = bool(linked and linked.get("flash"))
+    exe = exe_for_target(NC_FLASH_TARGET) if flash else NEMOCHONK_EXE
+    flags = nemochonk_engine_flags(exe)
     use_mmproj = mmproj if (mmproj is not None and not getattr(a, "no_vision", False)) else None
     args = nemochonk_platform_args(pc, gguf, ctx, kv, drafting, mmproj=use_mmproj, engine_flags=flags)
+    if flash and pc.get("backend") == "cuda":
+        args += ["--prefill-chunk", "256"]
     if linked and linked.get("drafter"):
         args += ["--mtp", str(linked["drafter"])]
     kept = keep_args([str(x) for x in old.get("args") or []], args, NEMOCHONK_KEPT_FLAGS)
@@ -17887,8 +17935,10 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     if linked:
         inst.update(linked_model=True, local_model=str(gguf), quant=home.name.removeprefix("NemoChonk-local-"),
                     mtp="external" if linked.get("drafter") else "builtin" if linked["embedded"] else "none")
+    if flash:
+        inst.update(variant="flash", quant=home.name.removeprefix("NemoChonk-Flash-local-"))
     sampling, effort = Q.model_defaults({"installer": inst})
-    cfg = {"exe": str(NEMOCHONK_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
+    cfg = {"exe": str(exe), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
            "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
            "model_name": old.get("model_name") or (inst["quant"].lower() if linked else NEMOCHONK_MODEL_NAME),
            "port": getattr(a, "port", None) or 8080,
@@ -18044,13 +18094,40 @@ def choose_nemochonk_quant(a, prev: dict) -> str | dict:
     return pick if isinstance(pick, dict) else order[pick]
 
 
-def set_up_nemochonk(a, prev: dict) -> Path | None:
+def choose_nemochonk_flash(a, prev: dict) -> dict:
+    models = setup_models_dir(a, prev)
+    given = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None)
+    if given:
+        src = Path(given).expanduser().resolve()
+        if not src.is_dir():
+            fail(f"{src}: expected a folder with the Flash GGUF files")
+        if not a.yes:
+            return review_downloaded_model(a, src, models, NC_FLASH)
+        found = review_candidates(src, NC_FLASH)
+        if getattr(a, "no_vision", False):
+            found["vision"] = []
+        if getattr(a, "drafting", None) in ("lookup", "off"):
+            found["drafter"] = []
+        if not found["model"] or any(len(v) > 1 for v in found.values()):
+            fail("Flash requires one unambiguous GGUF set with --yes", "run setup interactively to select files")
+        linked = link_nemochonk_local(models, {k: v[0] if v else None for k, v in found.items()}, flash=True)
+        if not linked:
+            fail("could not link NemoChonk Flash")
+        return linked
+    if a.yes:
+        fail("NemoChonk Flash needs --model-dir with --yes")
+    return choose_with_add(a, f"Which files for Flash?",
+                           ["Link a local Flash GGUF, optional MTP and Pixtral projector."],
+                           [], -1, False, models, NC_FLASH)
+
+
+def set_up_nemochonk(a, prev: dict, *, flash: bool = False) -> Path | None:
     """NemoChonk-Nano-95B-A7B-Preview setup steps 1-8 (CUDA sm_70+, AMD HIP Halo/Mixed/XTX, Intel Arc SYCL)."""
-    if config_family(prev) != "nemochonk":
+    if config_family(prev) != "nemochonk" or Q.is_nemochonk_flash(prev) != flash:
         prev = {}
     inst = prev.get("installer") or {}
     # Show Add downloaded model immediately after the family, before check_pc asks which GPUs to use.
-    choice = choose_nemochonk_quant(a, prev)
+    choice = choose_nemochonk_flash(a, prev) if flash else choose_nemochonk_quant(a, prev)
     linked = choice if isinstance(choice, dict) else None
     key = None if linked else choice
     if linked:
@@ -18080,19 +18157,25 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
         ok("KV cache switched from Q8 to AUTO (F16 up to 512K, then Q8; pass --kv q8 to force Q8)")
     draft_given = getattr(a, "drafting", None)
     drafting = draft_given if draft_given in ("auto", "mtp", "off") else nemochonk_default_drafting(pc)
-    kv_gib = nemochonk_kv_bytes(ctx, kv) / (1 << 30)
+    has_head = bool(linked and (linked.get("drafter") or linked["embedded"]))
+    if flash and drafting == "mtp" and not has_head:
+        fail("Flash MTP requested without a draft head", "select its MTP GGUF or use --drafting off")
+    layers = 12 + int(has_head and drafting != "off") if flash else 9
+    kv_gib = nemochonk_kv_bytes(ctx, kv, layers) / (1 << 30)
     label = linked["model"].name if linked else Q.shown("nemochonk", key)
     ok(f"model: {label} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, drafting {drafting})")
     ok(f"model folder: {d}")
 
+    target = NC_FLASH_TARGET if flash else "maya-nemochonk"
+    exe = exe_for_target(target)
     own_gguf = linked["model"] if linked else None
-    if getattr(a, "model_dir", None):
+    if not linked and getattr(a, "model_dir", None):
         own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key)
     if own_gguf is None and nemochonk_published(key):
         m_pre = nemochonk_entry(key)
         shard_dir = d / m_pre["folder"] if m_pre.get("folder") else d
         if not preflight_download(a, Q.shown("nemochonk", key, m_pre["download_gb"]), shard_dir,
-                                  [shard_dir / n for n in m_pre["files"]], m_pre, exe=NEMOCHONK_EXE):
+                                  [shard_dir / n for n in m_pre["files"]], m_pre, exe=exe):
             return None
         if not getattr(a, "no_vision", False):
             vm_pre = nemochonk_vision_model()
@@ -18102,12 +18185,12 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
                                           [vdir_pre / n for n in vm_pre["files"]], vm_pre):
                     return None
     else:
-        check_build_disk_space(NEMOCHONK_EXE, bool(getattr(a, "rebuild", False)))
+        check_build_disk_space(exe, bool(getattr(a, "rebuild", False)))
 
     llama = tools_step(a)                              # 3
-    meta = build_step(a, pc, llama, "maya-nemochonk")  # 4
-    if not NEMOCHONK_EXE.exists():
-        fail(f"the engine was not built ({NEMOCHONK_EXE})", "the reason is in the build's messages above")
+    meta = build_step(a, pc, llama, target)  # 4
+    if not exe.exists():
+        fail(f"the engine was not built ({exe})", "the reason is in the build's messages above")
 
     step(5, f"the model ({label})")
     if own_gguf is not None:
@@ -18126,7 +18209,7 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
                 fail(f"{x}: sha256 mismatch against tools/nemochonk/download.json (removed)", "run the setup again")
         gguf = shard_dir / m["gguf"]
 
-    tok = nemochonk_tokenizer_step(a, d, gguf)         # 6
+    tok = nemochonk_tokenizer_step(a, d, gguf, flash=flash)         # 6
 
     step(7, "images (the vision file)")                # 7
     mmproj = None
@@ -18218,6 +18301,9 @@ def model_option(a) -> str | None:
         a.qwen4moe_quant = k
     if not a.model:
         return None
+    if a.model.casefold() in ("nemochonk-flash", "mistral-5-flash", NC_FLASH_NAME.lower()):
+        a.model = NC_FLASH_NAME
+        return None
     if a.model.casefold() == "ergo":
         a.model = "Ergo"
         return None
@@ -18230,7 +18316,7 @@ def model_option(a) -> str | None:
     hit = Q.resolve(a.model, list(glm_downloads()))   # (GLM-5.3's downloads included)
     if hit is None:
         return (f"--model {a.model}: not a model Maya knows - one of " + ", ".join(named_quants()) +
-                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, nemochonk = {NEMOCHONK_SHOWN}, "
+                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, nemochonk = {NEMOCHONK_SHOWN}, nemochonk-flash = {Q.NC_FLASH_SHOWN}, "
                 f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, {Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
@@ -18339,7 +18425,7 @@ def main() -> int:
                          f"{Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
-    ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {HY4}, {QWEN_SHOWN} or "
+    ap.add_argument("--model-dir", help=f"use the files you already have of NemoChonk Flash, {DS4}, MiniMax, {HY4}, {QWEN_SHOWN} or "
                                         f"{IK2_SMALL}: their "
                                         "folder (a GGUF's shards, or the EXL3 quant's files and the Engram shards 47 / "
                                         "48 of DeepSeek's repo), or an EXL3 folder of GLM-5.3-Flash or "
@@ -18380,7 +18466,7 @@ def main() -> int:
                     help=f"{QWEN4_SHOWN}'s attention cache: q8 / int8 = Q8_0 rows (the default, about half the "
                          "memory of F16), f16 = F16 rows (the sharper cache)")
     ap.add_argument("--kv", metavar="FORMAT",
-                    help=f"{NEMOCHONK_SHOWN}'s attention cache: auto = F16 up to 512K then in-place Q8 (the default), "
+                    help="NemoChonk Nano and Flash attention cache: auto = F16 up to 512K then in-place Q8 (the default), "
                          "f16 = fixed F16 rows, q8 = fixed Q8_0 rows")
     ap.add_argument("--qwen4moe-engram", choices=list(Q4S.TABLES) + ["own"], metavar="TABLE",
                     help=f"{QWEN4_SHOWN}: the engram table the engine reads - by default the quant's own type, taken "
@@ -18561,7 +18647,7 @@ def main() -> int:
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "maya.sh"), *sys.argv[1:]], dict(os.environ, MAYA_SH="1"))
     version = maya_version()
-    say(f"Project Maya v{version} - {NEMOCHONK_SHOWN}, {QWEN4_SHOWN}, GLM-5.3-Flash, {DS4_1214} and -1017, {MM3}, {HY4}, Inkling 2 or {LING} on your own GPU(s).")
+    say(f"Project Maya v{version} - {NEMOCHONK_SHOWN}, {Q.NC_FLASH_SHOWN}, {QWEN4_SHOWN}, GLM-5.3-Flash, {DS4_1214} and -1017, {MM3}, {HY4}, Inkling 2 or {LING} on your own GPU(s).")
     if a.report:
         return report(version, a.backend, a.config)
     if a.import_model:
@@ -18683,11 +18769,12 @@ def main() -> int:
         hy4 = not q4 and (a.model in (HY4, HY4_FULL) or bool(getattr(a, "hy4_quant", None)))
         ik2 = not q4 and (a.model in (IK2, IK2_SMALL) or (a.backend == "intel" and not a.model))   # (Inkling-2-Mini's preview: its
                                                        #  refusals, or this PC's card; the Intel backend's model)
-        ds4 = not q4 and not hy4 and not ik2 and \
+        flash = a.model == NC_FLASH_NAME or (not a.model and not q4 and nemochonk_flash_folder(a))
+        nemo = not q4 and not hy4 and not ik2 and (flash or a.model == NEMOCHONK)
+        ds4 = not q4 and not hy4 and not ik2 and not nemo and \
             (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
         if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
-        nemo = not q4 and not hy4 and not ik2 and not ds4 and a.model == NEMOCHONK
         quant = choose_ds4_quant(a, prev) if ds4 else None
         if a.backend == "intel" and ds4:
             intel_ds4_runtime_ok()
@@ -18717,6 +18804,8 @@ def main() -> int:
                 (f" --model {Q4S.setup_id(key)}" if key else " --model qwen4") +
                 (f" --model-dir {subprocess.list2cmdline([str(where)]) if WIN else shlex.quote(str(where))}"
                  if where else "") + " to set it up.")    # (cmd keeps single quotes: double quotes there)
+        elif flash:
+            say(f"To link {Q.NC_FLASH_SHOWN}, run {ME} --setup --model nemochonk-flash --model-dir <folder>.")
         elif a.backend == "intel" and nemo:
             say(f"This PC can run {NEMOCHONK_SHOWN} on its Intel Arc "
                 f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "

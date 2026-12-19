@@ -153,6 +153,8 @@ export function modelName(id, short) {
   if (ling) return `Ling-${ling[1]}-air`;
   const q4 = String(id || "").match(/^qwen4-(\d+)b-a(\d+)b$/i);   // (Qwen4-35B-A3B: as Qwen writes it)
   if (q4) return `Qwen4-${q4[1]}B-A${q4[2]}B`;
+  const flash = String(id || "").match(/^nemochonk-flash-422b-a24b(?:-preview)?(?:-(.+))?$/i);
+  if (flash) return "NemoChonk Flash 422B-A24B" + (flash[1] ? " · " + flash[1].toUpperCase() : "");
   const nc = String(id || "").match(/^nemochonk-nano-(\d+)b(?:-a(\d+)b)?(?:-preview)?$/i);
   if (nc) return `NemoChonk Nano ${nc[1]}B${nc[2] ? `-A${nc[2]}B` : ""}`;
   return String(id || "").split(/[-_\s]+/).filter(Boolean).map((w) => {
