@@ -1193,7 +1193,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
 
 // ================================ THE RESIDENT ARENA (R2.1) ================================
 
-// Plan v0.3 P6: the arena from the model's shard 1.  Each layer's gate, up and down tensors hold the 512 experts
+// Plan v0.3 P6: the arena from the model's GGUF shards. Each layer's gate, up and down tensors hold the experts
 // one after another; they are read in chunks and each expert's slice lands at its place in the blob
 // [gate rows | up rows | down rows] - the layout tools/iq_pack.py would have written to experts.bin.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const maya::kernels::cpu::ExpertLayout& lay,

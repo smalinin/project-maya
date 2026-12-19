@@ -43,6 +43,8 @@ struct Options {
     // (--profile-out) where save_profile() also writes what this run routed alone: the counts read at the load taken off
     std::string profile_out;
     bool expert_cache = true;         // experts move between VRAM and the CPU lane as they are used
+    bool repeatable = false;          // (--repeatable) deterministic parity: last-token decode window, pinned experts,
+                                      // no PCIe lane split, read-only expert profile
     // the CPU lane's experts read in place from the model's files, the page cache keeping what fits, instead of
     // copied into RAM: 1 on, 0 off, -1 (auto) where the RAM this process can get does not hold them
     int mmap_experts = -1;
@@ -61,6 +63,11 @@ struct Options {
     // heads, of the output projection and of every expert's FFN, summed through host-mapped memory (a GPU unlike the
     // next stays alone); tp > 1 runs with threads (--tp 1 --threads off: one host thread, layer split only)
     int tp = 2;
+    bool tp_given = false;            // (--tp on the command line: its width is taken as asked for - the pack's shapes
+                                      // not splitting in it is an error, not a silent fall-back to a narrower width or
+                                      // the layer split; the engine's own default width still falls back, with a log
+                                      // line plus a warning naming the reason, the automatic layout it always was -
+                                      // MAYA_DS4_TP_ERROR=1 makes an asked-for width stop at start instead)
     bool threads = false;             // a host thread per GPU enqueues its layers (the hand-offs host-mapped)
     // prompts in chunks of this many tokens through each layer at once (threads): the GEMMs on the tensor cores, the
     // CPU lane's experts streamed to the GPUs a chunk at a time instead of computed on the host; 0: windows of 16;
@@ -150,11 +157,11 @@ struct Stats {
     int64_t store_guesses = 0, store_guess_used = 0, store_cancelled = 0;
     int64_t store_put = 0, store_evicted = 0, store_failed = 0;
     double store_wait_ms = 0.0;
-    double prof_ms[6] = {};          // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +
+    double prof_ms[12] = {};          // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +
     int64_t prof_tokens = 0;         // shared expert, experts' gate / up, the wait for the CPU lane, down + post)
-    // Per visible GPU. Columns 0..5 are the same totals as prof_ms. Extra
+    // Per visible GPU. Columns 0..5 are the same totals as prof_ms. 8..10 are the aggregate attention timing marks. Extra
     // stages subdivide the attention and down/post intervals during decode.
-    enum Stage { Engram = 6, Qkv, Select, Unpack, Attention, Projection, AttnTP, Experts, MoETP, Stages };
+    enum Stage { Engram = 12, Qkv, Select, Unpack, Attention, Projection, AttnTP, Experts, MoETP, Stages };
     using Profile = std::array<double, Stages>;
     std::vector<Profile> prof_dev_ms;
     int64_t prof_rows = 0;
@@ -200,7 +207,7 @@ public:
     /// instead of a run up to each.  marks_inside(): whether n tokens read so, the points at rows `rel` of them, cost
     /// at most a chunk's rows more than stopping at each (a long prompt's skip: the one read runs the rows before its
     /// first point through every layer, where the reads after it would have skipped theirs) - else the caller stops the
-    /// read at the points, as before
+    /// read at the points, as before. With slot < 0, keep just the inner points and omit the final checkpoint.
     bool feed_marks(const int* tokens, int n, int logits_rows, int slot,
                     const std::vector<std::pair<int64_t, bool>>& inner, std::string& err);
     bool marks_inside(int n, const std::vector<int64_t>& rel) const;
@@ -390,6 +397,19 @@ public:
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
 
+    /// (MAYA_DS4_GRAPHS) graphs on or off from here on in this model, the window counter reset - the same-state
+    /// check (tools and the --graphs-check run): decode a stretch eager, slot_load back, decode it with the graphs
+    /// replaying, the two token streams must be one.  The environment's switch stays what it was: arming here only
+    /// opens what it allowed.
+    void graphs_arm(bool on);
+
+    /// (MAYA_DS4_GRAPHS) the decode windows a graph has run in this model since the last graphs_arm - 0 when the
+    /// switch is off, the shape is not covered, or graphs disarmed.  A same-state check reads it to prove its
+    /// replayed stretch really replayed: a stretch that disarmed midway answers from eager windows alone, and its
+    /// two token streams agreeing says nothing about the graphs (--graphs-check fails on that, rather than print
+    /// IDENTICAL for two eager runs).
+    unsigned graphs_windows() const;
+
     /// The vision tower: the token every position of an image's span carries (-1: no tower).
     int image_token() const;
     /// An image's pixels (RGB rows, width x height, both multiples of the patch size: the server's resize) -> the
@@ -439,7 +459,8 @@ public:
     struct Tiers {
         int vram = 0, ram = 0, cpu = 0;
         double vram_gb = 0, ram_gb = 0, cpu_blob = 0;
-        double disk_gb = 0;   // the CPU lane's experts neither copied nor read ahead into RAM: on the SSD only
+        double disk_gb = 0;   // the CPU lane's experts neither copied nor cached in RAM: on the SSD only
+        bool ram_cached = false;   // true when `ram` counts evictable OS page-cache experts rather than owned RAM
     };
     Tiers tiers() const;
 

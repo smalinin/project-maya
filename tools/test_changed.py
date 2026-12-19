@@ -79,7 +79,7 @@ class RealTree(unittest.TestCase):
 
     def test_a_file_another_engine_is_built_from_touches_it_too(self):
         b = built()
-        self.assertEqual(set(C.classify("src/hy4/hy4_lane.cpp", b)[0]), {"Hy4", "Inkling"})    # maya-ik2's CPU lane
+        self.assertEqual(set(C.classify("src/hy4/hy4_lane.cpp", b)[0]), {"Hy4", "Inkling", "Ling"})    # maya-ik2's CPU lane
         self.assertLessEqual({"DeepSeek", "MiniMax", "Hy4"}, set(C.classify("src/ds4/ds4_os.hpp", b)[0]))
         self.assertLessEqual({"DeepSeek", "Hy4", "Inkling"}, set(C.classify("src/ds4/ds4_iq_cpu.cpp", b)[0]))
         self.assertLessEqual({"maya-step5", "maya-ergo", "maya-hy4-full"},
@@ -140,7 +140,7 @@ class Plan(unittest.TestCase):
     def test_one_engine_change(self):
         pl = C.plan(["src/ik2/ik2_main.cu", "docs/INKLING2.md", "tests/ds4_pcie_test.cpp"], built())
         self.assertEqual(list(pl["full"]), ["Inkling"])
-        self.assertEqual(pl["smoke"], ["GLM", "Qwen", "DeepSeek", "MiniMax", "Hy4", "Step-5", "Ergo", "Qwen4"])
+        self.assertEqual(pl["smoke"], ["GLM", "Qwen", "DeepSeek", "MiniMax", "Hy4", "Step-5", "Ergo", "Qwen4", "NemoChonk", "Ling"])
         self.assertEqual(pl["builds"], ["maya-ik2"])
         self.assertEqual(pl["cpp_tests"], ["tests/ds4_pcie_test.cpp"])
         self.assertTrue(any("--bench-text-ref" in n for n in pl["notes"]))

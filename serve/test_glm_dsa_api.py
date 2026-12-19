@@ -493,11 +493,12 @@ REAL_VRAM = "dev pci total free weights kv kv_ram act drafter window pool tail b
 # the Windows-APU line (INFO gpu_commit_capped_gb / pagefile_hint_gb: printed beside the first only when the page file
 # keeps experts off the GPU), Inkling 2's CPU lane (INFO lane=0: its mode without one) - and the server's own max_context
 NOT_GLM_INFO = {"engram_lookups", "helper_allocated_bytes", "helper_slots", "gpu_commit_capped_gb", "pagefile_hint_gb",
-                "max_context", "lane",
+                "max_context", "lane", "ram_experts",
                 # The shared page also displays these fields from Ergo and Inkling.
                 "dspark", "drafter_gpu", "draft_verify", "decode_slots", "prefill_slots", "prefill_pipeline",
                 "prefill_mxfp8", "prefill_experts", "expert_learning", "expert_profile",
-                "drafter_format", "drafter_name", "experts_per_layer"}
+                "drafter_format", "drafter_name", "experts_per_layer",
+                "speculation", "drafting_requested", "vision"}
 
 
 def printf_keys(src: str, start: str, must: str = "") -> list[list[str]]:

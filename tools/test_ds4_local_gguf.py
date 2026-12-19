@@ -41,10 +41,10 @@ def files(root, vision_type=30, checkpoint_taps=True, external_engram=False):
              [embed, *engram_proj])
         for layer in native["engram.layer_ids"]:
             gguf(folder / f"external-{layer}.gguf", {"split.count": (4, 10), "split.no": (4, layer + 6)},
-                 [(f"blk.{layer}.engram_embd.weight", 30, [32, 8])])
+                 [(f"blk.{layer}.engram_embd.weight", 20, [32, 8])])
     else:
         model = root / "custom-MXFP4.gguf"
-        gguf(model, kv, [embed, ("blk.1.engram_embd.weight", 30, [32, 8]), *engram_proj])
+        gguf(model, kv, [embed, ("blk.1.engram_embd.weight", 20, [32, 8]), *engram_proj])
     kv = {"general.architecture": (8, "dflash"), "dflash.dsv41_semantics": (7, checkpoint_taps),
           "tokenizer.ggml.mask_token_id": (4, 1), "dflash.block_size": (4, 5), "dflash.block_count": (4, 2),
           "dflash.target_layers": (9, (4, [0, 2] if checkpoint_taps else [1, 3])),
@@ -81,6 +81,27 @@ class Local(unittest.TestCase):
         self.root = Path(tmp.name)
         for name in ("say", "ok", "warn", "step"):
             p = patch.object(maya, name); p.start(); self.addCleanup(p.stop)
+
+    def test_local_checkpoint_and_drafter_must_agree_before_linking(self):
+        model, draft, vision = files(self.root / "download")
+        other = draft.with_name("dspark-1017.gguf")
+        draft.rename(other)
+        chosen = {role: maya.review_candidate(path, role, [path]) for role, path in
+                  (("model", model), ("drafter", other), ("vision", vision))}
+        dest = self.root / "models"
+        self.assertIsNone(maya.link_other_gguf(dest, chosen, "deepseek", checkpoint="1214"))
+        self.assertFalse(dest.exists())
+        linked = maya.link_other_gguf(dest, chosen, "deepseek", checkpoint="1017")
+        self.assertEqual(linked["ds4_checkpoint"], "1017")
+
+    def test_checkpoint_is_independent_of_local_quant(self):
+        for v in ("1017", "1214"):
+            inst = {"family": "deepseek", "ds4_quant": "local-gguf", "gguf": f"/models/DeepSeek-{v}-IQ2.gguf"}
+            cfg = {"installer": inst}
+            self.assertEqual(maya.Q.ds4_checkpoint(cfg), v)
+            self.assertEqual(maya.Q.config_key(cfg), "local-gguf")
+            inst.update(gguf="renamed.gguf", ds4_checkpoint=v)
+            self.assertEqual(maya.Q.ds4_checkpoint(cfg), v)
 
     def test_missing_attention_sources_come_from_the_actual_matrices(self):
         g = SimpleNamespace(tensors=[(name, 30, [64, 64], 0) for name in

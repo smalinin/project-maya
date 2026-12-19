@@ -357,12 +357,12 @@ class Screen(unittest.IsolatedAsyncioTestCase):
                 await until("Model?")
                 await pilot.press("escape")                # no earlier question yet
                 self.assertIn("Model?", str(app.query_one("#ask").border_title))
-                await pilot.press("5")
+                await pilot.press("6")
                 await until("Which Qwen3.8-Flash-Next?")
                 await pilot.press("escape")
                 await until("Model?")
-                self.assertEqual(app.query_one("#options").highlighted, 4)
-                await pilot.press("3")                   # change the family after going back
+                self.assertEqual(app.query_one("#options").highlighted, 5)
+                await pilot.press("4")                   # change the family after going back
                 while app.return_value is None:
                     await pilot.pause(0.02)
         self.assertEqual(app.return_value, ("done", ("deepseek", None)))

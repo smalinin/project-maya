@@ -2,18 +2,65 @@
 //
 // gpu/q4g_attn_pf.cu - CUDA entry points and launchers for tiled causal WMMA prompt Flash Attention (gpu/q4k_attn_pf.h).
 
+#include "q4g_p4.h"
 #include "q4k_attn_pf.h"
 
 namespace {
 
-template <int NT, bool Q_SPLIT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_pf_entry(const q4a_attn a) {
+template <int NT, bool Q_SPLIT, bool FAST_P = false>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_pf_entry(const q4a_attn a, bool skip_dense) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_attn_pf<NT, Q_SPLIT>(q4_item(), lds, a);
+    if (skip_dense && q4k_attnpf_fa2_dense(a, q4_item().bx() * Q4_ATTNPF_BQ)) {
+        return;
+    }
+    q4k_attn_pf<NT, Q_SPLIT, FAST_P>(q4_item(), lds, a);
 }
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+__global__ void Q4_LAUNCH_BOUNDS(Q4_ATTNPF_NT)
+    q4k_attn_pf_deq_kv_entry(const q4a_attn a, uint16_t * kv_f16, int32_t cap_cells, int32_t gx) {
+    q4k_attn_pf_deq_kv(q4_item(), a, kv_f16, cap_cells, gx);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(Q4_ATTNPF_FA2_NT, 1)
+    q4k_attn_pf_fa2_entry(const q4a_attn a, const uint16_t * kv_f16, int32_t cap_cells) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_attn_pf_fa2(q4_item(), lds, a, kv_f16, cap_cells);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(Q4_ATTNPF_FA2_SP_NT, 2)
+    q4k_attn_pf_fa2_sp_entry(const q4a_attn a, const uint16_t * kv_f16, int32_t cap_cells) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_attn_pf_fa2_sp(q4_item(), lds, a, kv_f16, cap_cells);
+}
+
+// Set at context creation, before any graph capture. An opt-in failure leaves
+// the standard tiled kernel available even if the device advertises enough LDS.
+std::atomic<bool> fa2_ready[64]    = {};
+std::atomic<bool> fa2_sp_ready[64] = {};
+
+bool q4g_attn_pf_fa2_ok(const q4a_attn & a) {
+    if (a.kv.kv_type == q4a_kv_f32 || a.seq.T_cap < 64) {
+        return false;
+    }
+    int dev = 0;
+    return Q4G(GetDevice)(&dev) == Q4G(Success) && dev >= 0 && dev < 64 &&
+           fa2_ready[dev].load(std::memory_order_acquire);
+}
+
+bool q4g_attn_pf_fa2_sp_ok(const q4a_attn & a) {
+    if (a.kp < 2 || a.kp > Q4_ATTNPF_FA2_SP_BK || (Q4_ATTNPF_FA2_SP_BK % a.kp) != 0) {
+        return false;
+    }
+    int dev = 0;
+    return Q4G(GetDevice)(&dev) == Q4G(Success) && dev >= 0 && dev < 64 &&
+           fa2_sp_ready[dev].load(std::memory_order_acquire);
+}
+#endif
 
 }  // namespace
 
-bool q4g_attn_pf_supported(const q4a_attn & a) {
+bool q4g_attn_pf_supported(const q4a_attn & a, bool kernels2) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     if (a.kv.hd != Q4_ATTNPF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_ATTNPF_GRP || a.seq.T_cap < 16) {
         return false;
@@ -23,11 +70,19 @@ bool q4g_attn_pf_supported(const q4a_attn & a) {
     }
     static q4g_cuda_cap_cache c_f32;
     static q4g_cuda_cap_cache c_other;
-    if (a.kv.kv_type == q4a_kv_f32) {
-        return c_f32.query(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true>, 70, q4k_attn_pf_lds<true>());
+    static q4g_cuda_cap_cache c_fast;
+    if (q4g_p4_compiled() && q4g_p4_cur_dev()) {
+        return true;
     }
-    return c_other.query(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false>, 70, q4k_attn_pf_lds<false>());
+    if (a.kv.kv_type == q4a_kv_f32) {
+        return c_f32.query(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>, 70, q4k_attn_pf_lds<true, false>());
+    }
+    if (kernels2) {
+        return c_fast.query(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false, true>, 70, q4k_attn_pf_lds<false, true>());
+    }
+    return c_other.query(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false, false>, 70, q4k_attn_pf_lds<false, false>());
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    (void) kernels2;
     if (a.kv.hd != Q4_ATTNPF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_ATTNPF_GRP || a.seq.T_cap < 16) {
         return false;
     }
@@ -50,44 +105,128 @@ bool q4g_attn_pf_supported(const q4a_attn & a) {
     return ok;
 #else
     (void) a;
+    (void) kernels2;
     return false;
 #endif
 }
 
-void q4g_attn_pf(q4g_stream_t s, const q4a_attn & a) {
+void q4g_attn_pf(q4g_stream_t s, const q4a_attn & a, bool kernels2, uint16_t * kv_f16, int32_t kv_f16_cap_cells,
+                 int32_t n_cu) {
     (void) q4k_attn_args_check(a, 1);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_p4_attn_pf(s, a)) {
+        return;
+    }
+#endif
     const unsigned n_qblk = (unsigned) ((a.seq.T_cap + Q4_ATTNPF_BQ - 1) / Q4_ATTNPF_BQ);
     if (a.kv.kv_type == q4a_kv_f32) {
-        auto * k = &q4k_attn_pf_entry<Q4_ATTNPF_NT, true>;
-        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT),
-                  q4k_attn_pf_lds<true>(), s, a);
+        auto *       k   = &q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>;
+        const size_t lds = q4k_attn_pf_lds<true, false>();
+        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, false);
+    } else if (kernels2) {
+        bool skip_dense = false;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (q4g_attn_pf_fa2_ok(a)) {
+            const uint16_t * pre_kv   = nullptr;
+            int32_t          pre_caps = 0;
+            if (kv_f16 != nullptr && kv_f16_cap_cells > 0 && a.kv.kv_type == q4a_kv_q8_0) {
+                const int32_t  max_blks = (kv_f16_cap_cells + 15) / 16;
+                const int32_t  target_b = n_cu > 0 ? n_cu * 4 : 256;
+                const unsigned gx       = (unsigned) (max_blks < target_b ? max_blks : target_b);
+                Q4_LAUNCH(q4k_attn_pf_deq_kv_entry, dim3(gx, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), 0u,
+                          s, a, kv_f16, kv_f16_cap_cells, (int32_t) gx);
+                pre_kv   = kv_f16;
+                pre_caps = kv_f16_cap_cells;
+            }
+            const unsigned n_qblk_fa2 = (unsigned) ((a.seq.T_cap + Q4_ATTNPF_FA2_BQ - 1) / Q4_ATTNPF_FA2_BQ);
+            const size_t   lds        = q4k_attn_pf_fa2_lds();
+            Q4_LAUNCH(q4k_attn_pf_fa2_entry, dim3(n_qblk_fa2, (unsigned) a.kv.nkv, 1u),
+                      dim3((unsigned) Q4_ATTNPF_FA2_NT), lds, s, a, pre_kv, pre_caps);
+            if (a.kp == 0) {
+                Q4G_CHECK(Q4G(GetLastError)());
+                return;
+            }
+            if (q4g_attn_pf_fa2_sp_ok(a)) {
+                const unsigned n_qblk_sp = (unsigned) ((a.seq.T_cap + Q4_ATTNPF_FA2_SP_BQ - 1) / Q4_ATTNPF_FA2_SP_BQ);
+                const size_t   sp_lds    = q4k_attn_pf_fa2_sp_lds();
+                Q4_LAUNCH(q4k_attn_pf_fa2_sp_entry, dim3(n_qblk_sp, (unsigned) a.kv.nkv, 1u),
+                          dim3((unsigned) Q4_ATTNPF_FA2_SP_NT), sp_lds, s, a, pre_kv, pre_caps);
+                Q4G_CHECK(Q4G(GetLastError)());
+                return;
+            }
+            skip_dense = true;
+        }
+#else
+        (void) kv_f16;
+        (void) kv_f16_cap_cells;
+        (void) n_cu;
+#endif
+        auto *       k   = &q4k_attn_pf_entry<Q4_ATTNPF_NT, false, true>;
+        const size_t lds = q4k_attn_pf_lds<false, true>();
+        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, skip_dense);
     } else {
-        auto * k = &q4k_attn_pf_entry<Q4_ATTNPF_NT, false>;
-        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT),
-                  q4k_attn_pf_lds<false>(), s, a);
+        auto *       k   = &q4k_attn_pf_entry<Q4_ATTNPF_NT, false, false>;
+        const size_t lds = q4k_attn_pf_lds<false, false>();
+        Q4_LAUNCH(k, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), lds, s, a, false);
     }
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
 void q4g_attn_pf_check() {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, true>,
-                                 Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) q4k_attn_pf_lds<true>());
-    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, true>,
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>,
+                                 Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) q4k_attn_pf_lds<true, false>());
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>,
                                  Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, false>,
-                                 Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) q4k_attn_pf_lds<false>());
-    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, false>,
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, false, false>,
+                                 Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) q4k_attn_pf_lds<false, false>());
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, false, false>,
                                  Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-    q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true>, Q4_ATTNPF_NT, "q4k_attn_pf<256, true>");
-    q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false>");
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, false, true>,
+                                 Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) q4k_attn_pf_lds<false, true>());
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_entry<Q4_ATTNPF_NT, false, true>,
+                                 Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) == Q4G(Success) && dev >= 0 && dev < 64) {
+        if (q4g_cuda_kernel_capable_dev(dev, &q4k_attn_pf_fa2_entry, 80, q4k_attn_pf_fa2_lds())) {
+            const auto rc = Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_fa2_entry,
+                                                  Q4G(FuncAttributeMaxDynamicSharedMemorySize),
+                                                  (int) q4k_attn_pf_fa2_lds());
+            if (rc == Q4G(Success)) {
+                q4g_check_kernel(&q4k_attn_pf_fa2_entry, Q4_ATTNPF_FA2_NT, "q4k_attn_pf_fa2");
+                q4g_check_kernel(&q4k_attn_pf_deq_kv_entry, Q4_ATTNPF_NT, "q4k_attn_pf_deq_kv");
+                (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_fa2_entry,
+                                             Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+                fa2_ready[dev].store(true, std::memory_order_release);
+            } else {
+                (void) Q4G(GetLastError)();
+            }
+        }
+        if (q4g_cuda_kernel_capable_dev(dev, &q4k_attn_pf_fa2_sp_entry, 80, q4k_attn_pf_fa2_sp_lds())) {
+            const auto rc = Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_fa2_sp_entry,
+                                                  Q4G(FuncAttributeMaxDynamicSharedMemorySize),
+                                                  (int) q4k_attn_pf_fa2_sp_lds());
+            if (rc == Q4G(Success)) {
+                q4g_check_kernel(&q4k_attn_pf_fa2_sp_entry, Q4_ATTNPF_FA2_SP_NT, "q4k_attn_pf_fa2_sp");
+                (void) Q4G(FuncSetAttribute)((const void *) &q4k_attn_pf_fa2_sp_entry,
+                                             Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+                fa2_sp_ready[dev].store(true, std::memory_order_release);
+            } else {
+                (void) Q4G(GetLastError)();
+            }
+        }
+    }
+    q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, true, false>");
+    q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false, false>");
+    q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false, true>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false, true>");
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     int dev = 0;
     q4g_device_prop_t p{};
     if (Q4G(GetDevice)(&dev) == Q4G(Success) && Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
         q4k_wmma_amd_arch(p.gcnArchName)) {
-        q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true>, Q4_ATTNPF_NT, "q4k_attn_pf<256, true>");
-        q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false>");
+        q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, true, false>");
+        q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false, false>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false, false>");
+        q4g_check_kernel(&q4k_attn_pf_entry<Q4_ATTNPF_NT, false, true>, Q4_ATTNPF_NT, "q4k_attn_pf<256, false, true>");
     }
 #endif
 }

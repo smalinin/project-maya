@@ -22,12 +22,6 @@
 - [ ] The tests I touched pass
 - [ ] Docs updated where a setting or behaviour changed
 
-## Qwen4 engine contributions
+## Qwen4 and Mistral 5 Nano engine contributions
 
-<!-- Tick this box only for a change to the Qwen4 engine (src/qwen4moe/, tests/qwen4moe/, tools/qwen4/, docs/qwen4moe/,
-     tools/qwen4moe_*.py, tools/test_qwen4moe_*.py, cmake/qwen4moe.cmake). See CONTRIBUTING.md. -->
-
-- [ ] This pull request changes a file in the Qwen4 engine's paths, and I agree that (a) my contribution is licensed
-  under the Project Maya Attribution License 1.0; (b) I grant Peasant Smith a perpetual, worldwide, non-exclusive,
-  royalty-free, irrevocable licence to use, modify, sublicense and relicense my contribution under any terms; and
-  (c) I have the right to make this contribution.
+Opening or updating a pull request that changes either engine’s [licensed paths](https://github.com/mw00/project-maya/blob/main/LICENSES.md) means you agree to the engine contribution terms in [CONTRIBUTING.md](https://github.com/mw00/project-maya/blob/main/CONTRIBUTING.md#qwen4-engine-contributions).

@@ -74,15 +74,17 @@ class Names(unittest.TestCase):
             maya.choose_family(a, {})
         self.assertEqual(rows[1][0], maya.G53.SHOWN)    # (its own row, after GLM-5.3-Flash)
         self.assertIn("text only", rows[1][2])
-        (label, note, about) = rows[4]
+        (label, note, about) = rows[5]
         self.assertEqual(label, "Qwen-3.8-Flash-Next")
         self.assertIsNone(note)
-        self.assertIsNone(rows[3][1])                     # (MiniMax: no "new" either)
+        self.assertIsNone(rows[4][1])                     # (MiniMax: no "new" either)
         self.assertTrue(about.startswith("Qwen-3.8-Flash-Next: 180B"), about)
         self.assertNotIn("CYBER-FROST", about)
         self.assertNotIn("CYBER-FROST-3.8-PS", about)
-        self.assertIn("UD-Q8_K_XL", rows[2][2])
-        self.assertNotIn("UD-Q4_K_XL", rows[2][2])
+        self.assertIn("Maya-S", rows[4][2])
+        self.assertNotIn("UD-Q8_K_XL", rows[4][2])
+        self.assertNotIn("UD-Q4_K_XL", rows[4][2])
+        self.assertNotIn("orcarouter", rows[4][2])
 
     def test_family(self):
         with tempfile.TemporaryDirectory() as t:
