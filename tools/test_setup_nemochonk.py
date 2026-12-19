@@ -687,7 +687,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             captured["title"] = title
             captured["rows"] = rows
             captured["default"] = default
-            return default if auto else len(rows) - 1
+            return default if auto else 2  # third published quant (the 0 row is handled separately)
 
         # 1) Interactive setup on a large machine (24 GB GPU + 96 GB RAM): Maya-L recommended, all 3 offered
         a = SimpleNamespace(nemochonk_quant=None, model_dir=None, backend="cuda", yes=False, check=False)
@@ -700,8 +700,9 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         self.assertTrue(any("Maya-L" in s for s in labels), labels)
         self.assertTrue(any("Maya-M" in s for s in labels), labels)
         self.assertTrue(any("Maya-S" in s for s in labels), labels)
-        self.assertIn("Maya-L", labels[0])
-        self.assertEqual(captured["rows"][0][1], "recommended")
+        self.assertEqual(labels[0], "0) Add downloaded model")
+        self.assertIn("Maya-L", labels[1])
+        self.assertEqual(captured["rows"][1][1], "recommended")
         self.assertEqual(picked, "maya-s")
 
         # 2) --yes on a tighter machine (12 GB GPU + 48 GB RAM -> pool 54 GB): recommends Maya-M
@@ -738,6 +739,80 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             with mock.patch.object(maya, "choose") as m_choose:
                 self.assertEqual(maya.choose_nemochonk_quant(a_dir, {}), "maya-m")
             m_choose.assert_not_called()
+
+    def test_link_nemochonk_with_external_mtp_and_vision(self):
+        from test_setup_glm_local import gguf
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "source"
+            meta = {"nemochonk.block_count": 40, "nemochonk.embedding_length": 3072}
+            first = gguf(src / "UD-Q8_K_XL-00001-of-00002.gguf", "nemochonk",
+                         metadata={**meta, "split.no": 0, "split.count": 2})
+            second = gguf(src / "UD-Q8_K_XL-00002-of-00002.gguf", "nemochonk",
+                          metadata={"split.no": 1, "split.count": 2}, tensors=[("blk.0.attn_norm.weight", [2])])
+            draft = gguf(src / "head.gguf", "nemochonk",
+                         metadata={**meta, "nemochonk.block_count": 41, "nemochonk.nextn_predict_layers": 1},
+                         tensors=[("blk.40.nextn.eh_proj.weight", [2, 2])])
+            vision = gguf(src / "mmproj-BF16.gguf", "clip",
+                          metadata={"clip.projector_type": "pixtral", "clip.vision.projection_dim": 3072})
+            a = SimpleNamespace(yes=False, models_dir=str(root / "models"), no_vision=False)
+            exe = root / "maya-nemochonk"
+            exe.touch()
+            pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 80}]}
+            with mock.patch.object(maya, "ROOT", root), mock.patch.object(maya, "NEMOCHONK_EXE", exe), \
+                 mock.patch.object(maya, "check_pc", return_value=pc), mock.patch.object(maya, "setup_gpus", return_value=[]), \
+                 mock.patch.object(maya, "ask", side_effect=["0", "4", "0", "2", "3", "3", "3", "4"]), \
+                 mock.patch.object(maya.S, "ask_text", return_value=str(src)), \
+                 mock.patch.object(maya, "choose_context", return_value=32768), \
+                 mock.patch.object(maya, "check_build_disk_space"), mock.patch.object(maya, "tools_step"), \
+                 mock.patch.object(maya, "build_step", return_value={}), mock.patch.object(maya, "say"), \
+                 mock.patch.object(maya, "nemochonk_engine_flags", return_value={"--mtp", "--mmproj"}), \
+                 mock.patch.object(maya, "nemochonk_tokenizer_step", return_value=root / "tok"), \
+                 mock.patch.object(maya, "preflight_download", side_effect=AssertionError), \
+                 mock.patch.object(maya, "offer_download", side_effect=AssertionError), \
+                 mock.patch.object(maya, "sha256_checked", side_effect=AssertionError), \
+                 mock.patch.object(maya, "ablate_step", side_effect=AssertionError), \
+                 mock.patch.object(maya, "keep_config_backups"):
+                path = maya.set_up_nemochonk(a, {})
+                cfg = maya.read_json(path)
+                # Set up the same GGUF again, clearing both companions in the review menu.
+                self.assertEqual(maya.set_up_nemochonk(a, cfg), path)
+                bare = maya.read_json(path)
+                self.assertNotIn("--mtp", bare["args"])
+                self.assertNotIn("--mmproj", bare["args"])
+                self.assertFalse(models.nemochonk_has_mtp(bare))
+            self.assertEqual(path.name, "maya-nemochonk-local-ud-q8_k_xl.json")
+            self.assertEqual(cfg["installer"]["mtp"], "external")
+            self.assertTrue(models.nemochonk_has_mtp(cfg))
+            for flag, original in (("--model", first), ("--mtp", draft), ("--mmproj", vision)):
+                link = Path(models.flag(cfg["args"], flag))
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.resolve(), original)
+            home = Path(cfg["installer"]["model_dir"])
+            self.assertTrue((home / second.name).is_symlink())
+            self.assertFalse(list(home.glob("mtp-*.gguf")))
+            second.unlink()
+            with mock.patch.object(maya, "warn"):
+                self.assertFalse(maya.review_candidates(src, "nemochonk")["model"])
+
+    def test_nemochonk_builtin_mtp_and_incompatible_sidecars(self):
+        from test_setup_glm_local import gguf
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            meta = {"nemochonk.block_count": 41, "nemochonk.nextn_predict_layers": 1,
+                    "nemochonk.embedding_length": 3072}
+            gguf(src / "model.gguf", "nemochonk", metadata=meta,
+                 tensors=[("blk.0.attn_norm.weight", [2]), ("blk.40.nextn.eh_proj.weight", [2, 2])])
+            gguf(src / "mtp-X.gguf", "nemochonk", metadata={**meta, "nemochonk.embedding_length": 2048},
+                 tensors=[("blk.40.nextn.eh_proj.weight", [2, 2])])
+            gguf(src / "mmproj.gguf", "clip", metadata={"clip.projector_type": "pixtral", "clip.vision.projection_dim": 2048})
+            found = maya.review_candidates(src, "nemochonk")
+            self.assertTrue(found["model"][0]["embedded"])
+            for role in ("drafter", "vision"):
+                with self.subTest(role=role), mock.patch.object(maya, "warn"):
+                    chosen = {"model": found["model"][0], role: found[role][0]}
+                    self.assertIsNone(maya.link_nemochonk_local(src / "dest", chosen))
+                    self.assertFalse((src / "dest").exists())
 
     def test_nemochonk_quant_flag_and_import_catalog(self):
         # --nemochonk-quant alone selects nemochonk family

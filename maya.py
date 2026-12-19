@@ -3527,10 +3527,9 @@ def choose_family(a, prev: dict) -> str:
         at = keys.index("qwen") + 1
         rows.insert(at, (QWEN4_SHOWN, "recommended" if runs else None, qwen4_about()))
         keys = keys[:at] + ("qwen4moe",) + keys[at:]
-    if default == "nemochonk" or any(map(nemochonk_published, NEMOCHONK_QUANTS)):
-        at = keys.index("hy4")
-        rows.insert(at, (NEMOCHONK_SHOWN, None, nemochonk_about()))
-        keys = keys[:at] + ("nemochonk",) + keys[at:]
+    at = keys.index("hy4")
+    rows.insert(at, (NEMOCHONK_SHOWN, None, nemochonk_about()))
+    keys = keys[:at] + ("nemochonk",) + keys[at:]
     was1214 = default == "deepseek" and bool(prev) and Q.ds4_checkpoint(prev) == "1214"
     xs1214 = ds4_maya_published("1214-maya-xs")
     s1214 = ds4_maya_published("1214-maya-s")
@@ -5529,6 +5528,21 @@ def review_candidates(src: Path, family: str) -> dict[str, list[dict]]:
     for path, _ in listing:
         role = review_role(path, src)
         suffix = path.suffix.lower()
+        if family == "nemochonk":
+            split = SHARD_RE.search(path.name)
+            if suffix != ".gguf" or (split and int(split.group(1)) != 1):
+                continue
+            try:
+                info = nemochonk_local_info(path)
+            except ValueError as exc:
+                if gguf_head(path)[0] == "nemochonk":
+                    warn(str(exc))
+                continue
+            role = info["role"]
+            candidate = review_candidate(path, role, files, family)
+            candidate["embedded"] = info.get("embedded", False)
+            found[role].append(candidate)
+            continue
         if family == "ik2_small" and role == "model" and suffix == ".gguf":
             shard = SHARD_RE.search(path.name)
             if (not shard or int(shard.group(1)) == 1) and gguf_head(path)[0] == "dflash":
@@ -5636,7 +5650,18 @@ def review_pick_file(src: Path, role: str, candidates: list[dict], current: dict
             path = Path(os.path.abspath(src / Path(answer).expanduser())) if answer else None
             if path is not None and path.is_file():
                 files = [p for p in path.parent.iterdir() if p.is_file()]
-                return review_candidate(path, role, files, family)
+                candidate = review_candidate(path, role, files, family)
+                if family == "nemochonk":
+                    try:
+                        info = nemochonk_local_info(candidate["anchor"])
+                    except ValueError as exc:
+                        warn(str(exc))
+                        continue
+                    if info["role"] != role:
+                        warn(f"{path.name}: expected a NemoChonk {role} file")
+                        continue
+                    candidate["embedded"] = info.get("embedded", False)
+                return candidate
             warn(f"{answer or '(empty)'} is not a file")
             if S.UI is not None and hasattr(S.UI, "retry_text"):
                 S.UI.retry_text(f"{role.title()} file name")
@@ -5668,7 +5693,9 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
         chosen["drafter"] = None
     while True:
         model = chosen["model"]
-        if family == "qwen4moe":
+        if family == "nemochonk":
+            embedded = bool(model and model.get("embedded"))
+        elif family == "qwen4moe":
             embedded = bool(model and (model.get("detection") or QD.detect(model["anchor"])).has_mtp)
         else:
             embedded = bool(model and family in ("hy4", "qwen") and embedded_mtp_file(
@@ -5699,8 +5726,8 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
             if model is None:
                 warn("select a model file before linking")
                 continue
-            if family == "qwen4moe":
-                local = link_qwen4_local(models, chosen)
+            if family in ("qwen4moe", "nemochonk"):
+                local = link_nemochonk_local(models, chosen) if family == "nemochonk" else link_qwen4_local(models, chosen)
                 if local is not None:
                     return local
                 continue
@@ -5751,12 +5778,13 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
             return 0
 
 
-def local_model_folder(models: Path, first: Path, prefix: str = "GLM", files=()) -> Path:
+def local_model_folder(models: Path, first: Path, prefix: str = "GLM", files=(), *, subdirs: dict | None = None) -> Path:
     """Keep same-named files from different source folders as separate installed models."""
     def slug(value):
         return re.sub(r"[^A-Za-z0-9._-]", "-", value)[:100] or "model"
     name = slug(re.sub(r"(?:-\d{5}-of-\d{5})?\.gguf(?:_file)?$", "", first.name, flags=re.I))
     base = f"{prefix}-local-{name}"
+    targets = subdirs if subdirs is not None else {p: "" for p in files}
     occupied = {p.name.casefold(): p for p in models.iterdir()} if models.is_dir() else {}
     number = 0
     while True:
@@ -5765,7 +5793,7 @@ def local_model_folder(models: Path, first: Path, prefix: str = "GLM", files=())
         if existing is None:
             return models / label
         target = existing / first.name
-        placements = [(existing / p.name, p) for p in files]
+        placements = [(existing / subdir / p.name, p) for p, subdir in targets.items()]
         if target.is_symlink() and target.resolve() == first.resolve() and all(
                 dest.resolve() == source.resolve() if dest.is_symlink() else not dest.exists()
                 for dest, source in placements):
@@ -17662,6 +17690,74 @@ def nemochonk_about() -> str:
             "SYCL (Windows JIT / Linux WSL2 AOT); 3-tier VRAM/RAM/SSD offload; reasoning efforts low / high / max.")
 
 
+def nemochonk_local_info(first: Path) -> dict:
+    """Distinguish the trunk from a separate MTP with the same architecture, across split GGUF headers."""
+    from gguf_reader import GGUFFile
+    parts = shard_set(first)
+    if first.suffix.lower() != ".gguf" or first != parts[0]:
+        raise ValueError(f"{first.name}: select the first part of a GGUF")
+    names = set()
+    for i, part in enumerate(parts):
+        try:
+            g = GGUFFile(part)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, struct.error) as exc:
+            raise ValueError(f"{part.name}: cannot read GGUF header ({exc})") from exc
+        md = g.metadata
+        if md.get("split.no", i) != i or md.get("split.count", len(parts)) != len(parts):
+            raise ValueError(f"{part.name}: inconsistent GGUF split numbering")
+        if i == 0:
+            meta = md
+            arch = md.get("general.architecture")
+            if arch == "clip" and md.get("clip.projector_type") == "pixtral" and len(parts) == 1:
+                return {"role": "vision", "width": md.get("clip.vision.projection_dim")}
+        if md.get("general.architecture", arch) != "nemochonk":
+            raise ValueError(f"{part.name}: expected a NemoChonk model, MTP or Pixtral projector")
+        names.update(t.name for t in g.tensors)
+    trunk = any(n.startswith(("blk.0.", "layers.0.")) for n in names)
+    blocks = meta.get("nemochonk.block_count")
+    nextn = meta.get("nemochonk.nextn_predict_layers", 0)
+    if not isinstance(blocks, int) or not isinstance(nextn, int) or blocks <= nextn:
+        raise ValueError(f"{first.name}: invalid NemoChonk layer counts")
+    mtp = ({"mtp_linear.weight", "mtp_layers.0.attention_norm.weight"} <= names or
+           (nextn > 0 and f"blk.{blocks - nextn}.nextn.eh_proj.weight" in names))
+    if not trunk and not mtp:
+        raise ValueError(f"{first.name}: no NemoChonk trunk or MTP block found")
+    return {"role": "model" if trunk else "drafter", "embedded": trunk and mtp,
+            "width": meta.get("nemochonk.embedding_length"), "layers": blocks - nextn}
+
+
+def link_nemochonk_local(models: Path, chosen: dict) -> dict | None:
+    """Link only the selected GGUFs. Keep sidecars out of the engine's automatic MTP search path."""
+    paths = {r: chosen[r]["anchor"] for r in ("model", "drafter", "vision") if chosen.get(r)}
+    info, subdirs = {}, {}
+    for role, first in paths.items():
+        try:
+            item = nemochonk_local_info(first)
+        except ValueError as exc:
+            warn(str(exc))
+            return None
+        if item["role"] != role:
+            warn(f"{first.name}: expected a NemoChonk {role} file")
+            return None
+        if role != "model" and (item["width"] != info["model"]["width"] or
+                                (role == "drafter" and item["layers"] != info["model"]["layers"])):
+            warn(f"{first.name}: incompatible with the selected NemoChonk model")
+            return None
+        info[role] = item
+        for part in shard_set(first):
+            subdirs[part] = "" if role == "model" else role
+    first = paths["model"]
+    dest = local_model_folder(models, first, "NemoChonk", subdirs=subdirs)
+    for path, subdir in subdirs.items():
+        _, why = MI.link_file(path, dest / subdir / path.name)
+        if why:
+            warn(why)
+            return None
+    ok(f"{len(subdirs)} local files linked in {dest}; no size or SHA-256 verification")
+    return {"folder": dest, "embedded": info["model"]["embedded"],
+            **{role: dest / subdirs[p] / p.name for role, p in paths.items()}}
+
+
 def nemochonk_find_gguf_and_mmproj(folder: Path, key: str | None = None) -> tuple[Path | None, Path | None]:
     """Locate the main NemoChonk GGUF (part 1 of a split set, or single file) and optional mmproj in folder."""
     gguf, mmproj = None, None
@@ -17767,16 +17863,19 @@ def nemochonk_tokenizer_step(a, home: Path, gguf: Path) -> Path:
 
 def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
                            models_root: Path, home: Path, mmproj: Path | None, prev: dict,
-                           key: str | None = "maya-l") -> Path:
+                           key: str | None = "maya-l", *, linked: dict | None = None) -> Path:
     """Write maya-nemochonk-maya-l.json (or maya-nemochonk.json for a user's own GGUF) and its run script."""
     step(8, "the configuration and the start script")
-    cfg_path = ROOT / f"{Q.config_stem('nemochonk', key)}.json"
+    stem = f"maya-{home.name.lower()}" if linked else Q.config_stem("nemochonk", key)
+    cfg_path = ROOT / f"{stem}.json"
     before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
     old = read_json(cfg_path) if cfg_path.exists() else {}
     gpus = [int(g["index"]) for g in pc.get("gpus") or []]
     flags = nemochonk_engine_flags(NEMOCHONK_EXE)
     use_mmproj = mmproj if (mmproj is not None and not getattr(a, "no_vision", False)) else None
     args = nemochonk_platform_args(pc, gguf, ctx, kv, drafting, mmproj=use_mmproj, engine_flags=flags)
+    if linked and linked.get("drafter"):
+        args += ["--mtp", str(linked["drafter"])]
     kept = keep_args([str(x) for x in old.get("args") or []], args, NEMOCHONK_KEPT_FLAGS)
     if getattr(a, "vram_reserve_mib", None) is not None:
         put = set_vram_reserve(args, "nemochonk", a.vram_reserve_mib)
@@ -17785,10 +17884,14 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     quant_name = nemochonk_table(key) or "local"
     inst = {"family": "nemochonk", "quant": quant_name, **({"nemochonk_quant": key} if key else {}),
             "mtp": "builtin", "drafting": drafting}
+    if linked:
+        inst.update(linked_model=True, local_model=str(gguf), quant=home.name.removeprefix("NemoChonk-local-"),
+                    mtp="external" if linked.get("drafter") else "builtin" if linked["embedded"] else "none")
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(NEMOCHONK_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
            "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
-           "model_name": old.get("model_name") or NEMOCHONK_MODEL_NAME, "port": getattr(a, "port", None) or 8080,
+           "model_name": old.get("model_name") or (inst["quant"].lower() if linked else NEMOCHONK_MODEL_NAME),
+           "port": getattr(a, "port", None) or 8080,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": (meta or {}).get("lib_dirs") or old.get("lib_dirs") or [],
            "log": str(cfg_path.with_suffix(".log"))}
@@ -17906,7 +18009,7 @@ def nemochonk_wsl_setup(a, models_root: Path, d: Path, key: str, inst: dict) -> 
     return models_root, d
 
 
-def choose_nemochonk_quant(a, prev: dict) -> str:
+def choose_nemochonk_quant(a, prev: dict) -> str | dict:
     """--nemochonk-quant (--model nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l), else asked: all published
     NemoChonk sizes (Maya-L, Maya-M, Maya-S) with the one that fits this PC's VRAM and RAM recommended
     (fit_recommendation).  With --model-dir and no quant named: inferred from local filenames, else the prior quant."""
@@ -17922,22 +18025,23 @@ def choose_nemochonk_quant(a, prev: dict) -> str:
                 if k in low:
                     return k
         return before if before in NEMOCHONK_QUANTS else "maya-l"
-    if not keys:
+    auto = a.yes or getattr(a, "check", False)
+    if not keys and auto:
         return before if before in NEMOCHONK_QUANTS else "maya-l"
-    if len(keys) == 1:
+    if len(keys) == 1 and auto:
         return keys[0]
     total, _ = mem_gb()
     m = {k: nemochonk_entry(k) for k in keys}
-    rec = fit_recommendation({k: m[k]["memory_gb"] for k in keys}, setup_gpus(a), total)
+    rec = fit_recommendation({k: m[k]["memory_gb"] for k in keys}, setup_gpus(a), total) if keys else None
     order = sorted(keys, key=lambda k: (k != rec, -m[k]["memory_gb"]))
-    default = before if before in order else rec if rec in order else order[0]
+    default = before if before in order else rec if rec in order else next(iter(order), None)
     rows = [(Q.shown("nemochonk", k, m[k]["download_gb"]), "recommended" if k == rec else None,
              f"Maya's quant: {m[k]['quant_about']}; about {m[k]['memory_gb']:.0f} GB of VRAM and RAM together")
             for k in order]
-    pick = choose(f"Which files of {NEMOCHONK_SHOWN}?",
-                  ["Project Maya's GGUF quants of Mistral 5 Nano Preview (all include built-in MTP):"],
-                  rows, order.index(default), a.yes or getattr(a, "check", False))
-    return order[pick]
+    pick = choose_with_add(a, f"Which files of {NEMOCHONK_SHOWN}?",
+                           ["Choose a Maya quant with built-in MTP or add a local GGUF with optional MTP and vision."],
+                           rows, order.index(default) if order else -1, auto, setup_models_dir(a, prev), "nemochonk")
+    return pick if isinstance(pick, dict) else order[pick]
 
 
 def set_up_nemochonk(a, prev: dict) -> Path | None:
@@ -17949,19 +18053,26 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
 
     pc = check_pc(a, "nemochonk")                      # 1
     step(2, "your choices")                            # 2
-    key = choose_nemochonk_quant(a, prev)
-    if inst.get("nemochonk_quant") and inst.get("nemochonk_quant") != key:
+    choice = choose_nemochonk_quant(a, prev)
+    linked = choice if isinstance(choice, dict) else None
+    key = None if linked else choice
+    if linked:
+        prev = read_json(ROOT / f"maya-{linked['folder'].name.lower()}.json")
+    elif inst.get("linked_model") or (inst.get("nemochonk_quant") and inst.get("nemochonk_quant") != key):
         prev = next((c for c in map(read_json, configs()) if config_family(c) == "nemochonk" and
                      (c.get("installer") or {}).get("nemochonk_quant") == key), {})
         inst = prev.get("installer") or {}
     prev_args = [str(x) for x in (prev.get("args") or [])]
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "auto"
-    models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
-                   Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
-    d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
-         Path(inst["model_dir"]) if inst.get("model_dir") else models_root / NEMOCHONK)
-    models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
+    if linked:
+        d = linked["folder"]
+        models_root = d.parent
+    else:
+        models_root = setup_models_dir(a, prev)
+        d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
+             Path(inst["model_dir"]) if inst.get("model_dir") else models_root / NEMOCHONK)
+        models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
     kv_given = getattr(a, "kv", None)
     kv = nemochonk_normalize_kv(kv_given) if kv_given else "auto"
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
@@ -17970,10 +18081,13 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     draft_given = getattr(a, "drafting", None)
     drafting = draft_given if draft_given in ("auto", "mtp", "off") else nemochonk_default_drafting(pc)
     kv_gib = nemochonk_kv_bytes(ctx, kv) / (1 << 30)
-    ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, drafting {drafting})")
+    label = linked["model"].name if linked else Q.shown("nemochonk", key)
+    ok(f"model: {label} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, drafting {drafting})")
     ok(f"model folder: {d}")
 
-    own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key) if getattr(a, "model_dir", None) else (None, None)
+    own_gguf = linked["model"] if linked else None
+    if getattr(a, "model_dir", None):
+        own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key)
     if own_gguf is None and nemochonk_published(key):
         m_pre = nemochonk_entry(key)
         shard_dir = d / m_pre["folder"] if m_pre.get("folder") else d
@@ -17995,7 +18109,7 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     if not NEMOCHONK_EXE.exists():
         fail(f"the engine was not built ({NEMOCHONK_EXE})", "the reason is in the build's messages above")
 
-    step(5, f"the model ({Q.shown('nemochonk', key)})")
+    step(5, f"the model ({label})")
     if own_gguf is not None:
         gguf = own_gguf
         ok(f"using local GGUF: {gguf}")
@@ -18018,6 +18132,9 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     mmproj = None
     if getattr(a, "no_vision", False):
         ok("skipped (--no-vision): text only")
+    elif linked:
+        mmproj = linked.get("vision")
+        ok(f"linked vision file: {mmproj.name}" if mmproj else "no vision file selected: text only")
     else:
         vm = nemochonk_vision_model()
         _, here_mm = nemochonk_find_gguf_and_mmproj(d)
@@ -18040,8 +18157,10 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
         if mmproj is not None:
             ok(f"vision file ready: {mmproj.name} ({mmproj.stat().st_size / 1e9:.2f} GB)")
 
-    cfg_path = write_config_nemochonk(a, pc, meta, gguf, tok, ctx, kv, drafting, models_root, d, mmproj, prev, key)
-    ablate_step(cfg_path, "nemochonk", models_root, a)
+    cfg_path = write_config_nemochonk(a, pc, meta, gguf, tok, ctx, kv, drafting, models_root, d, mmproj, prev, key,
+                                      linked=linked)
+    if not linked:
+        ablate_step(cfg_path, "nemochonk", models_root, a)
     return cfg_path
 
 
