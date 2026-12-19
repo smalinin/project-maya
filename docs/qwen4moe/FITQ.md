@@ -35,7 +35,8 @@ model list and the Models page show it first, and it is pre-selected wherever yo
 
 ## How to get it
 
-`./maya.sh --setup` (Windows: `maya.cmd --setup`) lists Qwen4-35B-A3B first and, inside it, FITQ-4.0bpw first. It is
+`./maya.sh --setup` or `maya.cmd --setup` on Windows lists Qwen4-35B-A3B after Qwen-3.8-Flash-Next in the standard model menu.
+The Qwen4 quant list starts with FITQ-4.0bpw. It is
 pre-selected when the fit planner places it in your VRAM and RAM (or unified memory, or the CPU's RAM) with nothing read
 from the drive, and the disk has room for what is still to download. On a PC with less, it stays first in the list and
 the GGUF quant that fits is pre-selected instead, so the recommendation always loads. The decision uses only what your

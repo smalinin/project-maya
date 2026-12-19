@@ -450,9 +450,17 @@ class Recommend(TempDir):
 
 
 class ModelPicker(unittest.TestCase):
-    """The setup's first question (maya.choose_family): with the FITQ quant offered, Qwen4-35B-A3B is the FIRST row,
-    marked recommended and pre-selected on a first setup where this PC runs it; where it does not, it stays first and
-    the default is what it was; a model set up before stays the default."""
+    """Keep the Qwen families together. Recommend FITQ on a first setup when it fits.
+    A previous selection takes precedence over that recommendation.
+    """
+
+    def qwen4_row(self, rows):
+        labels = [r[0] for r in rows]
+        self.assertEqual(labels[:2], ["GLM-5.3-Flash", "GLM-5.3"])
+        self.assertEqual(labels.count("Qwen4-35B-A3B"), 1)
+        at = labels.index("Qwen-3.8-Flash-Next") + 1
+        self.assertEqual(labels[at], "Qwen4-35B-A3B")
+        return rows[at]
 
     def family(self, runs: bool, prev=None, live=True):
         import maya
@@ -470,8 +478,8 @@ class ModelPicker(unittest.TestCase):
                 qwen_quant=None)}), prev or {})
         return fam, got["rows"]
 
-    def test_first_and_recommended(self):
-        # Default S.OFFERED (no mock on OFFERED): Qwen4 is first and recommended when it runs here.
+    def test_stable_position_and_fitq_recommendation(self):
+        # Default S.OFFERED (no mock on OFFERED): Qwen4 is recommended when it runs here.
         import maya
         got = {}
         with mock.patch.object(maya, "choose", lambda q, i, opts, default, yes, *x: got.update(rows=opts) or default), \
@@ -481,19 +489,19 @@ class ModelPicker(unittest.TestCase):
                 yes=True, hy4_quant=None, mm3_quant=None, ds4_quant=None, ling_quant=None, ik2_quant=None,
                 qwen_quant=None)), {})
         self.assertEqual(fam0, "qwen4moe")
-        self.assertEqual((got["rows"][0][0], got["rows"][0][1]), ("Qwen4-35B-A3B", "recommended"))
+        self.assertEqual(self.qwen4_row(got["rows"])[1], "recommended")
         fam, rows = self.family(True)
         self.assertEqual(fam, "qwen4moe")
-        self.assertEqual((rows[0][0], rows[0][1]), ("Qwen4-35B-A3B", "recommended"))
-        self.assertIn(f"recommended: Qwen4-35B-A3B · {NAME}", rows[0][2])
-        fam, rows = self.family(False)                 # (this PC cannot hold it: first, not pre-selected)
-        self.assertEqual(rows[0][0], "Qwen4-35B-A3B")
-        self.assertIsNone(rows[0][1])
+        self.assertEqual(self.qwen4_row(rows)[1], "recommended")
+        self.assertIn(f"recommended: Qwen4-35B-A3B · {NAME}", self.qwen4_row(rows)[2])
+        fam, rows = self.family(False)
+        self.assertIsNone(self.qwen4_row(rows)[1])
         self.assertNotEqual(fam, "qwen4moe")
         prev = {"exe": "/b/maya", "args": [], "installer": {"family": "glm"}}
         self.assertEqual(self.family(True, prev)[0], "glm")   # (set up before: its default stays)
         fam, rows = self.family(True, live=False)       # (held back: the list as before)
-        self.assertNotEqual(rows[0][0], "Qwen4-35B-A3B")
+        self.assertIsNone(self.qwen4_row(rows)[1])
+        self.assertNotEqual(fam, "qwen4moe")
 
 
 # ------------------------------------------------------------------------------------------------ the setup
