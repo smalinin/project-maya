@@ -18,7 +18,8 @@ PACK = HERE / "ds4" / "pack_gguf.py"
 ARCH = "deepseek41"
 
 # ggml type -> (values a block, bytes a block)
-BLOCK = {0: (1, 4), 8: (32, 34), 14: (256, 210), 20: (32, 18), 30: (1, 2)}
+BLOCK = {0: (1, 4), 8: (32, 34), 14: (256, 210), 20: (32, 18), 30: (1, 2),
+         43: (32, 33), 44: (32, 33), 67: (32, 33)}
 D, HD, ROWS = 256, 256, 64
 
 
@@ -145,11 +146,11 @@ def run_pack(*args: str) -> subprocess.CompletedProcess:
 
 
 class PackGgufEngramTest(unittest.TestCase):
-    def make_two_shard_model(self, root: pathlib.Path) -> pathlib.Path:
+    def make_two_shard_model(self, root: pathlib.Path, engram_type: int = 14) -> pathlib.Path:
         m = root / "maya-s"
         write_gguf(m / "model-00001-of-00002.gguf", base_kv(split_count=2), trunk_tensors())
         write_gguf(m / "model-00002-of-00002.gguf", {"split.no": (4, 1)},
-                   [("blk.1.engram_embd.weight", 14, [HD, ROWS])])
+                   [("blk.1.engram_embd.weight", engram_type, [HD, ROWS])])
         return m
 
     def make_iq4_engram(self, path: pathlib.Path, dims: list[int] | None = None, extra_kv: dict | None = None):
@@ -169,6 +170,29 @@ class PackGgufEngramTest(unittest.TestCase):
             self.assertEqual(files, {0: "model-00001-of-00002.gguf", 1: "model-00002-of-00002.gguf"})
             self.assertEqual(tensors["layers.1.engram.embed.weight"][0], "Q6_K")
             self.assertEqual(tensors["layers.1.engram.embed.weight"][1], 1)
+
+    def test_mxfp8_engram_ids(self):
+        for typ in (44, 43, 67):
+            with self.subTest(typ=typ), tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d)
+                m = self.make_two_shard_model(root, engram_type=typ)
+                out = root / "pack"
+                p = run_pack("--model", str(m), "--out", str(out))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                _, tensors = parse_tensors_txt(out / "tensors.txt")
+                self.assertEqual(tensors["layers.1.engram.embed.weight"][0], "MXFP8")
+
+    def test_type43_without_block_scales_is_not_mxfp8(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = self.make_two_shard_model(root, engram_type=43)
+            shard = m / "model-00002-of-00002.gguf"
+            # Plain F8_E4M3 stores exactly one byte per element.
+            with shard.open("r+b") as f:
+                f.truncate(shard.stat().st_size - HD * ROWS // 32)
+            p = run_pack("--model", str(m), "--out", str(root / "pack"))
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("F8_E4M3", p.stderr)
 
     def test_single_file_engram_fills_missing(self):
         with tempfile.TemporaryDirectory() as d:
