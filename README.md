@@ -46,6 +46,12 @@ Adds interactive setup for downloaded GGUF models, including directory/file brow
 - [Xylolabs/Hy4 -- IQ3_S](https://huggingface.co/Xylolabs/Hy4-GGUF) - drafter >> [Dfly2 -- Q5_K-Mixed](https://huggingface.co/smalinin/Hy4-DFly2-GGUF)
 - [AngelSlim/Hy4 -- IQ2](https://huggingface.co/AngelSlim/Hy4-GGUF) - drafter >> [Dfly2 -- Q5_K-Mixed](https://huggingface.co/smalinin/Hy4-DFly2-GGUF)
 
+- [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF -- UD-Q8_K_XL](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) 
+
+- [Xylolabs/NemoChonk-Flash-422B-A24B-Preview -- MXFP4](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-GGUF)
+
+
+
 > Run a few representative prompts to build a hot-expert profile. Maya uses
 > this profile to prioritize frequently used experts in VRAM on subsequent launches.
 
