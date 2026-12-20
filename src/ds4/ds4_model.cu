@@ -4032,15 +4032,27 @@ struct Model::Impl {
         }
         return read_mx_file(l, e, blob);
     }
-    bool read_mx_file(const Layer& l, int e, uint8_t* blob, bool cached = false) const {   // (the movers: never a slot that may change; cached: through the page cache)
+    struct LoadIO {
+        std::vector<uint8_t> scratch;
+        uint64_t direct = 0, fallback = 0;
+    };
+    bool read_mx_file(const Layer& l, int e, uint8_t* blob, bool cached = false, LoadIO* io = nullptr) const {   // (the movers: never a slot that may change; cached: through the page cache)
         if (l.mtp_mxfp4_buf) {
             std::memcpy(blob, l.mtp_mxfp4_buf->data() + (size_t) e * l.blob, l.blob);
             return true;
         }
         for (int r = 0; r < 3; ++r) {
             const uint64_t off = l.mx_off[r] + (uint64_t) e * l.mx_stride[r];
-            if (!(cached ? os::pread_full(pk.fds[(size_t) l.mx_file[r]], blob + l.lay.trellis[r], mx_part_bytes(l, r), off)
-                         : pk.read_at(l.mx_file[r], off, mx_part_bytes(l, r), blob + l.lay.trellis[r])))
+            const size_t f = (size_t) l.mx_file[r], nb = mx_part_bytes(l, r);
+            auto* dst = blob + l.lay.trellis[r];
+            if (io) {
+                if (f < pk.dfds.size() && os::copy_direct(pk.dfds[f], off, nb, dst, io->scratch)) {
+                    io->direct += nb;
+                    continue;
+                }
+                io->fallback += nb;
+            }
+            if (!(cached ? os::pread_full(pk.fds[f], dst, nb, off) : pk.read_at(l.mx_file[r], off, nb, dst)))
                 return false;
         }
         return true;
@@ -10264,19 +10276,24 @@ struct Model::Impl {
         return true;
     }
 
-    // a GGUF's VRAM experts, in file order, by a few threads through pinned staging blobs (the CPU lane's stay in the
-    // file: the mapping reads them on first use)
-    bool load_experts_mx(std::string& err) {
+    // Upload GGUF experts in file order. During overlap the CPU lane owns l.ram,
+    // so the upload workers only read the immutable file/sidecar and VRAM layout.
+    bool upload_experts_mx(bool fast, bool direct, std::string& err) {
         struct Job {
             int layer, e;
-            bool help;   // (into the helper GPU's pool)
+            bool help, buffered;
         };
         std::vector<Job> jobs;
         size_t maxb = 0;
         for (const Layer& l : L) {
             maxb = std::max(maxb, l.blob);
+            if (fast && l.nm > 1) {
+                size_t packed = 0;   // each TP member can have its own alignment padding
+                for (int m = 0; m < l.nm; ++m) packed += unit(member(l, m));
+                maxb = std::max(maxb, packed);
+            }
             for (int e = 0; e < l.n_exp; ++e)
-                if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e, l.slot[(size_t) e] < 0});
+                if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e, l.slot[(size_t) e] < 0, false});
         }
         std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {
             const Layer &la = L[(size_t) a.layer], &lb = L[(size_t) b.layer];
@@ -10289,57 +10306,142 @@ struct Model::Impl {
         std::string ferr;
         std::atomic<int64_t> done_bytes{0};
         const double t0 = now_ms();
+        std::atomic<uint64_t> direct_bytes{0}, fallback_bytes{0};
         std::vector<std::thread> th;
-        for (int t = 0; t < 12; ++t)
+        for (int t = 0; t < 12 && !jobs.empty(); ++t)
             th.emplace_back([&] {
+                auto fail = [&](const std::string& why) {
+                    std::lock_guard<std::mutex> lk(emu);
+                    if (!failed.exchange(true)) ferr = "loading GGUF experts: " + why;
+                };
+                LoadIO io;
+                std::vector<uint8_t> whole;
+                std::map<int, cudaStream_t> streams;
+                std::vector<int> active;
+                auto drain = [&] {
+                    for (int id : active) {
+                        cudaError_t ce = cudaSetDevice(id);
+                        if (ce == cudaSuccess) ce = cudaStreamSynchronize(streams[id]);
+                        if (ce != cudaSuccess) fail("waiting for CUDA" + std::to_string(id) + ": " + cudaGetErrorString(ce));
+                    }
+                    active.clear();
+                };
                 uint8_t *stage = nullptr, *stage2 = nullptr;
-                cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
-                cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable);
+                cudaError_t ce = cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
+                if (ce == cudaSuccess) ce = cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable);
+                if (ce != cudaSuccess) fail("pinning " + std::to_string(maxb) + " bytes: " + cudaGetErrorString(ce));
                 for (;;) {
                     const size_t i = next.fetch_add(1);
                     if (i >= jobs.size() || failed.load()) break;
-                    const Layer& l = L[(size_t) jobs[i].layer];
-                    const int e = jobs[i].e;
-                    std::string why;
-                    bool ok = stage != nullptr && stage2 != nullptr;
-                    if (!ok) why = "pinned staging (cudaHostAlloc of " + std::to_string(maxb) + " bytes): " +
-                                   cudaGetErrorString(cudaGetLastError());
-                    if (ok && !(ok = read_mx(l, e, stage))) why = "reading it from the model's file";
-                    if (ok && jobs[i].help) {
-                        const cudaError_t ce = cudaSetDevice(helper_id) == cudaSuccess
-                            ? cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) : cudaGetLastError();
-                        if (!(ok = ce == cudaSuccess)) why = std::string("the copy to the helper GPU: ") + cudaGetErrorString(ce);
-                    }
-                    for (int m = 0; m < l.nm && ok && !jobs[i].help; ++m) {   // (a group: each member its part)
-                        const Layer& x = member(l, m);
-                        cudaSetDevice(devs[(size_t) x.dev].id);
-                        if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        const cudaError_t ce = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
-                                                          unit(x), cudaMemcpyHostToDevice);
-                        if (!(ok = ce == cudaSuccess))
-                            why = "the copy to CUDA" + std::to_string(devs[(size_t) x.dev].id) + " (slot " +
-                                  std::to_string(l.slot[(size_t) e]) + ", " + std::to_string(unit(x)) + " bytes): " +
-                                  cudaGetErrorString(ce);
-                    }
-                    if (!ok) {
-                        std::lock_guard<std::mutex> lk(emu);
-                        ferr = "loading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed: " + why;
-                        failed.store(true);
+                    Job& j = jobs[i];
+                    const Layer& l = L[(size_t) j.layer];
+                    const int e = j.e;
+                    const bool split = !j.help && l.nm > 1;
+                    if (fast && split && whole.empty()) whole.resize(maxb);
+                    uint8_t* src = fast && split ? whole.data() : stage;
+                    const uint64_t prev = io.fallback;
+                    if (!read_mx_file(l, e, src, false, direct ? &io : nullptr)) {
+                        fail("reading layer " + std::to_string(l.il) + " expert " + std::to_string(e));
                         break;
                     }
+                    j.buffered = !direct || io.fallback != prev;
+                    // In fast mode the previous upload owns stage2. Pack disjoint
+                    // TP slices into stage while it runs, then swap the two banks.
+                    if (fast && split) {
+                        size_t off = 0;
+                        for (int m = 0; m < l.nm; ++m) {
+                            blob_to_half(l, src, m, stage + off);
+                            off += unit(member(l, m));
+                        }
+                    }
+                    drain();
+                    if (failed.load()) break;
+                    size_t off = 0;
+                    for (int m = 0; m < (j.help ? 1 : l.nm); ++m) {
+                        const Layer& x = member(l, m);
+                        const int id = j.help ? helper_id : devs[(size_t) x.dev].id;
+                        const size_t nb = j.help ? l.blob : unit(x);
+                        auto* dst = j.help ? l.helper[(size_t) e] : sat(l, x, l.slot[(size_t) e], nb);
+                        ce = cudaSetDevice(id);
+                        if (fast && ce == cudaSuccess) {
+                            auto& st = streams[id];
+                            if (!st) ce = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+                            if (ce == cudaSuccess) ce = cudaMemcpyAsync(dst, stage + off, nb, cudaMemcpyHostToDevice, st);
+                            if (ce == cudaSuccess) active.push_back(id);
+                            off += nb;
+                        } else if (ce == cudaSuccess) {
+                            if (split) blob_to_half(l, stage, m, stage2);
+                            ce = cudaMemcpy(dst, split ? stage2 : stage, nb, cudaMemcpyHostToDevice);
+                        }
+                        if (ce != cudaSuccess) {
+                            fail("layer " + std::to_string(l.il) + " expert " + std::to_string(e) +
+                                 " to CUDA" + std::to_string(id) + ": " + cudaGetErrorString(ce));
+                            break;
+                        }
+                    }
+                    if (fast) std::swap(stage, stage2);
                     const int64_t db = done_bytes.fetch_add((int64_t) l.blob) + (int64_t) l.blob;
                     if (o.verbose && (i % 1024) == 0)
                         std::fprintf(stderr, "ds4: experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(), db / 1e9,
                                      db / 1e6 / std::max(1.0, now_ms() - t0));
                 }
+                drain();
+                for (const auto& entry : streams) {
+                    if (entry.second && cudaSetDevice(entry.first) == cudaSuccess) cudaStreamDestroy(entry.second);
+                }
                 if (stage) cudaFreeHost(stage);
                 if (stage2) cudaFreeHost(stage2);
+                direct_bytes.fetch_add(io.direct);
+                fallback_bytes.fetch_add(io.fallback);
             });
         for (auto& t : th) t.join();
         if (failed.load()) {
             err = ferr;
             return false;
         }
+        // Only buffered reads populated the page cache. Avoid tens of thousands
+        // of DONTNEED calls on a direct load.
+        for (const Job& j : jobs) {
+            if (!j.buffered || away(j.layer)) continue;
+            const Layer& l = L[(size_t) j.layer];
+            for (int r = 0; r < 3; ++r)
+                os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) j.e * l.mx_stride[r], mx_part_bytes(l, r), false);
+        }
+        if (o.verbose)
+            std::fprintf(stderr, "ds4: GPU experts %.2f GB in %.1f s (%s, %.2f GB direct, %.2f GB fallback)\n",
+                         done_bytes.load() / 1e9, (now_ms() - t0) / 1000.0, fast ? "async" : "sync",
+                         direct_bytes.load() / 1e9, fallback_bytes.load() / 1e9);
+        return true;
+    }
+
+    bool load_experts_mx(std::string& err) {
+        const double t0 = now_ms();
+        size_t maxb = 0;
+        uint64_t cpu_bytes = 0;
+        for (const Layer& l : L) {
+            maxb = std::max(maxb, l.blob);
+            if (!away(l.il))
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] < 0 && !helper_owned(l, e)) cpu_bytes += l.blob;
+        }
+        bool fast = false;
+#if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        fast = tri_of(ds4_env("DS4_FAST_LOAD")) != 0 &&
+               std::none_of(devs.begin(), devs.end(), [](const Dev& d) { return d.integrated; });
+#endif
+        const bool direct = fast && load_drop_cache() && tri_of(ds4_env("DS4_LOAD_DIRECT")) != 0;
+        // Only overlap if the entire CPU set fits with ample room for both
+        // groups of threads, their staging buffers and per-layer spare slots.
+        const uint64_t avail = ram_room();
+        const bool overlap = direct && cpu_bytes && !ram_tier && helper_id < 0 && o.mmap_experts <= 0 &&
+                             avail != ~uint64_t{0} && avail > ram_margin() + cpu_bytes + (12ull << 30) &&
+                             tri_of(ds4_env("DS4_LOAD_OVERLAP")) != 0;
+        std::string upload_err;
+        std::future<bool> pending;
+        if (overlap) {
+            if (o.verbose) std::fprintf(stderr, "ds4: overlapping GPU uploads with CPU expert copies\n");
+            pending = std::async(std::launch::async, [&] { return upload_experts_mx(fast, direct, upload_err); });
+        } else if (!upload_experts_mx(fast, direct, err)) return false;
         if (helper_n > 0) {   // (the helper's pool filled: what it takes of the host RAM is ram_avail's to see now)
             helper_pending = 0;
             const uint64_t av = ram_avail();
@@ -10359,12 +10461,8 @@ struct Model::Impl {
             double sum = 0;
             for (int e = 0; e < l.n_exp; ++e) sum += p[e];
             for (int e = 0; e < l.n_exp; ++e) {
-                if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) {   // (the helper's: in its pool)
-                    for (int r = 0; r < 3; ++r)
-                        os::advise(pk.fds[(size_t) l.mx_file[r]], (l.mx_off[r] + (uint64_t) e * l.mx_stride[r]), mx_part_bytes(l, r), false);
-                } else {
+                if (l.slot[(size_t) e] < 0 && !helper_owned(l, e))
                     warm.push_back({l.il, e, sum > 0 ? p[e] / sum : 0.0});
-                }
             }
         }
         std::stable_sort(warm.begin(), warm.end(), [](const Warm& a, const Warm& b) { return a.share > b.share; });
@@ -10390,12 +10488,16 @@ struct Model::Impl {
         if (!ram_tier && !warm.empty()) {   // copied into RAM (copy_experts decides), the rest read ahead into what is left
             std::vector<std::pair<int, int>> hot;
             for (const Warm& w : warm) hot.push_back({w.layer, w.e});
-            if (!copy_experts(hot, err)) return false;
+            if (!copy_experts(hot, direct, err)) return false;
             if (copy_mode) {
                 warm.erase(std::remove_if(warm.begin(), warm.end(),
                                           [&](const Warm& w) { return L[(size_t) w.layer].ram[(size_t) w.e] >= 0; }),
                            warm.end());
             }
+        }
+        if (pending.valid() && !pending.get()) {
+            err = upload_err;
+            return false;
         }
         // Re-clamp warm_bytes after VRAM uploads and any RAM copies: on unified-memory APUs, VRAM allocations come
         // from the same physical RAM, so pre-place_experts MemAvailable double-counted the GPU pool.
@@ -10735,7 +10837,7 @@ struct Model::Impl {
             });
         for (auto& t : th) t.join();
     }
-    bool copy_experts(const std::vector<std::pair<int, int>>& hot, std::string& err) {
+    bool copy_experts(const std::vector<std::pair<int, int>>& hot, bool direct_default, std::string& err) {
         const char* require_ram = std::getenv("DS4_REQUIRE_ALL_RAM");
         const bool strict_ram = require_ram && std::atoi(require_ram) != 0;
         if (strict_ram && o.mmap_experts != 0) { err = "strict RAM requires --mmap-experts off"; return false; }
@@ -10744,7 +10846,7 @@ struct Model::Impl {
         const bool drop_copy_cache = false, direct_copy = false;
 #else
         const char* direct_copy_env = std::getenv("DS4_COPY_DIRECT");
-        const bool direct_copy = direct_copy_env && std::atoi(direct_copy_env) != 0;
+        const bool direct_copy = direct_copy_env ? std::atoi(direct_copy_env) != 0 : direct_default;
         const char* drop_cache_env = std::getenv("DS4_COPY_DROP_CACHE");
         const bool drop_copy_cache = drop_cache_env && std::atoi(drop_cache_env) != 0;
 #endif
@@ -10959,6 +11061,7 @@ struct Model::Impl {
                 for (size_t i; (i = ji.fetch_add(1)) < jobs.size() && !bad.load();) {
                     const Job& j = jobs[i];
                     const Layer& l = L[(size_t) j.layer];
+                    bool buffered = false;
                     for (int r = 0; r < 3; ++r) {
                         const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
                         for (int X = 0; X < NH; ++X) {
@@ -10968,6 +11071,7 @@ struct Model::Impl {
                             if (direct_copy && os::copy_direct(dfd, off, nb, dst, direct_staging)) {
                                 direct_copy_bytes.fetch_add(nb, std::memory_order_relaxed);
                             } else {
+                                buffered = true;
                                 if (direct_copy) buffered_fallback_bytes.fetch_add(nb, std::memory_order_relaxed);
                                 if (!pk.read_at(l.mx_file[r], off, nb, dst)) bad.store(true);
                             }
@@ -10977,7 +11081,7 @@ struct Model::Impl {
                     // Partial edge pages are retained, so adjacent experts/tensors are never discarded by this hint.
                     // (#434's MAYA_DS4_LOAD_DROP_CACHE, on by default, and DS4_COPY_DROP_CACHE=1 both take this release:
                     // without it the pack's copies and their cache held twice reclaim in this thread)
-                    if ((drop_copy_cache || drop_cache) && !bad.load()) {
+                    if (buffered && (drop_copy_cache || drop_cache) && !bad.load()) {
                         uint64_t hinted = 0;
                         for (int r = 0; r < 3; ++r) {
                             const uint64_t nb = (uint64_t) (mx_n(r) / NH) * mx_row_b(l, r) * NH;
@@ -11002,7 +11106,7 @@ struct Model::Impl {
         if (direct_copy)
             std::fprintf(stderr, "ds4: expert copy I/O: %.3f GB direct, %.3f GB buffered fallback\n",
                          (double) direct_copy_bytes.load() / 1e9, (double) buffered_fallback_bytes.load() / 1e9);
-        if (drop_copy_cache || drop_cache) {
+        if ((drop_copy_cache || drop_cache) && cache_hint_bytes.load()) {
 #if defined(_WIN32)
             std::fprintf(stderr, "ds4: copied expert cache: VirtualUnlock trimmed %.3f GB of whole source pages from the process working set (file-backed re-fault remains possible)\n",
                          (double) cache_hint_bytes.load() / 1e9);

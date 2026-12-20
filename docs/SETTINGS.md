@@ -2239,17 +2239,21 @@ no stalls. That is the machine's setting, not the engine's - a `tmpfiles.d` line
 
 ### DeepSeek expert-copy I/O
 
-These options apply only to GGUF CPU experts selected for copying into anonymous RAM
-(`--mmap-experts off` or an explicit copy budget). They do not change routing, tensor bytes, Engram reads,
-CPU/GPU placement, or inference arithmetic. Both default to `0`; the normal buffered read path remains the default. The release of the source pages runs by
-default anyway through `MAYA_DS4_LOAD_DROP_CACHE` (above), with this boundary-page rule. `DS4_COPY_DIRECT` is Linux-only.
+For GGUF packs on Linux with discrete NVIDIA GPUs, the loader alternates two pinned buffers per
+worker. It reads and packs the next expert while the previous transfer runs. Each GPU in a tensor
+parallel group receives its own slice on a separate CUDA stream. The loader can also copy the CPU
+experts into RAM during uploads. These settings leave routing, placement, Engram reads and inference
+arithmetic unchanged.
 
 | Environment variable | Default | Effect |
 |---|---|---|
+| `MAYA_DS4_FAST_LOAD` | on for Linux with discrete CUDA GPUs | Set to `0` for synchronous uploads and the previous I/O defaults. |
+| `MAYA_DS4_LOAD_DIRECT` | on with fast loading and `MAYA_DS4_LOAD_DROP_CACHE` enabled | Try direct reads for GPU experts and by default for CPU copies. A failed read falls back to buffered I/O for that range. Set to `0` to use the page cache while keeping asynchronous uploads. |
+| `MAYA_DS4_LOAD_OVERLAP` | auto | Load CPU and GPU experts concurrently when direct loading is enabled and RAM can hold the CPU set plus the memory margin and 12 GiB of headroom. Disabled with a helper GPU, the RAM tier or forced mmap. Set to `0` to load sequentially. |
 | `DS4_COPY_DROP_CACHE` | `0` (the release is on through `MAYA_DS4_LOAD_DROP_CACHE`) | `1`: after all three matrices and both NUMA parts of an expert have copied successfully, release whole source pages. Linux uses `POSIX_FADV_DONTNEED`; Windows uses `VirtualUnlock` to remove them from this process's working set while preserving their file-backed contents for a later fault. Partial boundary pages are retained. Global eviction remains advisory, and pages shared with another process can remain cached. |
-| `DS4_COPY_DIRECT` | `0` | `1`: copy expert data through the existing Linux direct-I/O descriptor and a reusable per-worker 4 KiB-aligned staging buffer. The exact bytes are then copied to the NUMA destination. Unsupported or failed direct reads fall back to buffered reads; startup reports direct and fallback byte counts. |
+| `DS4_COPY_DIRECT` | follows direct loading | Override CPU copies only. Use `0` for buffered reads or `1` to copy expert data through the existing Linux direct-I/O descriptor and a reusable per-worker 4 KiB-aligned staging buffer. The exact bytes are then copied to the NUMA destination. Unsupported or failed direct reads fall back to buffered reads; startup reports direct and fallback byte counts. |
 
-Put the variables in a model config's `env`, for example:
+To use buffered reads for CPU copies and release their cached pages, add the following to the model profile’s `env`.
 
 ```json
 {"DS4_COPY_DROP_CACHE": "1", "DS4_COPY_DIRECT": "0"}
