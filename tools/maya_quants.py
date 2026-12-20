@@ -197,8 +197,8 @@ THINK_BUDGET_MIN, THINK_BUDGET_MAX = 256, 262144
 
 def default_thinking_budget(cfg: dict) -> int:
     """The thinking budget a config without one runs with: its quant's (QUANT_THINK_BUDGET, by model_key), else
-    32768.  Inkling 2 has none unless one is set (0: the owner, 2026-11-25 - its budget is an option, not a default)."""
-    if family_of(cfg) == "ik2":
+    32768. Inkling 2 and NemoChonk (Nano and Flash) have no separate budget unless one is set."""
+    if family_of(cfg) in ("ik2", "nemochonk"):
         return 0
     return QUANT_THINK_BUDGET.get((model_key(cfg), tier_of(cfg)), OLD_THINK_BUDGET)
 

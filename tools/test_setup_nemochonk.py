@@ -266,6 +266,29 @@ class NemoChonkPlatformSetup(unittest.TestCase):
                     cfg = json.loads(cp.read_text(encoding="utf-8"))
                     self.assertEqual((cfg.get("env") or {}).get("MAYA_SYCL_MULTI_DEVICE"), want_multi)
 
+    def test_thinking_budget_default_and_reconfigure(self):
+        pc = {"backend": "cuda", "gpus": [{"index": 0}]}
+        for flash in (False, True):
+            with self.subTest(flash=flash), tempfile.TemporaryDirectory() as td, \
+                 mock.patch.object(maya, "ROOT", Path(td)), \
+                 mock.patch.object(maya, "nemochonk_engine_flags", return_value={"--model"}), \
+                 mock.patch.object(maya, "write_run_script", return_value=Path(td) / "run.sh"):
+                home = Path(td) / ("NemoChonk-Flash-local-Test" if flash else "NemoChonk-local-Test")
+                args = (SimpleNamespace(), pc, None, home / "m.gguf", home, 16384, "f16", "off",
+                        Path(td), home, None, {})
+                linked = {"flash": flash, "embedded": False}
+                path = maya.write_config_nemochonk(*args, key=None, linked=linked)
+                cfg = maya.read_json(path)
+                self.assertEqual(cfg["thinking_budget"], 0)
+                self.assertEqual(Q.default_thinking_budget({"exe": cfg["exe"]}), 0)
+                cfg["thinking_budget"] = 65536
+                cfg["installer"]["thinking_budget_set"] = True
+                path.write_text(json.dumps(cfg), encoding="utf-8")
+                maya.write_config_nemochonk(*args, key=None, linked=linked)
+                saved = maya.read_json(path)
+                self.assertEqual(saved["thinking_budget"], 65536)
+                self.assertTrue(saved["installer"]["thinking_budget_set"])
+
     def test_model_option(self):
         a = SimpleNamespace(model="nemochonk-maya-l", ds4_quant=None, mm3_quant=None, qwen4moe_quant=None,
                             qwen_quant=None, hy4_quant=None, ling_quant=None)

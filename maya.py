@@ -17963,6 +17963,8 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
         ok("kept from the config before: " + ", ".join(kept))
     cfg["installer"] = {**inst, "models_dir": str(models_root), "model_dir": str(home),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg["thinking_budget"] = Q.default_thinking_budget(cfg)
+    keep_thinking_budget(cfg, old)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     if before:
         keep_config_backups(before)
