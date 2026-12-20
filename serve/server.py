@@ -5998,7 +5998,7 @@ class Service:
         called = False                              # it wrote a tool call (then its turn does not end here)
         pending, tries, sent_call = [], {}, False
         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
-        pre_events = parser.feed(prefill) if prefill else []
+        pre_events = parser.feed_prefill(prefill) if prefill else []
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         reasoning_tokens = 0
         note_tokens = 0                                 # (Inkling's held note: reasoning tokens once it is the reasoning)

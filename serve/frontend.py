@@ -1854,6 +1854,7 @@ class NemoChonkRewriter:
         self.mode = "think" if thinking else "text"   # text | think | name | call
         self.open = bool(thinking)
         self.buf = ""
+        self.opener = ""  # only a model-written [TOOL_CALLS] can be restored as text
         self.name = ""
         self.body = ""
         self._reset_stream()
@@ -1900,16 +1901,20 @@ class NemoChonkRewriter:
                 out.append(self._close())
                 continue
             if self.mode == "name":
+                # Flash can think before writing a fresh call even with tool_choice=required.
+                # Deliver the opening token now so close_reasoning sees the right state.
+                think = THINK_AGAIN if self.token_only_end else NC_THINK
                 a = self.buf.find(NC_ARGS)
-                c = self.buf.find(NC_CALL)
-                if c >= 0 and (a < 0 or c < a):
-                    out.append(self._close() + NC_CALL + self.name + self.buf[:c])
-                    self.name = ""
-                    self.buf = self.buf[c + len(NC_CALL):]
+                restart = min((i for i in (self.buf.find(NC_CALL), self.buf.find(think)) if i >= 0), default=-1)
+                if restart >= 0 and (a < 0 or restart < a):
+                    lead = self.name + self.buf[:restart]
+                    if lead.strip():
+                        out.append(self._close() + self.opener + lead)
+                    self.mode, self.name, self.buf = "text", "", self.buf[restart:]
                     continue
                 if a < 0:
-                    hold = max((n for m in (NC_ARGS, NC_CALL) for n in range(1, len(m)) if self.buf.endswith(m[:n])),
-                               default=0)
+                    hold = max((n for m in (NC_ARGS, NC_CALL, think) for n in range(1, len(m))
+                                if self.buf.endswith(m[:n])), default=0)
                     keep = len(self.buf) - hold
                     if keep > 0:
                         self.name += self.buf[:keep]
@@ -1953,14 +1958,14 @@ class NemoChonkRewriter:
             elif m == NC_THINK_END:
                 out.append(self._close())
             elif m == NC_CALL:
-                self.mode, self.name = "name", ""
+                self.mode, self.name, self.opener = "name", "", NC_CALL
         return "".join(out)
 
     def finish(self) -> str:
         rest, self.buf = self.buf, ""
         if self.mode == "name":
             self.mode = "text"
-            return self._close() + NC_CALL + self.name + rest
+            return self._close() + self.opener + self.name + rest
         if self.mode == "call":
             self.body += rest
             out = self._stream()
@@ -2454,6 +2459,15 @@ class OutputParser:
         self.state, self.lead = "content", True
         self.fence, self.line, self.ticks = "", "", 0
         return out
+
+    def feed_prefill(self, text: str) -> list[Event]:
+        """Start the parser at the server-supplied prefix of the reply."""
+        if isinstance(self.dsml, NemoChonkRewriter) and text == NC_CALL:
+            # The model can write prose before opening its own call. Keep the prose
+            # without echoing the synthetic [TOOL_CALLS] into the assistant message.
+            self.dsml.mode = "name"
+            return []
+        return self.feed(text)
 
     def feed(self, delta: str) -> list[Event]:
         if self.finished:

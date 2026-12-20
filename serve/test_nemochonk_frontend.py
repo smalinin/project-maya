@@ -176,6 +176,45 @@ class TestNemoChonkFrontend(unittest.TestCase):
                 self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
                                  [("write_file", {"path": "/tmp/a<b", "n": 42}), ("done", {})])
 
+    def test_required_call_after_thinking(self):
+        # The server supplies [TOOL_CALLS]. Flash may still think and open a fresh call.
+        sp = self.tok.special_tokens
+        fn = {"name": "record_data", "parameters": {"type": "object", "properties": {
+            "config": {"type": "object"}, "flags": {"type": "array", "items": {"type": "boolean"}}}}}
+        req = {"messages": [{"role": "user", "content": "Record data"}], "tool_choice": "required",
+               "tools": [{"type": "function", "function": fn}]}
+        args = {"config": {"code": "007", "count": 3}, "flags": [True, False]}
+        call = self.tok.encode(fn["name"]) + [sp["[ARGS]"]] + self.tok.encode(json.dumps(args)) + [sp["</s>"]]
+        for reason, content in (("", ""), ("plan", ""), ("", "Checking. "), ("plan", "One moment. ")):
+            with self.subTest(reason=reason, content=content):
+                prefix = self.tok.encode(content)
+                if reason:
+                    prefix += [sp["[THINK]"]] + self.tok.encode(reason) + [sp["[/THINK]"]]
+                if reason or content:
+                    prefix.append(sp["[TOOL_CALLS]"])
+                svc = Service(MockEng(prefix + call), self.tok, self.tpl, model_name="nemochonk-flash")
+                messages, tools, kw = openai_to_messages(req, nemochonk=True)
+                ids, thinking, limit = svc.prepare(messages, tools, kw, 256)
+                self.assertEqual(kw["_prefill"], "[TOOL_CALLS]")
+                events = [v for k, v in svc.run(ids, thinking, tools, limit, kw, cancel=threading.Event())
+                          if k == "event"]
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), content)
+                self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), reason)
+                self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                 [(fn["name"], args)])
+
+    def test_thinking_instead_of_tool_name_across_chunks(self):
+        stream = '[TOOL_CALLS]  [THINK]plan[/THINK][TOOL_CALLS]ping[ARGS]{"x":1}'
+        for chunk in (1, 3, len(stream)):
+            with self.subTest(chunk=chunk):
+                parser = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                events = [e for i in range(0, len(stream), chunk) for e in parser.feed(stream[i:i + chunk])]
+                events.extend(parser.finish())
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), "")
+                self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "plan")
+                self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                 [("ping", {"x": 1})])
+
     def test_service_think_and_nothink_and_forced_tool(self):
         sp = self.tok.special_tokens
         gen = ([sp["[THINK]"]] + self.tok.encode("plan") + [sp["[/THINK]"]] + self.tok.encode("Hi ") +
