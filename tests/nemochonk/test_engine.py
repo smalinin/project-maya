@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import os
 import pathlib
 import struct
 import subprocess
@@ -80,8 +81,18 @@ def main() -> int:
                    "--dump-logits", str(out), "--max-context", "64"]
             if backend in ("cuda", "hip", "sycl"):
                 cmd += ["--backend", backend, "--gpus", "0"]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            env = dict(os.environ, MAYA_NC_FAST_LOAD="0")
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
             b = out.read_bytes()
+            if backend == "cuda" and sys.platform.startswith("linux"):
+                # The synthetic model uses the Nano binary. Force the Flash upload path
+                # and require identical logits for direct reads and the mmap fallback.
+                for direct in ("1", "0"):
+                    env.update(MAYA_NC_FAST_LOAD="1", MAYA_NC_DIRECT_IO=direct)
+                    out.unlink()
+                    run = subprocess.run(cmd, check=True, capture_output=True, env=env)
+                    assert b"parallel expert upload" in run.stderr, run.stderr
+                    assert out.read_bytes() == b, f"expert upload changed logits (direct={direct})"
             nv, _ = struct.unpack("<II", b[:8])
             eng = np.frombuffer(b[8:], dtype="<f4").reshape(nv, -1)[:, -1]
             diff = float(np.max(np.abs(eng - ref)))

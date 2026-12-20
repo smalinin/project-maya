@@ -19057,6 +19057,136 @@ static void nc_moe_down_grouped(bool has_wmma, int T, uint32_t type, const uint8
     }
 }
 
+// Load fully resident experts once, in file order. While the previous pinned
+// buffer is in flight, fill the other one from NVMe and pack all TP ranks.
+// No model-sized host copy, and no threads or pinned buffers after startup.
+class ExpertUpload {
+  public:
+    struct Slice {
+        int device;
+        cudaStream_t stream;
+        uint8_t * dst;
+        size_t offset, width;  // byte range within each source row
+    };
+
+    ExpertUpload() = default;
+    ExpertUpload(const ExpertUpload &) = delete;
+    ExpertUpload & operator=(const ExpertUpload &) = delete;
+    ~ExpertUpload() {
+        if (pinned_) { (void) cudaFreeHost(pinned_); }
+    }
+
+    bool init(int threads, bool tp) {
+        if (tp && !scratch_.get(chunk + align, align)) { return false; }
+        if (cudaHostAlloc(&pinned_, 2 * (chunk + align), cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        pool_ = std::make_unique<thread_pool>(threads);
+        std::fprintf(stderr, "nemochonk: parallel expert upload (%d readers, 2 x 64 MiB pinned, %s)\n",
+                     pool_->size(), tp ? "TP" : "layer split");
+        return true;
+    }
+
+    void copy(const gguf_model_file & file, const gguf_tensor & t, size_t rows,
+              const std::vector<Slice> & slices) {
+        size_t pitch = 0;
+        for (const auto & s : slices) {
+            if (s.offset != pitch || !s.width) { throw error("invalid expert upload slice"); }
+            pitch += s.width;
+        }
+        if (!rows || !pitch || t.nbytes % rows || t.nbytes / rows != pitch) {
+            throw error("invalid expert upload dimensions");
+        }
+        const auto start = std::chrono::steady_clock::now();
+        tiers::DirectFile input;
+        if (t.part < file.mapped_part_count() && t.part < file.n_parts() && file.part_data(t.part) &&
+            t.file_offset < file.part_size(t.part) && t.nbytes <= file.part_size(t.part) - t.file_offset &&
+            t.data == file.part_data(t.part) + t.file_offset && env_flag("MAYA_NC_DIRECT_IO") != 0) {
+            input.open(file.part_path(t.part), file.part_size(t.part));
+        }
+        const bool split = slices.size() > 1;
+        const size_t batch = chunk / pitch;
+        if (!batch || (split && !scratch_.ptr)) { throw error("invalid expert upload buffer size"); }
+        auto wait = [&]() {
+            for (const auto & s : slices) {
+                NCCK(cudaSetDevice(s.device));
+                NCCK(cudaStreamSynchronize(s.stream));
+            }
+        };
+        try {
+            unsigned bank = 0;
+            for (size_t first = 0; first < rows; first += batch, bank ^= 1) {
+                const size_t count = std::min(rows - first, batch);
+                const size_t bytes = count * pitch;
+                const uint64_t pos = t.file_offset + first * pitch;
+                uint8_t * packed = pinned_ + bank * (chunk + align);
+                uint8_t * base = split ? scratch_.ptr : packed;
+                // Include the leading sector for unaligned GGUF offsets. The final
+                // short read is handled by DirectFile's aligned bounce buffer.
+                const size_t skip = input.is_direct() ? pos % align : 0;
+                constexpr size_t block = 1u << 20;
+                std::atomic<bool> failed{false};
+                if (input.is_open()) {
+                    pool_->parallel_for((int64_t) ((bytes + skip + block - 1) / block), [&](int64_t a, int64_t b) {
+                        for (int64_t j = a; j < b; ++j) {
+                            const size_t off = (size_t) j * block;
+                            if (!input.read_at(base + off, std::min(block, bytes + skip - off), pos - skip + off)) {
+                                failed.store(true, std::memory_order_relaxed);
+                            }
+                        }
+                    }, 0);
+                    if (failed.load(std::memory_order_relaxed)) { input.close(); }
+                }
+                const uint8_t * src = input.is_open() ? base + skip : t.data + first * pitch;
+                if (split) {
+                    pool_->parallel_for((int64_t) count, [&](int64_t a, int64_t b) {
+                        for (size_t r = (size_t) a; r < (size_t) b; ++r) {
+                            for (const auto & s : slices) {
+                                std::memcpy(packed + count * s.offset + r * s.width,
+                                            src + r * pitch + s.offset, s.width);
+                            }
+                        }
+                    });
+                } else if (input.is_open()) {
+                    packed += skip;
+                } else {
+                    std::memcpy(packed, src, bytes);
+                }
+                if (first) { wait(); }
+                for (const auto & s : slices) {
+                    NCCK(cudaSetDevice(s.device));
+                    NCCK(cudaMemcpyAsync(s.dst + first * s.width, packed + count * s.offset,
+                                         count * s.width, cudaMemcpyHostToDevice, s.stream));
+                }
+            }
+            wait();
+        } catch (...) {
+            for (const auto & s : slices) {
+                (void) cudaSetDevice(s.device);
+                (void) cudaStreamSynchronize(s.stream);
+            }
+            throw;
+        }
+        bytes_ += t.nbytes;
+        seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if (bytes_ >= next_log_) {
+            std::fprintf(stderr, "nemochonk: uploaded %.1f GiB of experts (%.0f MiB/s, %s)\n",
+                         (double) bytes_ / (1ull << 30), (double) bytes_ / (1ull << 20) / seconds_,
+                         input.is_direct() ? "direct" : (input.is_open() ? "buffered" : "mmap"));
+            next_log_ += 32ull << 30;
+        }
+    }
+
+  private:
+    static constexpr size_t chunk = 64u << 20, align = 4096;
+    uint8_t * pinned_ = nullptr;
+    tiers::AlignedBounce scratch_;
+    std::unique_ptr<thread_pool> pool_;
+    uint64_t bytes_ = 0, next_log_ = 32ull << 30;
+    double seconds_ = 0;
+};
+
 class cuda_backend final : public backend {
   public:
     cuda_backend(const model & m, const cuda_backend_options & opt) : m_(m), opt_(opt) {
@@ -20590,6 +20720,21 @@ class cuda_backend final : public backend {
             return p;
         };
 
+        std::unique_ptr<ExpertUpload> uploader;
+#if defined(__linux__) && defined(NC_WITH_CUDA)
+        const int fast_load = env_flag("MAYA_NC_FAST_LOAD");
+        if ((fast_load == 1 || (fast_load < 0 && opt.fast_load)) && !mixed_helper_) {
+            const int workers = std::min(16, opt.n_threads > 0 ? opt.n_threads : physical_core_count());
+            uploader = std::make_unique<ExpertUpload>();
+            if (!uploader->init(workers, tp_)) {
+                std::fprintf(stderr, "nemochonk: staging unavailable, using mapped uploads\n");
+                uploader.reset();
+            }
+        }
+#endif
+        auto expert_file = [&](const layer_tensors & t) -> const gguf_model_file & {
+            return t.is_mtp && m.mtp_file() ? *m.mtp_file() : m.file();
+        };
         bool any_host_stage = false;
         auto upload_pipeline_layer = [&](const layer_tensors & t, uint32_t il, int di, LayerGpu & l,
                                          std::vector<uint64_t> & vram_rem, uint64_t & ram_rem,
@@ -20718,8 +20863,9 @@ class cuda_backend final : public backend {
                     }
 
                     if (n_vram == n_exp_) {
-                        l.ffn_up_exps.d = raw_view(*t.ffn_up_exps, di, uploaded_vram);
-                        l.ffn_down_exps.d = raw_view(*t.ffn_down_exps, di, uploaded_vram);
+                        const auto * src = uploader ? &expert_file(t) : nullptr;
+                        l.ffn_up_exps.d = raw_view(*t.ffn_up_exps, di, uploaded_vram, uploader.get(), src);
+                        l.ffn_down_exps.d = raw_view(*t.ffn_down_exps, di, uploaded_vram, uploader.get(), src);
                         if (!t.is_mtp) {
                             if (mixed_helper_ && di == helper_di_) { exp_helper_cnt += n_exp_; }
                             else { exp_vram_cnt += n_exp_; }
@@ -21345,6 +21491,7 @@ class cuda_backend final : public backend {
             auto upload_tp_layer = [&](const layer_tensors & t, uint32_t il, int g_idx, int s_idx,
                                        std::vector<LayerGpu> & dst_vec) {
                 dst_vec.resize((size_t) tp_n_);
+                std::vector<ExpertUpload::Slice> up_slices, down_slices;
                 std::vector<int64_t> fd0_l, fdn_l;
                 if (t.ffn == ffn_kind::dense) {
                     const int64_t fw = hp.n_ff[il];
@@ -21432,8 +21579,13 @@ class cuda_backend final : public backend {
                             cudaSetDevice(devs_[(size_t) di].runtime);
                             uint8_t * p_up = nullptr;
                             NCCK(cudaMalloc(&p_up, (size_t) n_exp_ * up_st_loc));
-                            NCCK(cudaMemcpy2D(p_up, up_st_loc, t.ffn_up_exps->data + (size_t) sh.fx0 * up_rb,
-                                            up_st_full, up_st_loc, (size_t) n_exp_, cudaMemcpyHostToDevice));
+                            const auto & dev = devs_[(size_t) di];
+                            if (uploader) {
+                                up_slices.push_back({dev.runtime, dev.copy_h2d_stream, p_up, (size_t) sh.fx0 * up_rb, up_st_loc});
+                            } else {
+                                NCCK(cudaMemcpy2D(p_up, up_st_loc, t.ffn_up_exps->data + (size_t) sh.fx0 * up_rb,
+                                                up_st_full, up_st_loc, (size_t) n_exp_, cudaMemcpyHostToDevice));
+                            }
                             allocs_.emplace_back(di, p_up);
                             uploaded_vram += (uint64_t) n_exp_ * up_st_loc;
                             l.ffn_up_exps = {p_up, t.ffn_up_exps->type, L_, sh.fx_n, up_rb, up_st_loc};
@@ -21444,9 +21596,13 @@ class cuda_backend final : public backend {
                             const size_t   dn_off_b   = (size_t) row_bytes(t.ffn_down_exps->type, sh.fx0);
                             uint8_t * p_dn = nullptr;
                             NCCK(cudaMalloc(&p_dn, (size_t) n_exp_ * dn_st_loc));
-                            NCCK(cudaMemcpy2D(p_dn, dn_rb_loc, t.ffn_down_exps->data + dn_off_b,
-                                            dn_rb_full, dn_rb_loc, (size_t) n_exp_ * (size_t) L_,
-                                            cudaMemcpyHostToDevice));
+                            if (uploader) {
+                                down_slices.push_back({dev.runtime, dev.copy_h2d_stream, p_dn, dn_off_b, dn_rb_loc});
+                            } else {
+                                NCCK(cudaMemcpy2D(p_dn, dn_rb_loc, t.ffn_down_exps->data + dn_off_b,
+                                                dn_rb_full, dn_rb_loc, (size_t) n_exp_ * (size_t) L_,
+                                                cudaMemcpyHostToDevice));
+                            }
                             allocs_.emplace_back(di, p_dn);
                             uploaded_vram += (uint64_t) n_exp_ * dn_st_loc;
                             l.ffn_down_exps = {p_dn, t.ffn_down_exps->type, sh.fx_n, L_, dn_rb_loc, dn_st_loc};
@@ -21462,6 +21618,11 @@ class cuda_backend final : public backend {
                         devs_[(size_t) di].vram_pool += exp_b;
                         devs_[(size_t) di].vram_weights += (d_di > exp_b) ? (d_di - exp_b) : 0u;
                     }
+                }
+                if (!up_slices.empty()) {
+                    // Up is sliced within each expert. Down is sliced within each quantized row.
+                    uploader->copy(expert_file(t), *t.ffn_up_exps, n_exp_, up_slices);
+                    uploader->copy(expert_file(t), *t.ffn_down_exps, (size_t) n_exp_ * (size_t) L_, down_slices);
                 }
             };
 
@@ -22314,6 +22475,7 @@ class cuda_backend final : public backend {
                                (cpu_moe_ ? (promote_env == 1) : (promote_env != 0));
             if (mixed_helper_) { init_mixed_flags(); }
         }
+        uploader.reset();
         weights_bytes_ = uploaded_vram;
         ram_bytes_ += ram_bytes_pinned;
 
@@ -26644,7 +26806,8 @@ class cuda_backend final : public backend {
         return nullptr;
     }
 
-    uint8_t * raw_view(const gguf_tensor & t, int di, uint64_t & uploaded) {
+    uint8_t * raw_view(const gguf_tensor & t, int di, uint64_t & uploaded,
+                       ExpertUpload * uploader = nullptr, const gguf_model_file * file = nullptr) {
         auto it = raw_cache_.find(&t);
         if (it != raw_cache_.end()) { return it->second; }
         if (devs_[(size_t) di].uma_direct && t.nbytes > 0) {
@@ -26658,7 +26821,12 @@ class cuda_backend final : public backend {
         cudaSetDevice(devs_[(size_t) di].runtime);
         uint8_t * p = nullptr;
         NCCK(cudaMalloc(&p, t.nbytes ? t.nbytes : 1));
-        if (t.nbytes) { NCCK(cudaMemcpy(p, t.data, t.nbytes, cudaMemcpyHostToDevice)); }
+        if (uploader && file && t.nbytes) {
+            const auto & dev = devs_[(size_t) di];
+            uploader->copy(*file, t, t.nbytes, {{dev.runtime, dev.copy_h2d_stream, p, 0, 1}});
+        } else if (t.nbytes) {
+            NCCK(cudaMemcpy(p, t.data, t.nbytes, cudaMemcpyHostToDevice));
+        }
         raw_cache_[&t] = p;
         allocs_.emplace_back(di, p);
         uploaded += t.nbytes;

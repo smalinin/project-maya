@@ -797,6 +797,7 @@ int run(int argc, char ** argv) {
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
             nc::cuda_backend_options c;
             c.devices = a.gpus;
+            c.fast_load = nc::flash_build;
             c.layer_counts = a.layer_split;
             c.n_ctx = ctx;
             c.n_seq_max = std::max(1, a.parallel);
