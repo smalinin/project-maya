@@ -53,10 +53,19 @@ struct convo_options {
     uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold
 };
 
+// [IMG] ids alone cannot distinguish images with different pixels. Positions
+// and lengths are in prompt tokens, including the row separators.
+struct convo_picture {
+    int64_t start;
+    int64_t size;
+    uint64_t digest;
+};
+
 // The server's restore positions for one prompt (7.4); -1: none.
 struct convo_marks {
     // Each image/text piece starts its own series of prefill batches.
     std::vector<int64_t> piece_starts;
+    std::vector<convo_picture> pictures;  // ordered by start
     std::vector<int32_t> marks;
     int64_t              tail   = -1;  // the server's tail position (a position of the prompt, 7.4)
     int64_t              shared = -1;  // the end of what conversations share (the root)

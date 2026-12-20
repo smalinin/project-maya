@@ -116,6 +116,36 @@ bool check_prefill_grid(nc::backend & be) {
         if (at != std::vector<int64_t>{5, 13, 21, 37}) { return false; }
         marks.piece_starts.clear();
     }
+    {
+        // All placeholder ids are deliberately identical between prompts. Only
+        // image metadata can decide whether a restore point is safe.
+        nc::convo cv(be, opt, {});
+        marks = {};
+        marks.pictures = {{8, 8, 1}, {24, 8, 2}};
+        marks.piece_starts = {8, 16, 24, 32};
+        marks.marks = {8, 16, 24, 32};
+        if (!read(cv, 43, 0) || !read(cv, 43, 40)) { return false; }
+        marks.pictures[1].digest = 3;
+        if (!read(cv, 43, 24)) { return false; }
+        marks.pictures.pop_back();
+        marks.piece_starts = {8, 16};
+        if (!read(cv, 43, 24)) { return false; }
+        marks.pictures.push_back({32, 8, 2});
+        marks.piece_starts = {8, 16, 32, 40};
+        if (!read(cv, 43, 32)) { return false; }
+        marks.pictures[0].digest = 4;
+        if (!read(cv, 43, 8) || !read(cv, 43, 0, true)) { return false; }
+        marks = {};
+    }
+    {
+        opt.every = 64;
+        nc::convo cv(be, opt, {});
+        if (!read(cv, 38, 0)) { return false; }
+        marks.pictures = {{24, 8, 1}};
+        marks.piece_starts = {24, 32};
+        if (!read(cv, 43, 24)) { return false; }
+        marks = {};
+    }
     opt.points_max = 0;
     nc::convo live(be, opt, {});
     if (!read(live, 19, 0) || !read(live, 43, 0) || !check_logits_exact("no points", ref, logits) ||

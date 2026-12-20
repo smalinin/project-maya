@@ -141,13 +141,14 @@ struct convo::impl {
     };
     struct kept_conv {
         std::vector<int32_t>    hist;
+        std::vector<convo_picture> pictures;
         std::vector<uint8_t>    state;
         std::vector<kept_point> pts;
         uint64_t                used   = 0;
         bool                    pinned = false;
 
         uint64_t bytes() const {
-            uint64_t b = state.size() + hist.size() * sizeof(int32_t);
+            uint64_t b = state.size() + hist.size() * sizeof(int32_t) + pictures.size() * sizeof(convo_picture);
             for (const kept_point & k : pts) {
                 b += k.bytes.size();
             }
@@ -163,6 +164,7 @@ struct convo::impl {
 
     int32_t              seq = -1;
     std::vector<int32_t> live;
+    std::vector<convo_picture> live_pictures;
     std::vector<point>   pts;
     uint64_t             pts_bytes = 0;
     uint64_t             tick      = 0;
@@ -321,7 +323,8 @@ struct convo::impl {
 
     // the longest usable prefix of ids (shorter than ids) that a history and its points reach; *at_point: the
     // position of the point used (-1: the history goes on as it is)
-    int64_t reach(const std::vector<int32_t> & hist, const std::vector<int64_t> & positions,
+    int64_t reach(const std::vector<int32_t> & hist, const std::vector<convo_picture> & pictures,
+                         const std::vector<int64_t> & positions,
                          const std::vector<int32_t> & ids, int64_t * at_point,
                          const convo_marks & mk, bool pure_prefill) const {
         const int64_t n   = (int64_t) ids.size();
@@ -330,6 +333,17 @@ struct convo::impl {
         while (lcp < m && hist[(size_t) lcp] == ids[(size_t) lcp]) {
             ++lcp;
         }
+        // Never restore any part of a changed image, even if its placeholder
+        // tokens match. Appending a picture leaves the preceding text reusable.
+        size_t i = 0;
+        while (i < pictures.size() && i < mk.pictures.size()) {
+            const auto & a = pictures[i];
+            const auto & b = mk.pictures[i];
+            if (a.start != b.start || a.size != b.size || a.digest != b.digest) { break; }
+            ++i;
+        }
+        if (i < pictures.size())    { lcp = std::min(lcp, pictures[i].start); }
+        if (i < mk.pictures.size()) { lcp = std::min(lcp, mk.pictures[i].start); }
         *at_point = -1;
         if (lcp == (int64_t) hist.size() && lcp < n &&
             (!o.prefill_grid || (pure_prefill && boundary(mk, lcp) == lcp))) {
@@ -420,6 +434,7 @@ struct convo::impl {
         kept_conv c;
         try {
             c.hist = live;
+            c.pictures = live_pictures;
             be.seq_write(seq, c.state);
             for (const point & p : pts) {
                 kept_point k;
@@ -460,6 +475,7 @@ struct convo::impl {
                 throw error(fmt("it holds %lld inputs, its history %zu", (long long) be.seq_len(seq), c.hist.size()));
             }
             live = c.hist;
+            live_pictures = std::move(c.pictures);
             for (const kept_point & k : c.pts) {
                 const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
                 if (rp.pos > (int64_t) live.size()) {
@@ -499,7 +515,7 @@ struct convo::impl {
         const int64_t n = (int64_t) ids.size();
 
         int64_t at_live = -1;
-        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live, mk, pure_prefill);
+        int64_t r_live  = cold ? 0 : reach(live, live_pictures, live_positions(), ids, &at_live, mk, pure_prefill);
 
         // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
         size_t  best   = SIZE_MAX;
@@ -507,7 +523,7 @@ struct convo::impl {
         if (io && !cold) {
             for (size_t i = 0; i < kept.size(); ++i) {
                 int64_t       at = -1;
-                const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at, mk, false);
+                const int64_t r  = reach(kept[i].hist, kept[i].pictures, kept_positions(kept[i]), ids, &at, mk, false);
                 if (r > r_best || (r == r_best && best != SIZE_MAX && r > 0 && kept[i].used > kept[best].used)) {
                     best   = i;
                     r_best = r;
@@ -532,7 +548,7 @@ struct convo::impl {
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
-            r_live = reach(live, live_positions(), ids, &at_live, mk, false);
+            r_live = reach(live, live_pictures, live_positions(), ids, &at_live, mk, false);
             kept_limit(SIZE_MAX);  // (the file's reading may have kept more)
         } else {
             int64_t root_at = 0;
@@ -547,7 +563,7 @@ struct convo::impl {
                 (pinned || ((int64_t) live.size() - r_live >= o.keep_min && o.keep_max > 0))) {
                 set_aside(r_live == 0);  // a copy, unless nothing of it is reused
                 pinned = false;          // (the copy holds the pin)
-                r_live = reach(live, live_positions(), ids, &at_live, mk, pure_prefill);
+                r_live = reach(live, live_pictures, live_positions(), ids, &at_live, mk, pure_prefill);
             }
         }
 
@@ -579,6 +595,7 @@ struct convo::impl {
         if (reused > 0 && reused == n - 1 && !have) {
             take_here(false, true);
         }
+        live_pictures = mk.pictures;
         plan(ids, mk, reused, snap_at);
         return reused;
     }
@@ -621,6 +638,13 @@ struct convo::impl {
         }
         want(mk.shared > 0 ? mk.shared : second, true);
         want(last, false);
+        if (o.prefill_grid && !mk.pictures.empty()) {
+            // Replacement can resume at the image boundary. Removal can join two
+            // text pieces, in which case only the preceding full batch is safe.
+            const int64_t start = mk.pictures.back().start;
+            want(start, false);
+            if (start > 0) { want(start - 1, false); }
+        }
         const int64_t retry = boundary(mk, n - 1);
         const int64_t turn = boundary(mk, last);
         for (point & p : pts) {  // the points the next turn goes on from: given up after the others (written ones too)
@@ -633,9 +657,21 @@ struct convo::impl {
             want(mk.tail, false);  // (the server's tail=<pos>: a position of this prompt, as marks and shared are)
         }
         if (o.every > 0 && n >= 2) {
+            // A short text-only history has no periodic checkpoint yet. An
+            // image inserted in its last complete batch still needs a fallback.
+            if (o.prefill_grid && !from && n <= o.every && mk.pictures.empty() && retry > 0) {
+                want(retry - 1, false);
+            }
             int64_t p = ((n - 2) / o.every) * o.every;
             for (int k = 0; p > from && k < o.points_max; p -= o.every, ++k) {
                 want(p, false);
+            }
+        }
+        // Use spare slots for edits to earlier pictures too, newest first.
+        if (o.prefill_grid) {
+            for (auto it = mk.pictures.rbegin(); it != mk.pictures.rend() && it->start > from; ++it) {
+                if (cand.size() >= (size_t) o.points_max) { break; }
+                want(it->start, false);
             }
         }
         // within the budget, in that order of priority
@@ -694,6 +730,7 @@ struct convo::impl {
 
     void drop() {
         live.clear();
+        live_pictures.clear();
         pinned = false;
         free_all_points();
         if (seq >= 0) {
@@ -726,6 +763,14 @@ struct convo::impl {
             put_u8(body, k.root ? 1 : 0);
             put_bytes(body, k.bytes);
         }
+        // Optional per-record trailer. A cancelled read can stop before or
+        // inside an image, so only store spans that reached the sequence.
+        for (const auto & pic : c.pictures) {
+            if (pic.start >= (int64_t) c.hist.size()) { break; }
+            put_u64(body, (uint64_t) pic.start);
+            put_u64(body, (uint64_t) pic.size);
+            put_u64(body, pic.digest);
+        }
     }
 
     void save() {
@@ -741,6 +786,7 @@ struct convo::impl {
             kept_conv c;
             try {
                 c.hist = live;
+                c.pictures = live_pictures;
                 be.seq_write(seq, c.state);
                 for (const point & p : pts) {
                     kept_point k;
@@ -927,8 +973,15 @@ struct convo::impl {
                     }
                     c.pts.push_back(std::move(kp));
                 }
-                if (q.left != 0) {
-                    throw error("bytes past its end");
+                int64_t end = 0;
+                while (q.left) {
+                    const convo_picture pic{(int64_t) q.u64(), (int64_t) q.u64(), q.u64()};
+                    if (pic.start < end || pic.start >= (int64_t) nh || pic.size <= 0 ||
+                        pic.size > INT64_MAX - pic.start) {
+                        throw error("invalid picture span");
+                    }
+                    c.pictures.push_back(pic);
+                    end = pic.start + pic.size;
                 }
                 // what the backend says of the bytes (it checks the model, the geometry and every length)
                 be.seq_read(get_seq(), c.state.data(), c.state.size());

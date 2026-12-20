@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import pathlib
 import struct
 import subprocess
@@ -214,6 +215,48 @@ def run_serve_geni(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, backen
     return toks, info_line
 
 
+def check_image_prefix(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, rgb: np.ndarray) -> None:
+    """Same token ids with different pixels, including parked histories and a restart."""
+    folder = gguf.parent
+    ids = ",".join(map(str, [1, 3] + [7] * 22 + [10, 10, 10, 12, 10, 10, 10, 13] + [6] * 17 + [4]))
+    for i in range(3):
+        write_mmi1(folder / f"image{i}.mmi1", [(24, np.roll(rgb, i, axis=1))])
+
+    def session(parallel, requests):
+        cmd = [engine, "--serve", "--model", str(gguf), "--mmproj", str(mmproj), "--backend", "cpu",
+               "--kv", "f32", "--max-context", "128", "--drafting", "off", "--prompt-cache", "8",
+               "--parallel", str(parallel)]
+        env = dict(os.environ, MAYA_NC_SLOT_KEEP="1" if parallel == 1 else "0", MAYA_NC_SLOT_MIN="4",
+                   MAYA_NC_SLOT_FILE=str(folder / "pictures.ncslots"), MAYA_NC_SLOT_CAP="4")
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
+            try:
+                def wait_for(tag):
+                    for line in proc.stdout:
+                        if line.startswith(("ERR ", "REFUSED ")):
+                            raise RuntimeError(line.strip())
+                        if line.startswith(tag):
+                            return line.split()
+                    raise RuntimeError(f"engine exited before {tag}")
+
+                wait_for("READY")
+                for image, slot, expected in requests:
+                    opt = f"rid=1 slot={slot} " if parallel > 1 else ""
+                    print(f"GENI 4 temperature=0 no_stop=1 {opt}marks=24,32 {folder}/image{image}.mmi1 {ids}",
+                          file=proc.stdin, flush=True)
+                    done = wait_for("DONE ")
+                    assert int(done[8 + (parallel > 1)]) == expected, (image, slot, expected, done)
+            finally:
+                if proc.poll() is None:
+                    print("QUIT", file=proc.stdin, flush=True)
+                    proc.wait(timeout=30)
+
+    # A changed image can use only the 24 preceding tokens. An identical
+    # image can use the len-1 checkpoint, even after parking or a restart.
+    session(1, [(0, 0, 0), (1, 0, 24), (0, 0, 49)])
+    session(1, [(0, 0, 49), (2, 0, 24)])
+    session(2, [(0, 0, 0), (1, 1, 0), (2, 0, 24), (1, 1, 49)])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True)
@@ -251,6 +294,9 @@ def main() -> int:
         prompt2 = [1, 3] + span1 + [7] + span2 + [4]
         mmi1_two = d / "pics2.mmi1"
         write_mmi1(mmi1_two, [(2, rgb1), (2 + len(span1) + 1, rgb2)])
+
+        if "cpu" in backends:
+            check_image_prefix(a.engine, gguf, mmproj, rgb1)
 
         cpu_logits = None
         cpu_toks = None

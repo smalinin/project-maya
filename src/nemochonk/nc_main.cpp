@@ -1139,6 +1139,8 @@ int run(int argc, char ** argv) {
         so.keep_file_bytes = (uint64_t) file_mib << 20;
         so.keep_key = strf("maya-nemochonk %s|%s|%s|kv %s", nc::engine_version(), a.model.c_str(),
                            hp.arch.c_str(), bi.kv_type.c_str());
+        // Old image histories lack pixel identities. Do not mix projectors.
+        so.keep_key += "|pictures-v1:" + a.mmproj_path;
         // Older files may hold states produced by a partial batch or by decode.
         if (so.align_prefill) {
             so.keep_key += "|prefill-grid-v1:" + std::to_string(so.prefill_chunk);
