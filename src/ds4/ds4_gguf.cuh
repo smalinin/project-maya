@@ -92,11 +92,15 @@ x3::Mat view(const x3::Mat& m, int c0, int nc);
 /// bits (a Q8_0 weight rounded to them).
 void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 
+/// Borrow this stream's MXFP4 activation scratch for one shared + routed FFN pair.
+/// The next routed call on the stream may overwrite it.
+bool prepare_mx_input(const float* x, int rows, int k, cudaStream_t s, PreQ8& pre);
+
 /// x3::moe_gate_up / moe_down / win_experts / set_gate_up / set_down for a GGUF's experts (lay.fmt == kFmtMXFP4; the
 /// roles' types in lay.gg_type, see expert_type).
-void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
+void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s, const PreQ8* pre = nullptr);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
-bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine = false);
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine = false, const PreQ8* pre = nullptr);
 bool win_experts_combine(const x3::WinArgs& a, cudaStream_t s);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s, const uint16_t* x16 = nullptr);   // (x16: x's rows_f16, ldx apart - the low-bit tiles read it)

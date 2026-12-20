@@ -519,6 +519,14 @@ void test_experts(int D, int F, cudaStream_t s) {
     if (!same) ++g_fail;
     std::printf("%-44s %s\n", "  ... bit for bit the token path's", same ? "ok" : "FAIL");
 
+    gg::PreQ8 pre{};
+    if (!gg::prepare_mx_input(dx, T, D, s, pre) || !gg::win_experts(w, s, false, &pre)) ++g_fail;
+    CU(cudaStreamSynchronize(s));
+    const auto reused = host(dwo, (size_t) T * D);
+    const bool match = std::memcmp(reused.data(), win.data(), win.size() * sizeof(float)) == 0;
+    if (!match) ++g_fail;
+    std::printf("%-44s %s\n", "  ... shared Q8 input bit for bit", match ? "ok" : "FAIL");
+
     // the prompt path's set: rows sorted by expert (bounds), each row a token index (row_idx) - experts of a few rows (the
     // light kernels), then of more (the tiles)
     for (int R : {100, 200, 400}) {

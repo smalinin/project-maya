@@ -1857,6 +1857,9 @@ overrides it for that request.
 | --- | --- | --- |
 | `MAYA_DS4_TG_AUTO` | on | Set to 0 for the previous TP and layer placement defaults. Explicit TP options take precedence. |
 | `MAYA_DS4_REUSE_KV_ROWS` | on | Reuse the unpacked compressed rows on consecutive layers with the same KV source and selection within a single decode window. |
+| `MAYA_DS4_MX_WINDOW` | off | CUDA. Use MXFP4 grouped gate/up and down kernels sized for verification windows of 2–6 tokens. |
+| `MAYA_DS4_SPARSE_WINDOW` | off | CUDA. Prefetch compressed attention rows for 2–6 queries. Share one unpack only for ordered causal prefixes before pruning. Each query keeps its own visible length. |
+| `MAYA_DS4_REUSE_FFN_Q8` | off | CUDA. Round the FFN input once for shared Q8_0 and routed MXFP4 projections on the same stream. |
 | `MAYA_DS4_CANDIDATE_16K` | on for CUDA | Specialize scoring and selection for 2048 candidate blocks of eight rows. The model's configured number of selected rows stays unchanged. |
 | `DS4_PROF` | unset | Set to 1 to record per-GPU window timings including selection, unpack, attention and TP reductions. Extra CUDA events slow down generation. Unset for throughput measurements. |
 

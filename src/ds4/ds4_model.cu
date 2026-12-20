@@ -26698,7 +26698,14 @@ struct Model::Impl {
     struct Selection {
         int layer = -2;
         const void* packed = nullptr;
+        bool prefix = false;
     };
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    const bool sparse_window = tri_of(ds4_env("DS4_SPARSE_WINDOW")) == 1;
+    const bool reuse_ffn_q8 = tri_of(ds4_env("DS4_REUSE_FFN_Q8")) == 1;
+#else
+    static constexpr bool sparse_window = false, reuse_ffn_q8 = false;
+#endif
     bool reuse_kv_rows = ds4_env("DS4_REUSE_KV_ROWS") == nullptr || std::atoi(ds4_env("DS4_REUSE_KV_ROWS")) != 0;
 
     // one thread: the layers device after device, the hand-offs through pinned memory and events
@@ -28339,11 +28346,19 @@ struct Model::Impl {
             fo.quant = 1;
             // The ring, queries, sink and output are per layer. Only the unpacked compressed
             // selection is common until the next indexer or KV source writes new rows.
+            // Before top-k starts pruning, the indexer emits 0..n-1 for each
+            // query in order. The last query spans every earlier query's selection.
+            const bool verify = sparse_window && T >= 2 && T <= 6 && wp.nrow == 0 && !l.mtp &&
+                                ckv_fmt == kKvFp4 && attn_few(T, (int) topk_stride(), &d.attn_scr);
+            const bool prefix = verify && !graphs_on && !prof_window && !attn_wmma_dec && l.ratio > 0 && ckv &&
+                                (int64_t) g.cand_topk * g.cand_blk >= g.ix_topk &&
+                                (p0 + T) / l.ratio <= g.ix_topk && ar.nsel[T - 1] == (p0 + T) / l.ratio;
             bool reuse = false;
             if (selected && reuse_kv_rows && ckv && ckv_fmt == kKvFp4 &&
                 attn_few(T, (int) topk_stride(), &d.attn_scr)) {
-                reuse = !l.kv_src && !l.ix_src && !l.back && selected->layer + 1 == l.il && selected->packed == ckv;
-                *selected = {l.il, ckv};
+                reuse = !l.kv_src && !l.ix_src && !l.back && selected->layer + 1 == l.il &&
+                        selected->packed == ckv && selected->prefix == prefix;
+                *selected = {l.il, ckv, prefix};
             }
             if (prof_window && !reuse && ckv_fmt == kKvFp4 && attn_few(T, (int) topk_stride(), &d.attn_scr)) {
                 unpack_selected(ckv, topk_r, (int) topk_stride(), ar, T, d.attn_scr, s);
@@ -28356,7 +28371,7 @@ struct Model::Impl {
             const bool wmma_ok = attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
                                  (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                       : T >= (attn_wmma_dec >= 2 ? 1 : 2));
-            const int sp_mode = wmma_ok ? kAttnWmma : 0;
+            const int sp_mode = wmma_ok ? kAttnWmma : prefix ? kAttnVerifyPrefix : verify ? kAttnVerify : 0;
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr, fin_fold ? &fo : nullptr, &fd, nullptr, reuse);
             if (!fd) finish(o_r, T * NHL, HD, HD, fo, s);
@@ -28952,13 +28967,19 @@ struct Model::Impl {
                               prior_for(l));
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
+            const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
+            const gg::PreQ8* routed_q8 = nullptr;
+            if (reuse_ffn_q8 && lay.fmt == gg::kFmtMXFP4 && gg::expert_type(lay, 0) == gg::kTypeMXFP4 &&
+                (l.s1.fmt == gg::kFmtQ8_0 || l.s3.fmt == gg::kFmtQ8_0)) {
+                if (!ffn_q8 && gg::prepare_mx_input(d.x, T, D, s, xq8)) ffn_q8 = &xq8;
+                routed_q8 = ffn_q8;
+            }
             {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
             }
             if (!shared_down(d, l, T, FF, err)) return false;
             prof_mark(d, 2);
-            const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
             //  lane's picks and every member waits for the answer - the lane writes a part a member)
             const bool lane_m = lane_par && nm > 1 && lane_picks != nullptr;
@@ -29005,7 +29026,7 @@ struct Model::Impl {
                     fma.n_ff     = FF;
                     fma.limit    = g.lim;
                     fq::moe_gate_up(fma, d.x, d.xg, s);
-                } else if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
+                } else if (mx) gg::moe_gate_up(ma, d.x, d.xg, s, routed_q8);
                 else x3::moe_gate_up(ma, d.x, d.xg, s);
                 prof_mark(d, 3);
                 // the PCIe lane (a layer that streams): the experts the host reads for it pulled into this GPU's slots as
@@ -29017,7 +29038,7 @@ struct Model::Impl {
                                        d.plan_ptr, LD.plan2, l.k_exp, LD.blocks, s);
                     x3::MoeArgs m2 = ma;
                     m2.plan_ptr = LD.plan2;
-                    gg::moe_gate_up(m2, d.x, d.xg, s);
+                    gg::moe_gate_up(m2, d.x, d.xg, s, routed_q8);
                 }
                 const bool rhd = rh_mir() && lead && rh_direct_on(l);
                 if ((lead || lane_m) && !zc_nowait && !rhd && !late) wait_seq(&resps[slot].seq, sq, s);
@@ -29145,7 +29166,7 @@ struct Model::Impl {
                         return false;
                     }
                 } else if (hd_pf != nullptr) {
-                    if (!gg::win_experts(wa, s, true)) {
+                    if (!gg::win_experts(wa, s, true, routed_q8)) {
                         err = "gguf win_experts failed";
                         return false;
                     }
@@ -29154,7 +29175,7 @@ struct Model::Impl {
                         err = "gguf win_experts_combine failed";
                         return false;
                     }
-                } else if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                } else if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, false, routed_q8) : x3::win_experts(wa, s))) {
                     err = lay.fmt == gg::kFmtMXFP4 ? "gguf win_experts failed" : "exl3 win_experts failed";
                     return false;
                 }

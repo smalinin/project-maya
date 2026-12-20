@@ -46,7 +46,7 @@ template<class F> static float time_us(F launch) {
 }
 // A consumer layer has new queries and its own window, but the same compressed rows.
 static void shared_rows(std::mt19937& rnd) {
-    constexpr int D = 512, H = 4, T = 3, N = 2048;
+    constexpr int D = 512, H = 4, T = 6, N = 2048;
     std::vector<float> x(N * D);
     for (float& v : x) v = (int(rnd() % 1001) - 500) * .002f;
     auto dx = gpu(x), sink = gpu(std::vector<float>(H));
@@ -59,26 +59,42 @@ static void shared_rows(std::mt19937& rnd) {
     std::vector<int> sel(T * N);
     for (int i = 0; i < T * N; ++i) sel[i] = (i * 331 + i / N) % N;
     auto ids = gpu(sel);
+    for (int i = 0; i < T * N; ++i) sel[i] = i % N;
+    auto ordered = gpu(sel);
     auto win = gpu(std::vector<uint16_t>(8 * D, 0x3e80));
     auto a = gpu(std::vector<float>(T * H * D)), b = gpu(std::vector<float>(T * H * D));
     AttnScratch scr{gpu(std::vector<uint16_t>(T * N * D)), T, N};
-    for (int k : {512, 2048}) for (int rows : {1, T}) {
+    for (int k : {512, 2048}) for (int rows = 1; rows <= T; ++rows) {
         AttnRows r{};
         for (int i = 0; i < rows; ++i) {
             r.nsel[i] = k - i;
             r.nwin[i] = 2 + i;
         }
-        auto run = [&](float* q, float* out, bool reuse) {
+        auto run = [&](float* q, float* out, bool reuse, int mode = 0) {
             sparse_attn(q, win, packed, ids, N, r, sink, H, D, rows, .0442f, out, nullptr,
-                        kKvFp4, 0, &scr, nullptr, nullptr, reuse);
+                        kKvFp4, mode, &scr, nullptr, nullptr, nullptr, reuse);
         };
         run(dx, a, false);
         r.nwin[0] = 5;
         run(dx + T * H * D, b, true);
         run(dx + T * H * D, a, false);
         equal(a, b, rows * H * D);
+        if (rows < 2) continue;
+        run(dx + T * H * D, b, false, kAttnVerify);
+        equal(a, b, rows * H * D);
+
+        // Only a causal prefix can share one unpack across queries.
+        std::swap(ids, ordered);
+        for (int i = 0; i < rows; ++i) r.nsel[i] = k - rows + i + 1;
+        run(dx, a, false);
+        run(dx, b, false, kAttnVerifyPrefix);
+        equal(a, b, rows * H * D);
+        run(dx + T * H * D, b, true, kAttnVerifyPrefix);
+        run(dx + T * H * D, a, false);
+        equal(a, b, rows * H * D);
+        std::swap(ids, ordered);
     }
-    for (void* p : std::vector<void*>{dx, sink, packed, ids, win, a, b, scr.rows}) check(cudaFree(p));
+    for (void* p : std::vector<void*>{dx, sink, packed, ids, ordered, win, a, b, scr.rows}) check(cudaFree(p));
     std::puts("shared KV attention matched");
 }
 

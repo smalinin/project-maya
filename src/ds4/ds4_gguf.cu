@@ -2115,6 +2115,21 @@ struct DownK {
 template <template <int> class Kern>
 void launch_groups(const MxArgs& m, int rows, int groups, int ne_max, cudaStream_t s) {
     const dim3 grid((unsigned) ((rows + kWarps - 1) / kWarps), (unsigned) groups);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // Size the accumulator arrays for the actual verification window.
+    static const bool exact = [] {
+        const char* v = std::getenv("MAYA_DS4_MX_WINDOW");
+        return v && std::atoi(v) != 0;
+    }();
+    if (exact) {
+        switch (ne_max) {
+            case 2: return Kern<2>::run(m, grid, s);
+            case 3: return Kern<3>::run(m, grid, s);
+            case 5: return Kern<5>::run(m, grid, s);
+            case 6: return Kern<6>::run(m, grid, s);
+        }
+    }
+#endif
     if (ne_max <= 1) Kern<1>::run(m, grid, s);
     else if (ne_max <= 4) Kern<4>::run(m, grid, s);
     else if (ne_max <= 8) Kern<8>::run(m, grid, s);
@@ -2136,7 +2151,26 @@ void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t 
     check("act_q8k");
 }
 
-void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s) {
+// Shared GEMVs use mq/md, leaving xq/xd intact for the routed experts
+// that immediately follow on this stream. No activation survives the layer.
+bool prepare_mx_input(const float* x, int rows, int k, cudaStream_t s, PreQ8& pre) {
+    if (!x || rows < 1 || rows > kMaxEnt || k <= 0 || k > kMaxEmbd || k % kMxBlock) return false;
+    Scratch* sc = scratch(s);
+    if (!sc) return false;
+    q8_quant(x, (size_t) k, rows, k, sc->xq, sc->xd, s);
+    pre = {x, sc->xq, sc->xd, k, rows};
+    return true;
+}
+
+static bool reuse_mx_input(MxArgs& m, const PreQ8* pre, int rows) {
+    if (!pre || !pre->q || !pre->d || pre->x != m.x || pre->k != m.n_embd ||
+        pre->rows != rows || (rows > 1 && m.x_stride != (size_t) m.n_embd)) return false;
+    m.xq = pre->q;
+    m.xd = pre->d;
+    return true;
+}
+
+void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s, const PreQ8* pre) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: a's cpu_part / cpu_flag - the answer's ring slot; the plan itself is device side)
     if (!mx_geometry("moe_gate_up", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
@@ -2159,7 +2193,7 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     m.h = h;
     m.xq = sc->xq;
     m.xd = sc->xd;
-    q8_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
+    if (!reuse_mx_input(m, pre, 1)) q8_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
     launch_groups<GateUpK>(m, a.n_ff, a.k, 1, s);
     check("moe_gate_up");
 }
@@ -2229,7 +2263,7 @@ bool win_experts_combine(const x3::WinArgs& a, cudaStream_t s) {
     return true;
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine, const PreQ8* pre) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the wait / the answer's ring slot, both inside a)
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
@@ -2269,7 +2303,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine) {
         ia.hq = sc->hq;
         ia.hd = sc->hd;
     }
-    (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    if (!mx_gu || !reuse_mx_input(m, pre, a.T))
+        (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
     else iq::gate_up(ia, groups, a.T, s);
     // (rows of picks not on the device: unused)
