@@ -24412,7 +24412,9 @@ class cuda_backend final : public backend {
             (n_ctx_ > 0) ? ((kv_full_k_b + kv_full_v_b + kv_full_i_b) + (uint64_t) n_ctx_ - 1ull) / (uint64_t) n_ctx_
                          : (uint64_t) (kv_row_bytes(kv_mode_, D_) + kv_row_bytes(kv_mode_, Vd_) +
                                        kv_row_bytes(idx_kv_mode(), Id_));
-        mem_.kv_per_input = (uint64_t) (sparse_count_ * (uint32_t) tp_n_ + (mtp_ ? 1u : 0u)) * eff_kv_per_layer_tok;
+        // TP replicates the MTP cache on every rank, just like the trunk's sparse KV.
+        const uint64_t kv_layers_per_rank = sparse_count_ + (mtp_ ? 1u : 0u);
+        mem_.kv_per_input = kv_layers_per_rank * (uint64_t) tp_n_ * eff_kv_per_layer_tok;
         mem_.vram_used = weights_bytes_;
         mem_.ram_used = ram_bytes_;
         {
@@ -24782,9 +24784,10 @@ class cuda_backend final : public backend {
                 }
             };
             for (auto & kv : s->kv) { add_kv(kv.n); }
-            if (mtp_) {
-                const int64_t mn = std::max<int64_t>(0, s->len - 1);
-                add_kv(mn);
+            if (mtp_ && tp_) {
+                for (const auto & kv : s->mtp_kv_tp) { add_kv(kv.n); }
+            } else if (mtp_) {
+                add_kv(s->mtp_kv.n);
             }
         }
         r.restore_points = 0;
