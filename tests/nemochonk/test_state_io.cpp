@@ -7,6 +7,7 @@
 //   - restore point export/import (rp_write / rp_read) + seq_restore
 //   - error safety: truncated, trailing bytes, bad magic/version, KV mismatch, over-ctx leave live seq untouched
 #include "nc_backend.h"
+#include "nc_convo.h"
 #include "nc_model.h"
 
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
@@ -61,6 +62,65 @@ bool check_logits_exact(const char * tag, const std::vector<float> & a, const st
         std::cerr << "FAIL [" << tag << "]: logits not bit-exact (max_abs_diff=" << mx << ")\n";
         return false;
     }
+    return true;
+}
+
+// Flash must resume at a real prefill batch, including when a decoded
+// continuation happens to end exactly on the grid.
+bool check_prefill_grid(nc::backend & be) {
+    std::vector<int32_t> ids(43);
+    for (size_t i = 0; i < ids.size(); ++i) { ids[i] = (i * 13 + 3) % be.info().n_vocab; }
+    nc::convo_options opt;
+    opt.prefill_grid = 8;
+    opt.every = 13;
+    opt.written_every = 1;
+    nc::convo_marks marks;
+    marks.shared = 11;
+    marks.tail = 17;
+    marks.marks = {5, 15, 23};
+    std::vector<float> logits, ref;
+    auto read = [&](nc::convo & cv, int64_t n, int64_t expect, bool cold = false) {
+        std::vector<int32_t> prompt(ids.begin(), ids.begin() + n);
+        nc::append_options ao{};
+        ao.chunk = opt.prefill_grid;
+        ao.logits = nc::logits_mode::last;
+        ao.logits_out = &logits;
+        const auto start = cv.prepare(prompt, marks, ao.snap_at, cold);
+        if (start != expect || start != be.seq_len(cv.seq())) {
+            std::cerr << "prefix: expected " << expect << ", got " << start << "\n";
+            return false;
+        }
+        for (auto pos : ao.snap_at) {
+            if (pos % ao.chunk) { std::cerr << "unaligned restore point " << pos << "\n"; return false; }
+        }
+        logits.clear();
+        const auto result = be.append(cv.seq(), {n - start, prompt.data() + start, nullptr}, ao);
+        cv.read(prompt, start, result.n_done, result.snaps);
+        return result.n_done == n - start;
+    };
+    {
+        nc::convo cv(be, opt, {});
+        if (!read(cv, 43, 0)) { return false; }
+        ref = logits;
+        if (!read(cv, 19, 0, true) || !read(cv, 43, 16) || !check_logits_exact("partial", ref, logits) ||
+            !read(cv, 43, 40) || !check_logits_exact("retry", ref, logits) ||
+            !read(cv, 24, 0, true) || !read(cv, 43, 24) || !check_logits_exact("aligned", ref, logits) ||
+            !read(cv, 23, 0, true)) { return false; }
+        append_and_logits(be, cv.seq(), {ids[23]});
+        cv.written(ids[23]);
+        if (!read(cv, 43, 16) || !check_logits_exact("decoded suffix", ref, logits)) { return false; }
+        // Text after an image starts its own grid at 13, not zero.
+        marks.piece_starts = {5, 13};
+        std::vector<int64_t> at;
+        cv.prepare(ids, marks, at, true);
+        if (at != std::vector<int64_t>{5, 13, 21, 37}) { return false; }
+        marks.piece_starts.clear();
+    }
+    opt.points_max = 0;
+    nc::convo live(be, opt, {});
+    if (!read(live, 19, 0) || !read(live, 43, 0) || !check_logits_exact("no points", ref, logits) ||
+        !read(live, 24, 0, true) || !read(live, 43, 24)) { return false; }
+    std::cerr << "prefill grid: PASS\n";
     return true;
 }
 
@@ -213,6 +273,7 @@ int main(int argc, char ** argv) {
         copt.mtp = m->has_mtp();
         auto be = nc::make_cpu_backend(*m, copt);
         if (!run_suite("cpu:f16", *be, 24, m->has_mtp())) { return 1; }
+        if (!check_prefill_grid(*be)) { return 1; }
     }
 
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
@@ -263,6 +324,7 @@ int main(int argc, char ** argv) {
         gopt.mtp          = true;
         auto be = nc::make_cuda_backend(*m, gopt);
         if (!run_suite("gpu:f16+mtp", *be, 24, true)) { return 1; }
+        if (!check_prefill_grid(*be)) { return 1; }
 
         gopt.kv_streaming = "on";
         gopt.kv_resident  = 16;

@@ -1124,6 +1124,7 @@ int run(int argc, char ** argv) {
     so.spec = nc::draft_choice_name(so.draft.mtp, so.draft.lookup);
     so.n_ctx = ctx;
     so.prefill_chunk = a.prefill_chunk;
+    so.align_prefill = nc::flash_build;
     so.end_ids = ends;
     so.snapshots_max = snaps;
     so.snapshot_bytes = (uint64_t) mib_val << 20;
@@ -1137,6 +1138,10 @@ int run(int argc, char ** argv) {
         so.keep_file_bytes = (uint64_t) file_mib << 20;
         so.keep_key = strf("maya-nemochonk %s|%s|%s|kv %s", nc::engine_version(), a.model.c_str(),
                            hp.arch.c_str(), bi.kv_type.c_str());
+        // Older files may hold states produced by a partial batch or by decode.
+        if (so.align_prefill) {
+            so.keep_key += "|prefill-grid-v1:" + std::to_string(so.prefill_chunk);
+        }
     }
     so.no_reuse = no_reuse;
     so.ablate_loaded = ablate_loaded;

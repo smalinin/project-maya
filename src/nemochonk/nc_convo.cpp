@@ -309,10 +309,21 @@ struct convo::impl {
     }
 
     // --- where a prompt can go on from -------------------------------------------------------------------------
+    // A partial GPU batch can use different GDP and MoE kernels. Splitting a
+    // batch to take a snapshot changes the cold pass too, so round the planned
+    // position before append, not just the number of tokens reported as reused.
+    int64_t boundary(const convo_marks & mk, int64_t pos) const {
+        if (!o.prefill_grid || pos <= 0) { return pos; }
+        auto it = std::upper_bound(mk.piece_starts.begin(), mk.piece_starts.end(), pos);
+        const int64_t start = it == mk.piece_starts.begin() ? 0 : *--it;
+        return pos - (pos - start) % o.prefill_grid;
+    }
+
     // the longest usable prefix of ids (shorter than ids) that a history and its points reach; *at_point: the
     // position of the point used (-1: the history goes on as it is)
-    static int64_t reach(const std::vector<int32_t> & hist, const std::vector<int64_t> & positions,
-                         const std::vector<int32_t> & ids, int64_t * at_point) {
+    int64_t reach(const std::vector<int32_t> & hist, const std::vector<int64_t> & positions,
+                         const std::vector<int32_t> & ids, int64_t * at_point,
+                         const convo_marks & mk, bool pure_prefill) const {
         const int64_t n   = (int64_t) ids.size();
         const int64_t m   = std::min<int64_t>((int64_t) hist.size(), n);
         int64_t       lcp = 0;
@@ -320,12 +331,13 @@ struct convo::impl {
             ++lcp;
         }
         *at_point = -1;
-        if (lcp == (int64_t) hist.size() && lcp < n) {
+        if (lcp == (int64_t) hist.size() && lcp < n &&
+            (!o.prefill_grid || (pure_prefill && boundary(mk, lcp) == lcp))) {
             return lcp;
         }
         int64_t best = -1;
         for (int64_t p : positions) {
-            if (p <= lcp && p < n && p > best) {
+            if (p <= lcp && p < n && p > best && boundary(mk, p) == p) {
                 best = p;
             }
         }
@@ -476,6 +488,9 @@ struct convo::impl {
         snap_at.clear();
         plan_roots.clear();
         plan_prot.clear();
+        // A decoded suffix is not a batched prefill even if its length is aligned.
+        // Kept histories lack this provenance, so only use their prefill points.
+        const bool pure_prefill = written_n == 0;
         written_n = 0;
         get_seq();
         for (point & p : pts) {
@@ -484,7 +499,7 @@ struct convo::impl {
         const int64_t n = (int64_t) ids.size();
 
         int64_t at_live = -1;
-        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live);
+        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live, mk, pure_prefill);
 
         // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
         size_t  best   = SIZE_MAX;
@@ -492,7 +507,7 @@ struct convo::impl {
         if (io && !cold) {
             for (size_t i = 0; i < kept.size(); ++i) {
                 int64_t       at = -1;
-                const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at);
+                const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at, mk, false);
                 if (r > r_best || (r == r_best && best != SIZE_MAX && r > 0 && kept[i].used > kept[best].used)) {
                     best   = i;
                     r_best = r;
@@ -517,7 +532,7 @@ struct convo::impl {
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
-            r_live = reach(live, live_positions(), ids, &at_live);
+            r_live = reach(live, live_positions(), ids, &at_live, mk, false);
             kept_limit(SIZE_MAX);  // (the file's reading may have kept more)
         } else {
             int64_t root_at = 0;
@@ -532,7 +547,7 @@ struct convo::impl {
                 (pinned || ((int64_t) live.size() - r_live >= o.keep_min && o.keep_max > 0))) {
                 set_aside(r_live == 0);  // a copy, unless nothing of it is reused
                 pinned = false;          // (the copy holds the pin)
-                r_live = reach(live, live_positions(), ids, &at_live);
+                r_live = reach(live, live_positions(), ids, &at_live, mk, pure_prefill);
             }
         }
 
@@ -576,7 +591,9 @@ struct convo::impl {
         const int64_t                         n = (int64_t) ids.size();
         std::vector<std::pair<int64_t, bool>> cand;
         auto want = [&](int64_t p, bool root) {
-            if (p <= from || p > n - 1 || p <= 0) {
+            if (p > n) { return; }
+            p = boundary(mk, p);
+            if (p <= from || p <= 0 || (!o.prefill_grid && p == n)) {
                 return;
             }
             for (auto & c : cand) {
@@ -587,6 +604,9 @@ struct convo::impl {
             }
             cand.emplace_back(p, root);
         };
+        // Preserve the last complete prefill batch through decode. For an
+        // exact multiple also keep the preceding batch for an identical retry.
+        if (o.prefill_grid) { want(n, false); }
         want(n - 1, false);
         int64_t second = -1, last = -1, seen = 0;
         if (o.turn_id >= 0) {
@@ -601,8 +621,10 @@ struct convo::impl {
         }
         want(mk.shared > 0 ? mk.shared : second, true);
         want(last, false);
+        const int64_t retry = boundary(mk, n - 1);
+        const int64_t turn = boundary(mk, last);
         for (point & p : pts) {  // the points the next turn goes on from: given up after the others (written ones too)
-            p.prot = p.prot || p.pos == n - 1 || (last > 0 && p.pos == last);
+            p.prot = p.prot || p.pos == retry || p.pos == turn || (o.prefill_grid && p.pos == n);
         }
         for (int32_t m : mk.marks) {
             want(m, false);
@@ -631,7 +653,7 @@ struct convo::impl {
             if (c.second) {
                 plan_roots.push_back(c.first);
             }
-            if (c.first == n - 1 || c.first == last) {
+            if (c.first == retry || c.first == turn || (o.prefill_grid && c.first == n)) {
                 plan_prot.push_back(c.first);
             }
         }
@@ -664,7 +686,7 @@ struct convo::impl {
     void written(int32_t tok) {
         live.push_back(tok);
         ++written_n;
-        if (o.written_every > 0 && written_n % o.written_every == 0) {
+        if (!o.prefill_grid && o.written_every > 0 && written_n % o.written_every == 0) {
             take_here(false, false, 1);  // gives up only points that are neither root nor the prompt's len - 1 or
                                          // last turn: a long answer keeps where the next turn goes on from
         }

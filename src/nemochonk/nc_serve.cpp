@@ -599,6 +599,13 @@ struct prompt_plan {
     // The position the first token of the answer takes (-1: linear, one past the sequence's last position).
     int32_t next_pos = -1;
     bool has_pictures() const { return !held.empty(); }
+
+    void mark_pieces(convo_marks & marks) const {
+        marks.piece_starts.clear();
+        for (const piece & p : pieces) {
+            if (p.at > 0) { marks.piece_starts.push_back(p.at); }
+        }
+    }
 };
 
 // A picture's bytes, as the key of the rows the tower made of it (a conversation sends its pictures with every turn).
@@ -1460,10 +1467,11 @@ struct serve_session::impl {
 
     static convo_options convo_options_of(const serve_options & o, bool keep_file) {
         convo_options c;
+        c.prefill_grid = o.align_prefill ? o.prefill_chunk : 0;
         c.points_max    = o.snapshots_max;
         c.points_bytes  = o.snapshot_bytes;
         c.every         = o.snapshot_every;
-        c.written_every = o.snapshot_written;
+        c.written_every = o.align_prefill ? 0 : o.snapshot_written;
         c.turn_id       = o.turn_id;
         c.keep_max      = o.keep_max;
         c.keep_bytes    = o.keep_bytes;
@@ -1925,6 +1933,7 @@ struct serve_session::impl {
                 // (a prompt whose pictures are not the ones its state was read with cannot go on from that state)
                 const bool pictures_differ = (plan.has_pictures() || !last_picture_sig.empty()) &&
                                              plan.signature != last_picture_sig;
+                if (opt.align_prefill) { plan.mark_pieces(r.marks); }
                 reused            = cv.prepare(r.ids, r.marks, ao.snap_at,
                                                opt.no_reuse || r.cold || pictures_differ);
                 const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
@@ -2340,6 +2349,7 @@ struct serve_session::impl {
             s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
             // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
             const bool other = (s.plan.has_pictures() || !s.picture_sig.empty()) && s.plan.signature != s.picture_sig;
+            if (opt.align_prefill) { s.plan.mark_pieces(s.r.marks); }
             s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
             s.prepared = true;
             s.picture_sig = s.plan.signature;

@@ -38,6 +38,8 @@
 namespace nc {
 
 struct convo_options {
+    // When nonzero, a continuation must have the same batch partition as a cold prefill.
+    int64_t  prefill_grid = 0;
     int      points_max    = 8;           // restore points of the live conversation (0: none)
     uint64_t points_bytes  = UINT64_MAX;  // what they may hold together (0: none)
     int64_t  every         = 4096;        // a point every n prompt inputs (0: none)
@@ -53,6 +55,8 @@ struct convo_options {
 
 // The server's restore positions for one prompt (7.4); -1: none.
 struct convo_marks {
+    // Each image/text piece starts its own series of prefill batches.
+    std::vector<int64_t> piece_starts;
     std::vector<int32_t> marks;
     int64_t              tail   = -1;  // the server's tail position (a position of the prompt, 7.4)
     int64_t              shared = -1;  // the end of what conversations share (the root)
