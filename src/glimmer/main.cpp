@@ -1,6 +1,7 @@
 #include "model.hpp"
 #include <algorithm>
 #include <charconv>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -164,6 +165,89 @@ struct Completion {
         reply("DONE", rid, produced, prompt, pp_ms, tg_ms, reason, kept, offered, reused, 0, 0);
     }
 };
+// Only ready decoders rendezvous here. No barrier with prefill, a cancelled
+// request or an idle slot. Disjoint groups may pipeline across GPUs.
+class DecodeQueue {
+    struct Work {
+        Decode *step;
+        bool done = false;
+        exception_ptr error;
+    };
+    mutex lock;
+    condition_variable cv;
+    deque<Work *> waiting;
+    int running = 0;
+    size_t active = 0;
+    array<uint64_t, 9> histogram{};
+
+  public:
+    struct Participant {
+        DecodeQueue *queue;
+        explicit Participant(DecodeQueue *q) : queue(q) {
+            if (queue) {
+                lock_guard guard(queue->lock);
+                ++queue->active;
+            }
+        }
+        Participant(const Participant &) = delete;
+        Participant &operator=(const Participant &) = delete;
+        ~Participant() {
+            if (queue) {
+                lock_guard guard(queue->lock);
+                --queue->active;
+                queue->cv.notify_all();
+            }
+        }
+    };
+    void submit(Decode &step, const Options &opt) {
+        Work work{&step, false, {}};
+        unique_lock guard(lock);
+        const size_t limit = opt.batch_decode;
+        waiting.push_back(&work);
+        cv.notify_all();
+        cv.wait(guard, [&] {
+            return work.done || (!waiting.empty() && waiting.front() == &work &&
+                                 running < (opt.parallel + opt.batch_decode - 1) / opt.batch_decode);
+        });
+        if (!work.done) {
+            // Start the coalescing window when a group can run. Starting it on arrival
+            // can permanently separate latecomers from the previous group.
+            cv.wait_for(guard, chrono::milliseconds(4), [&] { return waiting.size() >= min(limit, active); });
+            const auto n = min(limit, waiting.size());
+            array<Work *, 8> members;
+            array<Decode *, 8> steps;
+            for (size_t i = 0; i < n; ++i) {
+                members[i] = waiting.front();
+                steps[i] = members[i]->step;
+                waiting.pop_front();
+            }
+            ++running;
+            ++histogram[n];
+            guard.unlock();
+            cv.notify_all();
+            exception_ptr error;
+            try {
+                Engine::decode(span(steps).first(n));
+            } catch (...) {
+                error = current_exception();
+            }
+            guard.lock();
+            --running;
+            for (size_t i = 0; i < n; ++i) {
+                members[i]->error = error;
+                members[i]->done = true;
+            }
+            cv.notify_all();
+        }
+        if (work.error)
+            rethrow_exception(work.error);
+    }
+    ~DecodeQueue() {
+        for (size_t n = 1; n < histogram.size(); ++n)
+            if (histogram[n])
+                cerr << "Glimmer decode: batch=" << n << " rounds=" << histogram[n] << "\n";
+    }
+};
 struct Session {
     Engine &engine;
     const Options &opt;
@@ -192,7 +276,7 @@ struct Session {
             reuse = 0;
         return reuse;
     }
-    Completion generate(Request r, atomic<bool> &cancel, int64_t rid = -1) {
+    Completion generate(Request r, atomic<bool> &cancel, int64_t rid = -1, DecodeQueue *queue = nullptr) {
         int n = r.ids.size();
         if (n >= opt.ctx)
             throw runtime_error("prompt exceeds context");
@@ -260,24 +344,25 @@ struct Session {
             return why == "length" && produced < max_new && !cancel;
         };
         int token = cancel ? 0 : r.sample(x);
+        DecodeQueue::Participant participant(opt.batch_decode > 1 ? queue : nullptr);
+        vector<float> pending;
         while (!cancel && emit(token)) {
             int start = history.size();
-            int count = min(opt.nmax, max_new - produced);
-            if (opt.draft.empty()) {
-                x = engine.run(span(&token, 1), start);
-                history.push_back(token);
-                token = r.sample(x);
-                continue;
-            }
+            int count = opt.draft.empty() ? 0 : min(opt.nmax, max_new - produced);
             // Even a low-confidence draft writes its entire noise block.
             high_water = max(high_water, start + count + 1);
-            auto guesses = engine.predict(token, start, count);
+            Decode step{&engine, start, count, {token}, {}, move(pending)};
+            pending.clear();
+            if (queue && opt.batch_decode > 1)
+                queue->submit(step, opt);
+            else {
+                auto ptr = &step;
+                Engine::decode(span(&ptr, 1));
+            }
             if (cancel)
                 break;
-            offered += guesses.size();
-            Tokens block{token};
-            block.insert(block.end(), guesses.begin(), guesses.end());
-            auto batch = engine.run(block, start, true, true);
+            auto &block = step.block;
+            offered += block.size() - 1;
             int confirmed = 1;
             // Each token is sampled exactly once from the target distribution.
             // A mismatch becomes the next anchor, without consuming another draw.
@@ -287,7 +372,7 @@ struct Session {
                     done = true;
                     break;
                 }
-                token = r.sample(span(batch).subspan(i * V, V));
+                token = r.sample(span(step.logits).subspan(i * V, V));
                 if (i + 1 == int(block.size()) || token != block[i + 1])
                     break;
                 ++kept;
@@ -297,10 +382,20 @@ struct Session {
                 }
                 ++confirmed;
             }
-            engine.commit(start, confirmed);
+            if (step.features.empty())
+                engine.commit(start, confirmed);
+            else {
+                // Commit confirmed taps together at the next draft pass.
+                step.features.resize(size_t(confirmed) * 5 * E);
+                pending = move(step.features);
+            }
             history.insert(history.end(), block.begin(), block.begin() + confirmed);
             if (done)
                 break;
+        }
+        if (!pending.empty()) {
+            int n = pending.size() / (5 * E);
+            engine.commit(int(history.size()) - n, n, pending);
         }
         high_water = max(high_water, int(history.size()));
         if (!r.media.empty())
@@ -308,8 +403,7 @@ struct Session {
         return {produced, n, pp, elapsed(t), cancel ? "cancel" : why, kept, offered, reuse};
     }
 };
-// The stdin reader assigns work to idle contexts. Workers only share immutable
-// device weights and this short admission lock, never an inference lock.
+// The stdin reader assigns work to idle contexts independently of decoding.
 struct Job {
     Request request;
     int64_t rid;
@@ -323,6 +417,7 @@ struct Slot {
     Slot(Engine &engine, const Options &opt) : session{engine, opt} {}
 };
 struct Pool {
+    DecodeQueue decode_queue;
     mutex lock;
     condition_variable cv;
     vector<Slot> slots;
@@ -365,7 +460,7 @@ struct Pool {
             auto job = slot.job;
             guard.unlock();
             try {
-                auto done = slot.session.generate(move(job->request), job->cancel, job->rid);
+                auto done = slot.session.generate(move(job->request), job->cancel, job->rid, &decode_queue);
                 // Admission after DONE must see this slot's updated prefix.
                 guard.lock();
                 done.send(job->rid);
@@ -452,8 +547,8 @@ struct Pool {
             cout << "INFO engine_kind=glimmer kv=f16 dflash=" << (!opt.draft.empty())
                  << " spec=" << (opt.draft.empty() ? 0 : opt.nmax)
                  << (opt.vision.empty() ? "" : " vision=glimmer")
-                 << " layers=52 swa=2048 slot=1 parallel=" << slots.size() << "\nREADY " << opt.ctx
-                 << " stop";
+                 << " layers=52 swa=2048 slot=1 parallel=" << slots.size()
+                 << " batch_decode=" << opt.batch_decode << "\nREADY " << opt.ctx << " stop";
             if (multi)
                 cout << " multi=" << slots.size();
             cout << endl;
@@ -482,7 +577,8 @@ int main(int argc, char **argv) {
             if (k == "--help") {
                 cout << "maya-glimmer --model FILE --check|--info|--plan|--serve|--ids CSV [--max-new N] "
                         "[--gpus 0,1] [--layer-split "
-                        "auto|COUNTS] [--max-context N] [--parallel 1..8] [--chunk N] [--kv f16] "
+                        "auto|COUNTS] [--max-context N] [--parallel 1..8] [--batch-decode 1..8] [--chunk N] "
+                        "[--kv f16] "
                         "[--reserve-mib N] "
                         "[--swa-full] [--dflash FILE --spec-draft-n-max 4 --spec-draft-p-min 0] [--mmproj "
                         "FILE] [--dump-logits FILE] [--dump-vision FILE]\n";
@@ -512,6 +608,11 @@ int main(int argc, char **argv) {
                 if (count < 1 || count > 8)
                     throw runtime_error("expected --parallel 1..8");
                 opt.parallel = int(count);
+            } else if (k == "--batch-decode") {
+                auto count = number(value(), "decode batch size");
+                if (count < 1 || count > 8)
+                    throw runtime_error("expected --batch-decode 1..8");
+                opt.batch_decode = int(count);
             } else if (k == "--max-context")
                 opt.ctx = stoi(value());
             else if (k == "--reserve-mib")

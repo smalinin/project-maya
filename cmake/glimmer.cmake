@@ -22,3 +22,7 @@ add_subdirectory(third_party/ggml-glimmer EXCLUDE_FROM_ALL)
 add_executable(maya-glimmer src/glimmer/main.cpp src/glimmer/model.cpp)
 target_include_directories(maya-glimmer PRIVATE include)
 target_link_libraries(maya-glimmer PRIVATE ggml-cuda ggml-base Threads::Threads)
+
+add_executable(glimmer-batch-test EXCLUDE_FROM_ALL tests/glimmer/batch.cpp src/glimmer/model.cpp)
+target_include_directories(glimmer-batch-test PRIVATE include src/glimmer)
+target_link_libraries(glimmer-batch-test PRIVATE ggml-cuda ggml-base Threads::Threads)

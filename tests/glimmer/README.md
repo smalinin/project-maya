@@ -96,6 +96,37 @@ error and completion line with the request ID. `STOP <rid>` cancels only that
 request. `STOP` cancels all current requests. Binary debug dumps require one
 slot.
 
+### Optional batched decoding
+
+Set `--batch-decode N` in the engine arguments of a Glimmer JSON profile.
+The default is 1 (independent streams). Use a value from 1 through
+`--parallel`. To allow six requests to decode in groups of up to two, include
+the following entries once in the profile's `args` array.
+
+~~~json
+["--parallel", "6", "--batch-decode", "2"]
+~~~
+
+Requests share matrix operations for the DFlash-2 proposals, the target
+verification and the draft KV update of confirmed tokens. Without a drafter,
+the target can batch single-token steps. Prefills run independently. Each
+slot keeps its own attention masks, positions, rolling cache, convolution
+boundaries and sampler. An idle slot never holds up generation. The scheduler
+allows up to 4 ms to collect ready requests once a group can run. Smaller
+groups can overlap on different GPUs. Bigger batches can reduce throughput
+if they leave fewer groups to fill the pipeline. Quantized matrix kernels
+can change with batch shape, so a fixed seed does not guarantee identical
+output when concurrency changes.
+
+For a CUDA check of packed logits, private caches and DFlash proposals, use
+a Q8_0 target and a Q4_K_M DFlash-2 model on GPU 0. The test changes one
+prompt while holding the other constant and verifies both directions.
+
+~~~sh
+cmake --build "$T/build" --target glimmer-batch-test --parallel 2
+"$T/build/glimmer-batch-test" "$M" "$D" "$T/vector.ids"
+~~~
+
 To test concurrent generation, cache isolation and cancellation, use the
 `.ids` file from the reference test below. Optional flags are forwarded to
 the engine.

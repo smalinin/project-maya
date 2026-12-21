@@ -13,7 +13,7 @@ struct Options {
     bool full = false;
     // Leave room to roll back a partial prefill chunk and one verification block.
     int ring() const { return (W + chunk + 16 + 255) / 256 * 256; }
-    int nmax = 4, parallel = 1;
+    int nmax = 4, parallel = 1, batch_decode = 1;
     float pmin = 0;
 };
 struct Part {
@@ -36,7 +36,19 @@ struct Model {
 struct Stage;
 struct Draft;
 struct Vision;
+class Engine;
+// One speculative round. Only the request thread samples and confirms tokens.
+struct Decode {
+    Engine *engine;
+    int start, count;
+    Tokens block; // anchor, then zero or more proposals
+    std::vector<float> logits;
+    // In: confirmed taps from the previous batch. Out: unfiltered taps from
+    // this batch, or empty when the local graph can be read by commit().
+    std::vector<float> features;
+};
 class Engine {
+    friend struct Draft;
     std::vector<std::unique_ptr<Stage>> stages;
     std::unique_ptr<Draft> draft;
     std::unique_ptr<Vision> vision;
@@ -50,8 +62,11 @@ class Engine {
     std::vector<float> run(std::span<const int32_t> ids, int pos, bool logits = true, bool verify = false,
                            std::span<const float> media = {});
     std::vector<float> encode(int width, int height, int frames, std::span<const uint8_t> rgb);
-    Tokens predict(int anchor, int start, int count);
-    void commit(int pos, int n);
+    static void decode(std::span<Decode *> group);
+    void commit(int pos, int n, std::span<const float> features = {});
+
+  private:
+    std::vector<float> capture(int n);
 };
 Tokens parse_numbers(const std::string &value);
 } // namespace glimmer

@@ -63,6 +63,7 @@ Model::Model(Options o) : opt(move(o)), file(opt.path) {
               opt.chunk <= 2048 && opt.reserve >= 0,
           "invalid context, chunk (1..2048) or VRAM reserve");
     check(opt.parallel >= 1 && opt.parallel <= 8, "expected --parallel 1..8");
+    check(opt.batch_decode >= 1 && opt.batch_decode <= opt.parallel, "--batch-decode must be in 1..parallel");
     if (!opt.draft.empty()) {
         check(opt.nmax >= 1 && opt.nmax <= 15 && opt.pmin >= 0 && opt.pmin <= 1 && opt.chunk > opt.nmax,
               "DFlash expects n-max 1..15 below chunk, p-min 0..1");
@@ -200,6 +201,26 @@ vector<Part> Model::plan() const {
     return parts;
 }
 
+// Shared projections, private KV. A column range never spans two requests.
+static Tensor columns(ggml_context *c, Tensor x, int dim, int offset, int len) {
+    auto flat = ggml_reshape_2d(c, x, dim, ggml_nelements(x) / dim);
+    if (flat->ne[1] == len)
+        return flat;
+    return ggml_view_2d(c, flat, dim, len, flat->nb[1], offset * flat->nb[1]);
+}
+static Tensor attention(ggml_context *c, Tensor q, Tensor k, Tensor v, Tensor mask, int heads, int offset) {
+    const int width = mask->ne[0], len = mask->ne[1];
+    if (len != q->ne[2])
+        q = ggml_view_3d(c, q, D, H, len, q->nb[1], q->nb[2], offset * q->nb[2]);
+    auto view = [&](Tensor t) {
+        auto x = ggml_view_3d(c, t, D, heads, width, D * sizeof(uint16_t), D * heads * sizeof(uint16_t), 0);
+        return ggml_permute(c, x, 0, 2, 1, 3);
+    };
+    auto a =
+        ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), view(k), view(v), mask, 1.f / sqrtf(D), 0, 0);
+    ggml_prec_set_acc(a, GGML_PREC_F32);
+    return ggml_reshape_2d(c, a, D * H, len);
+}
 struct Stage {
     const Model &m;
     Part part;
@@ -207,12 +228,22 @@ struct Stage {
     Context tensors = context(2 * MiB);
     Buffer weights{nullptr, ggml_backend_buffer_free}, cache{nullptr, ggml_backend_buffer_free};
     map<string, Tensor> w;
-    Tensor keys[N]{}, values[N]{}, scratch[2]{}, scatter = nullptr;
+    Tensor keys[N]{}, values[N]{}, scratch[2]{};
     unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> alloc{nullptr, ggml_gallocr_free};
     Context graph_ctx{nullptr, ggml_free};
     ggml_cgraph *graph = nullptr;
-    Tensor input = nullptr, pos = nullptr, mask[2]{}, rows[2]{}, result = nullptr;
-    int batch = 0, width[2]{};
+    Tensor input = nullptr, pos = nullptr, result = nullptr;
+    struct Lane {
+        Stage *state;
+        int start, len;
+        Tensor rows[2]{}, mask[2]{}, scatter = nullptr;
+        int width() const { return padded(start + len); }
+        bool matches(const Lane &other) const {
+            return state == other.state && len == other.len && width() == other.width();
+        }
+    };
+    vector<Lane> lanes;
+    int batch = 0;
     bool want_logits = false, verify_all = false, embed_input = false;
     Tensor tap[5]{};
     Stage(const Model &model, Part p, const Stage *owner)
@@ -257,32 +288,36 @@ struct Stage {
         ggml_backend_buffer_clear(cache.get(), 0);
     }
 
-    void build(int n, int end, bool output, bool verify, bool visual) {
-        int gw = padded(end), lw = gw;
-        if (batch == n && width[0] == gw && width[1] == lw && output == want_logits && verify == verify_all &&
-            visual == embed_input)
+    void build(int n, span<const Lane> layout, bool output, bool verify, bool visual) {
+        if (batch == n && output == want_logits && verify == verify_all && visual == embed_input &&
+            equal(lanes.begin(), lanes.end(), layout.begin(), layout.end(),
+                  [](auto &a, auto &b) { return a.matches(b); })) {
+            for (size_t i = 0; i < lanes.size(); ++i)
+                lanes[i].start = layout[i].start;
             return;
+        }
+        lanes.assign(layout.begin(), layout.end());
         batch = 0;
         verify_all = verify;
         embed_input = visual;
-        width[0] = gw;
-        width[1] = lw;
-        graph_ctx = context(12 * MiB);
+        graph_ctx = context((lanes.size() > 1 ? 24 : 12) * MiB);
         auto c = graph_ctx.get();
-        graph = ggml_new_graph_custom(c, 8192, false);
+        graph = ggml_new_graph_custom(c, lanes.size() > 1 ? 16384 : 8192, false);
         auto in = [&](ggml_type type, int a, int b = 1) {
             auto t = ggml_new_tensor_2d(c, type, a, b);
             ggml_set_input(t);
             return t;
         };
         pos = in(GGML_TYPE_I32, n);
-        scatter = scratch[0] && gw > m.slots(true) ? in(GGML_TYPE_I64, m.slots(true)) : nullptr;
-        rows[0] = rows[1] = mask[0] = mask[1] = nullptr;
-        for (int i = part.first; i < part.end; ++i) {
-            int k = m.local[i];
-            if (!rows[k]) {
-                rows[k] = in(GGML_TYPE_I64, n);
-                mask[k] = in(GGML_TYPE_F16, width[k], n);
+        for (auto &lane : lanes) {
+            if (lane.state->scratch[0] && lane.width() > m.slots(true))
+                lane.scatter = in(GGML_TYPE_I64, m.slots(true));
+            for (int i = part.first; i < part.end; ++i) {
+                int k = m.local[i];
+                if (!lane.rows[k]) {
+                    lane.rows[k] = in(GGML_TYPE_I64, lane.len);
+                    lane.mask[k] = in(GGML_TYPE_F16, lane.width(), lane.len);
+                }
             }
         }
         auto norm = [&](Tensor x, const string &name, float eps) {
@@ -316,25 +351,27 @@ struct Stage {
             auto q = qk("attn_q", H);
             auto k = qk("attn_k", KV);
             auto v = mm("attn_v", a);
-            auto store = [&](Tensor dest, Tensor src) {
-                auto updated = ggml_set_rows(c, dest, ggml_reshape_2d(c, src, D * KV, n), rows[sw]);
-                ggml_build_forward_expand(graph, updated);
-                if (sw && scatter) {
-                    updated = ggml_set_rows(c, scratch[dest == values[i]], updated, scatter);
+            Tensor attended = nullptr;
+            int offset = 0;
+            for (auto &lane : lanes) {
+                auto store = [&](Tensor dest, Tensor src, int which) {
+                    auto block = columns(c, src, D * KV, offset, lane.len);
+                    auto updated = ggml_set_rows(c, dest, block, lane.rows[sw]);
                     ggml_build_forward_expand(graph, updated);
-                }
-                auto view = ggml_view_3d(c, updated, D, KV, width[sw], D * sizeof(uint16_t),
-                                         D * KV * sizeof(uint16_t), 0);
-                return ggml_permute(c, view, 0, 2, 1, 3);
-            };
-            auto ck = store(keys[i], k);
-            auto cv = store(values[i], v);
-            auto attn = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), ck, cv, mask[sw],
-                                            1.f / sqrtf(D), 0, 0);
-            ggml_prec_set_acc(attn, GGML_PREC_F32);
-            if (sw && scatter)
-                ggml_build_forward_expand(graph, attn);
-            auto attended = ggml_reshape_2d(c, attn, D * H, n);
+                    if (sw && lane.scatter) {
+                        updated = ggml_set_rows(c, lane.state->scratch[which], updated, lane.scatter);
+                        ggml_build_forward_expand(graph, updated);
+                    }
+                    return updated;
+                };
+                auto ck = store(lane.state->keys[i], k, 0);
+                auto cv = store(lane.state->values[i], v, 1);
+                auto part_out = attention(c, q, ck, cv, lane.mask[sw], KV, offset);
+                if (sw && lane.scatter)
+                    ggml_build_forward_expand(graph, part_out);
+                attended = attended ? ggml_concat(c, attended, part_out, 1) : part_out;
+                offset += lane.len;
+            }
             // At the last layer only the final token needs a gate, output projection and MLP.
             if (i == N - 1 && n > 1 && !verify) {
                 auto last = [&](Tensor t) {
@@ -369,10 +406,10 @@ struct Stage {
         want_logits = output;
         batch = n;
     }
-    void compute(span<const int32_t> ids, int start, Tensor previous, bool output, bool verify,
+    void compute(span<const int32_t> ids, span<const Lane> layout, Tensor previous, bool output, bool verify,
                  span<const float> media) {
-        int n = ids.size(), end = start + n;
-        build(n, end, output, verify, !previous && !media.empty());
+        int n = ids.size();
+        build(n, layout, output, verify, !previous && !media.empty());
         if (previous)
             ggml_backend_tensor_copy(previous, input);
         else if (!media.empty())
@@ -380,9 +417,19 @@ struct Stage {
         else
             ggml_backend_tensor_set(input, ids.data(), 0, ids.size_bytes());
         Tokens positions(n);
-        iota(positions.begin(), positions.end(), start);
-        if (rows[1])
+        int off = 0;
+        for (auto &lane : lanes) {
+            iota(positions.begin() + off, positions.begin() + off + lane.len, lane.start);
+            off += lane.len;
+            set_mask(lane);
+        }
+        if (lanes.front().rows[1])
             ggml_backend_tensor_set(pos, positions.data(), 0, n * sizeof(int));
+        check(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS, "CUDA graph failed");
+    }
+    void set_mask(const Lane &lane) {
+        const auto &[state, start, n, rows, mask, scatter] = lane;
+        const int end = start + n;
         if (scatter) {
             int cap = m.slots(true);
             vector<int64_t> at(cap);
@@ -392,7 +439,7 @@ struct Stage {
         }
         for (int k = 0; k < 2; ++k)
             if (rows[k]) {
-                const int size = width[k];
+                const int size = lane.width();
                 vector<int64_t> index(n);
                 vector<uint16_t> bias(size_t(n) * size, 0xfc00); // -infinity in fp16
                 for (int j = 0; j < n; ++j) {
@@ -405,7 +452,6 @@ struct Stage {
                 ggml_backend_tensor_set(rows[k], index.data(), 0, n * sizeof(int64_t));
                 ggml_backend_tensor_set(mask[k], bias.data(), 0, bias.size() * sizeof(uint16_t));
             }
-        check(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS, "CUDA graph failed");
     }
 };
 
@@ -449,7 +495,8 @@ vector<float> Engine::run(span<const int32_t> ids, int start, bool logits, bool 
         check(id >= 0 && id < V, "token out of range");
     Tensor prev = nullptr;
     for (auto &s : stages) {
-        s->compute(ids, start, prev, logits && s->part.end == N, verify, media);
+        Stage::Lane lane{s.get(), start, int(ids.size())};
+        s->compute(ids, span(&lane, 1), prev, logits && s->part.end == N, verify, media);
         prev = s->result;
     }
     if (!verify)
@@ -465,12 +512,67 @@ vector<float> Engine::encode(int width, int height, int frames, span<const uint8
     check(bool(vision), "Glimmer vision requires --mmproj");
     return vision->encode(width, height, frames, rgb);
 }
-Tokens Engine::predict(int anchor, int start, int count) {
-    return draft->predict(anchor, start, count, stages.front()->m.opt.pmin);
-}
-void Engine::commit(int pos, int n) {
-    if (!draft || !n)
+void Engine::decode(span<Decode *> group) {
+    check(!group.empty(), "empty decode group");
+    // Keep layouts stable when workers wake up in a different order.
+    sort(group.begin(), group.end(), [](auto a, auto b) { return less<Engine *>{}(a->engine, b->engine); });
+    Engine &leader = *group.front()->engine;
+    const auto &opt = leader.stages.front()->m.opt;
+    for (auto step : group)
+        check(step->start >= 0 &&
+                  (leader.draft ? step->count >= 1 && step->count <= opt.nmax : step->count == 0) &&
+                  step->start + step->count + 1 <= opt.ctx && step->block.size() == 1 &&
+                  step->block.front() >= 0 && step->block.front() < V,
+              "bad decode block");
+    if (leader.draft) {
+        vector<Draft::Injection> pending;
+        for (auto step : group) {
+            if (!step->features.empty()) {
+                int n = step->features.size() / (Draft::F * E);
+                check(n > 0 && n <= step->start, "bad draft prefix length");
+                pending.push_back({step->engine->draft.get(), step->features, step->start - n, n});
+            }
+        }
+        if (!pending.empty()) {
+            leader.draft->inject(pending);
+            for (auto step : group)
+                step->features.clear();
+        }
+        leader.draft->predict(group, opt.pmin);
+    }
+    if (group.size() == 1) {
+        auto &step = *group.front();
+        step.logits = leader.run(step.block, step.start, true, bool(leader.draft));
         return;
+    }
+    Tokens ids;
+    for (auto step : group)
+        ids.insert(ids.end(), step->block.begin(), step->block.end());
+    Tensor prev = nullptr;
+    vector<Stage::Lane> layout;
+    for (size_t i = 0; i < leader.stages.size(); ++i) {
+        auto &s = leader.stages[i];
+        layout.clear();
+        for (auto step : group)
+            layout.push_back({step->engine->stages[i].get(), step->start, int(step->block.size())});
+        s->compute(ids, layout, prev, s->part.end == N, true, {});
+        prev = s->result;
+    }
+    // Workers resume independently. Save taps before the leader reuses its graph.
+    auto features = leader.draft ? leader.capture(ids.size()) : vector<float>{};
+    size_t off = 0;
+    for (auto step : group) {
+        const size_t n = step->block.size();
+        step->logits.resize(n * V);
+        ggml_backend_tensor_get(prev, step->logits.data(), off * V * sizeof(float), n * V * sizeof(float));
+        check(all_of(step->logits.begin(), step->logits.end(), [](float v) { return isfinite(v); }),
+              "nonfinite logits");
+        if (leader.draft)
+            step->features.assign(features.begin() + off * 5 * E, features.begin() + (off + n) * 5 * E);
+        off += n;
+    }
+}
+vector<float> Engine::capture(int n) {
     vector<float> features(size_t(n) * 5 * E), tmp(size_t(n) * E);
     for (auto &s : stages)
         for (int j = 0; j < 5; ++j)
@@ -479,6 +581,17 @@ void Engine::commit(int pos, int n) {
                 for (int i = 0; i < n; ++i)
                     copy_n(tmp.data() + i * E, E, features.data() + (5 * i + j) * E);
             }
-    draft->inject(features, pos, n);
+    return features;
+}
+void Engine::commit(int pos, int n, span<const float> features) {
+    if (!draft || !n)
+        return;
+    vector<float> local;
+    if (features.empty()) {
+        local = capture(n);
+        features = local;
+    }
+    Draft::Injection lane{draft.get(), features, pos, n};
+    draft->inject(span(&lane, 1));
 }
 } // namespace glimmer
