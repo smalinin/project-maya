@@ -71,6 +71,7 @@ class Flash(unittest.TestCase):
         self.assertNotIn("drafter", bare)
         self.assertNotIn("vision", bare)
         with patch.object(maya, "ROOT", self.root), patch.object(maya, "BUILD", self.root / "build"):
+            self.a.parallel, self.a.batch_decode = 6, 3
             for item in (chosen, bare):
                 path = maya.write_config_nemochonk(self.a, {"backend": "cuda", "gpus": [{"index": 0}]}, {},
                         item["model"], home / "tokenizer", 131072, "f16", "auto" if item is chosen else "off",
@@ -78,6 +79,10 @@ class Flash(unittest.TestCase):
                 cfg = maya.read_json(path)
                 self.assertEqual(Path(cfg["exe"]).stem, maya.NC_FLASH_TARGET)
                 self.assertEqual(maya.setup_family(cfg), maya.NC_FLASH)
+                self.assertTrue(maya.parallel_ok(self.a, maya.NC_FLASH, cfg))
+                self.assertEqual(models.flag(cfg["args"], "--parallel"), "6")
+                self.assertEqual(models.flag(cfg["args"], "--batch-decode"), "3")
+                self.a.parallel = self.a.batch_decode = None  # keep both on reconfiguration
                 self.assertEqual("--mtp" in cfg["args"], item is chosen)
                 self.assertIn("Flash", maya.Q.config_label(cfg))
                 if item is bare:

@@ -84,6 +84,7 @@ const char * const USAGE =
     "  --prefill-chunk N        prompt tokens per step (default 4096)\n"
     "  --prefill auto|N         the same (auto: 4096)\n"
     "  --parallel N             conversations at once (default 1)\n"
+    "  --batch-decode N         conversations per CUDA decode group (1..8, default 1)\n"
     "  --prompt-cache N         restore points kept (default 8)\n"
     "  --drafting MODE          speculative drafting: auto (default), on, off, mtp, lookup, mtp+lookup\n"
     "  --spec-min-p P           MTP draft confidence floor (default 0.5)\n"
@@ -123,7 +124,7 @@ struct args {
     int64_t     prefill_chunk = 4096;
     bool        prefill_chunk_given = false;
     int         cpu_threads = 0;
-    int         parallel = 1;
+    int         parallel = 1, batch_decode = 1;
     int         prompt_cache = -1;
     std::vector<int> gpus;
     bool        discrete_only = false;
@@ -289,6 +290,9 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--parallel") {
             if (!value(v) || !to_int(v, 1, 1024, n)) { return "--parallel needs a number from 1 up"; }
             a.parallel = (int) n;
+        } else if (f == "--batch-decode") {
+            if (!value(v) || !to_int(v, 1, 8, n)) { return "--batch-decode needs a number 1..8"; }
+            a.batch_decode = (int) n;
         } else if (f == "--prompt-cache") {
             if (!value(v) || !to_int(v, 0, 64, n)) { return "--prompt-cache needs a number 0..64"; }
             a.prompt_cache = (int) n;
@@ -754,11 +758,11 @@ int run(int argc, char ** argv) {
         return fail("the prompt is longer than the context", 2);
     }
 
-    const bool par_no_draft = a.parallel > 1;
-    const bool want_mtp = !par_no_draft && a.serve &&
+    if (a.batch_decode > a.parallel) { return fail("--batch-decode must not exceed --parallel", 2); }
+    const bool want_mtp = a.serve &&
                           (a.drafting == "mtp" || a.drafting == "mtp+lookup" ||
                            ((a.drafting == "auto" || a.drafting == "on") && m->has_mtp()));
-    const bool want_lookup = !par_no_draft && a.serve &&
+    const bool want_lookup = a.serve &&
                              (a.drafting == "lookup" || a.drafting == "mtp+lookup" || a.drafting == "on" ||
                               a.drafting == "auto");
 
@@ -798,6 +802,7 @@ int run(int argc, char ** argv) {
             nc::cuda_backend_options c;
             c.devices = a.gpus;
             c.fast_load = nc::flash_build;
+            c.pack_sequences = a.batch_decode > 1;
             c.layer_counts = a.layer_split;
             c.n_ctx = ctx;
             c.n_seq_max = std::max(1, a.parallel);
@@ -1109,6 +1114,10 @@ int run(int argc, char ** argv) {
 
     nc::serve_options so;
     so.arch = hp.arch;
+    so.batch_decode = be->packs_sequences() ? a.batch_decode : 1;
+    if (a.batch_decode > so.batch_decode) {
+        say(NC_PROGRAM ": packed decoding needs the CUDA layer split; using independent sequence steps");
+    }
     so.kv = a.kv;
     so.mtp = bi.mtp;
     so.draft.mtp = bi.mtp;

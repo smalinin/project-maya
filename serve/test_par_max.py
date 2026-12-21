@@ -27,6 +27,13 @@ class ParMax(unittest.TestCase):
     def test_caps_from_the_config(self):
         self.assertEqual(self.args({"MAYA_PAR_MAX": "2"}), ["--pack", "/p", "--parallel", "2"])
 
+    def test_nemochonk_group_fits_capped_parallelism(self):
+        for exe in ("maya-nemochonk", "maya-nemochonk-flash"):
+            cfg = {"exe": exe, "args": ["--parallel", "6", "--batch-decode", "4", "--drafting", "mtp"],
+                   "env": {"MAYA_PAR_MAX": "2"}}
+            self.assertEqual(engine_args(cfg), ["--parallel", "2", "--batch-decode", "2", "--drafting", "mtp"])
+            self.assertEqual(cfg["args"][3], "4")
+
     def test_caps_from_the_environment(self):
         self.assertEqual(self.args(os_env={"MAYA_PAR_MAX": "1"}), ["--pack", "/p", "--parallel", "1"])
 

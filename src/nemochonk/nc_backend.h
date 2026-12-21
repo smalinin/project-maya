@@ -200,9 +200,24 @@ struct step_input {
                                                // each entry is its own conversation, so a batch may mix the settings
 };
 
+// One contiguous range of rows belonging to one conversation. All logits are
+// returned, including those for speculative tokens the sampler may reject.
+struct decode_lane {
+    int32_t seq;
+    const int32_t * tokens;
+    int count;
+    std::vector<float> * rows;
+    bool verify, ablate;
+};
+
 class backend {
   public:
     virtual ~backend() = default;
+
+    // False means no state was changed. Finish all verification windows
+    // before submitting another group: their rollback storage is shared.
+    virtual bool packed_decode(const std::vector<decode_lane> &, bool /*draft*/, bool /*first*/) { return false; }
+    virtual bool packs_sequences() const { return false; }
 
     virtual const backend_info & info() const = 0;
     virtual backend_memory       memory() const = 0;

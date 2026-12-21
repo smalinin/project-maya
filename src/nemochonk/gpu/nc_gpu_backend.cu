@@ -20021,7 +20021,10 @@ class cuda_backend final : public backend {
         //  4 tokens from a first prompt after 264 s.  A layer split is the way there; MAYA_NC_TP=1 still asks for it)
         const int tp_env = env_flag("MAYA_NC_TP") == 1 ? 1 : 0;
 #else
-        const int tp_env = env_flag("MAYA_NC_TP");
+        // The packed recurrence runs on layer splits. Preserve explicit TP
+        // and use the per-sequence verification path in that configuration.
+        const int requested_tp = env_flag("MAYA_NC_TP");
+        const int tp_env = opt.pack_sequences && requested_tp < 0 ? 0 : requested_tp;
 #endif
 
         // Mixed-GPU planning (discrete lead GPU(s) + unified-memory APU expert helper)
@@ -25327,6 +25330,7 @@ class cuda_backend final : public backend {
             throw error("append: invalid verify_window size");
         }
         st.vw_active = false;
+        st.vw_offset = 0;
         append_result r;
         int64_t step = opt.chunk > 0 ? opt.chunk
                                      : std::max<int64_t>({1, (int64_t) opt_.n_ubatch, (int64_t) batch_max_});
@@ -25432,6 +25436,82 @@ class cuda_backend final : public backend {
         return r;
     }
 
+    bool packs_sequences() const override {
+        return opt_.pack_sequences && !tp_ && !mixed_helper_;
+    }
+
+    bool packed_decode(const std::vector<decode_lane> & items, bool draft, bool first) override {
+        if (!packs_sequences() || items.size() < 2 || (draft && !mtp_)) { return false; }
+        Pack pack;
+        std::vector<int32_t> tokens;
+        bool save = false;
+        for (const auto & item : items) {
+            need(item.seq);
+            SeqGpu & seq = *seqs_[(size_t) item.seq];
+            if (item.count <= 0 || !item.tokens || !item.rows || seq.len <= 0 ||
+                item.ablate != items.front().ablate || (draft && item.count != 1) ||
+                tokens.size() + item.count > (size_t) std::min(kVerifyWindow, (int) batch_max_) ||
+                (!draft && seq.len + item.count > n_ctx_)) { return false; }
+            for (const auto & other : pack) {
+                if (other.seq == &seq) { throw error("repeated sequence in decode group"); }
+            }
+            pack.push_back({&seq, (int) tokens.size(), item.count});
+            tokens.insert(tokens.end(), item.tokens, item.tokens + item.count);
+            save |= item.verify;
+        }
+        for (int32_t token : tokens) {
+            if ((uint32_t) token >= info_.n_vocab) { throw error("invalid packed token"); }
+        }
+        auto & d = devs_[0];
+        const size_t nv = info_.n_vocab;
+        const int T = (int) tokens.size();
+        for (auto & lane : pack) {
+            SeqGpu & seq = *lane.seq;
+            if (!draft) { maybe_switch_kv_auto(seq, lane.count); }
+            if (mtp_) {
+                cudaSetDevice(d.runtime);
+                if (!draft || first) {
+                    truncate_kv_st(seq.mtp_kv, seq.len - 1, seq.kv_mode, 0);
+                }
+                if (draft) {
+                    if (seq.mtp_kv.n >= n_ctx_) { throw error("packed MTP exceeds context"); }
+                    NCCK(cudaMemcpyAsync(d.ws.streams + (size_t) lane.offset * E_,
+                                         first ? seq.last_h : seq.draft_h, E_ * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+                }
+            }
+        }
+        std::vector<float> rows;
+        if (draft) {
+            run_mtp_batch(*pack.front().seq, tokens.data(), nullptr, d.ws.streams, T, false, nullptr, true, &pack);
+            for (const auto & lane : pack) {
+                NCCK(cudaMemcpyAsync(lane.seq->draft_h, d.ws.hidden + (size_t) lane.offset * E_,
+                                     E_ * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+            }
+            rows.resize(nv * T);
+            NCCK(cudaMemcpy(rows.data(), d.ws.logits, rows.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        } else {
+            run_tokens_batch(*pack.front().seq, tokens.data(), nullptr, T, logits_mode::all, rows, save,
+                             nullptr, items.front().ablate, nullptr, 0, 1.0f, 0.0f, &pack);
+            counters_.inputs += (uint64_t) T;
+            sync_exp_stats();
+        }
+        if (rows.size() != nv * T) { throw error("incomplete packed logits"); }
+        for (size_t i = 0; i < items.size(); ++i) {
+            auto & lane = pack[i];
+            auto & seq = *lane.seq;
+            if (!draft) {
+                seq.vw_active = items[i].verify;
+                seq.vw_offset = lane.offset;
+                seq.vw_len0 = seq.len;
+                seq.vw_n = lane.count;
+                seq.len += lane.count;
+            }
+            auto start = rows.begin() + (size_t) lane.offset * nv;
+            items[i].rows->assign(start, start + (size_t) lane.count * nv);
+        }
+        return true;
+    }
+
     void window_keep(int32_t seq, int64_t keep_len) override {
         need(seq);
         SeqGpu & st = *seqs_[(size_t) seq];
@@ -25442,6 +25522,7 @@ class cuda_backend final : public backend {
         }
         if (keep_len == st.len) { return; }
         const int keep_idx = (int) (keep_len - st.vw_len0 - 1);
+        const size_t row = st.vw_offset + keep_idx;
         if (!st.mtp_pend_toks.empty() && (size_t) (keep_idx + 1) < st.mtp_pend_toks.size()) {
             st.mtp_pend_toks.resize((size_t) (keep_idx + 1));
         }
@@ -25452,17 +25533,17 @@ class cuda_backend final : public backend {
                 auto & g = st.gdp[gi];
                 if (g.di != (int) di) { continue; }
                 const auto & v = vw_gdp_[gi];
-                NCCK(cudaMemcpyAsync(g.conv_hist, v.conv + (size_t) keep_idx * (v.conv_bytes / sizeof(float)),
+                NCCK(cudaMemcpyAsync(g.conv_hist, v.conv + row * (v.conv_bytes / sizeof(float)),
                                      v.conv_bytes, cudaMemcpyDeviceToDevice, s));
-                NCCK(cudaMemcpyAsync(g.s, v.s + (size_t) keep_idx * (v.s_bytes / sizeof(float)),
+                NCCK(cudaMemcpyAsync(g.s, v.s + row * (v.s_bytes / sizeof(float)),
                                      v.s_bytes, cudaMemcpyDeviceToDevice, s));
             }
             if (mtp_ && tp_) {
-                NCCK(cudaMemcpyAsync(st.last_h_tp[di], vw_last_h_tp_[di] + (size_t) keep_idx * (size_t) E_,
+                NCCK(cudaMemcpyAsync(st.last_h_tp[di], vw_last_h_tp_[di] + row * (size_t) E_,
                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
                 truncate_kv_st(st.mtp_kv_tp[di], std::max<int64_t>(0, keep_len - 1), st.kv_mode, s);
             } else if (mtp_ && di == 0) {
-                NCCK(cudaMemcpyAsync(st.last_h, vw_last_h_ + (size_t) keep_idx * (size_t) E_,
+                NCCK(cudaMemcpyAsync(st.last_h, vw_last_h_ + row * (size_t) E_,
                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
                 truncate_kv_st(st.mtp_kv, std::max<int64_t>(0, keep_len - 1), st.kv_mode, s);
             }
@@ -25897,10 +25978,16 @@ class cuda_backend final : public backend {
         std::vector<float *> last_h_tp, prev_h_tp, draft_h_tp;
         std::vector<int32_t> mtp_pend_toks;
         bool                 mtp_pend_from_pos0 = false;
+        int     vw_offset = 0; // first rollback row within the current packed verification
         bool    vw_active = false;
         int64_t vw_len0 = 0;
         int64_t vw_n = 0;
     };
+    struct Range {
+        SeqGpu * seq;
+        int offset, count;
+    };
+    using Pack = std::vector<Range>;
     struct VwGdp {
         int     di = 0;
         float * conv = nullptr;
@@ -29062,7 +29149,7 @@ class cuda_backend final : public backend {
         return true;
     }
 
-    void run_gdp(LayerGpu & l, SeqGpu & seq, Workspace & w, int T, bool save_vw, cudaStream_t st = 0) {
+    void run_gdp(LayerGpu & l, SeqGpu & seq, Workspace & w, int T, bool save_vw, cudaStream_t st = 0, int offset = 0) {
         auto & gs = seq.gdp[(size_t) l.gdp_index];
         const int ch = (int) m_.hp.gdp_channels();
         bool fused_ok = false;
@@ -29118,7 +29205,11 @@ class cuda_backend final : public backend {
             launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, rq, st);
             launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, rq, st);
         }
-        const auto & vw = vw_gdp_[(size_t) l.gdp_index];
+        auto vw = vw_gdp_[(size_t) l.gdp_index];
+        if (save_vw && offset) {
+            vw.conv += (size_t) offset * (vw.conv_bytes / sizeof(float));
+            vw.s    += (size_t) offset * (vw.s_bytes / sizeof(float));
+        }
         if (K_ == 128 && Vh_ <= 64) {
             if (!save_vw && T > 16) {
                 const int ch_work = ((ch & 3) == 0) ? (ch >> 2) : ch;
@@ -33119,11 +33210,34 @@ class cuda_backend final : public backend {
         run_sparse_kv(l, seq.kv[(size_t) l.sparse_index], w, pos0, T, st, use_sel, use_d_pos0, seq.kv_mode);
     }
 
+    // Only recurrence and sparse attention see the sequence dimension. The
+    // hyperconnections, routing, expert matrices and LM heads use all rows.
+    void packed_mixer(LayerGpu & l, Workspace & w, const Pack & pack, bool save, bool draft, cudaStream_t stream) {
+        struct restore {
+            Workspace & w;
+            float * x;
+            float * mixer;
+            ~restore() { w.x = x; w.mixer = mixer; }
+        } base{w, w.x, w.mixer};
+        for (const auto & lane : pack) {
+            SeqGpu & seq = *lane.seq;
+            w.x = base.x + (size_t) lane.offset * E_;
+            w.mixer = base.mixer + (size_t) lane.offset * E_;
+            if (draft) {
+                run_sparse_kv(l, seq.mtp_kv, w, seq.mtp_kv.n, lane.count, stream, false, false, seq.kv_mode);
+            } else if (l.mixer == mixer_kind::gdp) {
+                run_gdp(l, seq, w, lane.count, save, stream, lane.offset);
+            } else {
+                run_sparse(l, seq, w, seq.len, lane.count, stream, false, false);
+            }
+        }
+    }
+
     void run_layer(LayerGpu & l, SeqGpu & seq, Workspace & w, int64_t pos0, int T, bool save_vw,
                    cudaStream_t st = 0, bool use_sel = false, bool use_d_pos0 = false,
                    bool use_flag_sync = false, bool lead_only_capture = false,
                    uint32_t il = 0, bool do_ablate = false, bool capturing = false,
-                   ablate_capture_mode cap_mode = ablate_capture_mode::writes) {
+                   ablate_capture_mode cap_mode = ablate_capture_mode::writes, const Pack * pack = nullptr) {
         if (!lead_only_capture) {
             cudaSetDevice(devs_[(size_t) l.di].runtime);
         }
@@ -33203,7 +33317,8 @@ class cuda_backend final : public backend {
                 }
             }
         }
-        if (l.mixer == mixer_kind::gdp) { run_gdp(l, seq, w, T, save_vw, st); }
+        if (pack) { packed_mixer(l, w, *pack, save_vw, false, st); }
+        else if (l.mixer == mixer_kind::gdp) { run_gdp(l, seq, w, T, save_vw, st); }
         else { run_sparse(l, seq, w, pos0, T, st, use_sel, use_d_pos0); }
         if (cap_writes) {
             capture_gpu_row(l.di, w.mixer, T, st);
@@ -33311,7 +33426,7 @@ class cuda_backend final : public backend {
     }
 
     void run_mtp_batch(SeqGpu & st, const int32_t * tokens, const float * embd, const float * h_in, int T,
-                       bool want_h_out, float * h_out, bool want_logits) {
+                       bool want_h_out, float * h_out, bool want_logits, const Pack * pack = nullptr) {
         if (T <= 0) { return; }
         DevCtx & d = devs_[0];
         Workspace & w = d.ws;
@@ -33433,7 +33548,8 @@ class cuda_backend final : public backend {
                 cpu_early = true;
             }
         }
-        run_sparse_kv(mtp_layer_, st.mtp_kv, w, st.mtp_kv.n, T, st0, false, false, st.kv_mode);
+        if (pack) { packed_mixer(mtp_layer_, w, *pack, false, true, st0); }
+        else { run_sparse_kv(mtp_layer_, st.mtp_kv, w, st.mtp_kv.n, T, st0, false, false, st.kv_mode); }
         add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st0>>>(w.final_mixed, w.mixer, T * (int) E_);
         NCCK(cudaGetLastError());
         if (mtp_layer_.ffn != ffn_kind::none) {
@@ -36114,7 +36230,7 @@ class cuda_backend final : public backend {
             }
         }
         if (mtp_) {
-            if (save_vw && embd == nullptr && T <= kVerifyWindow) {
+            if (n_seq_max_ == 1 && save_vw && embd == nullptr && T <= kVerifyWindow) {
                 st.mtp_pend_toks.assign(tokens, tokens + T);
                 st.mtp_pend_from_pos0 = (pos0 == 0);
             } else if (pos0 == 0) {
@@ -36269,7 +36385,8 @@ class cuda_backend final : public backend {
                           std::vector<float> & logits_out, bool save_vw,
                           std::vector<int32_t> * argmax_out, bool ablate = false,
                           std::vector<top_nucleus> * nuc_out = nullptr,
-                          int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f) {
+                          int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f,
+                          const Pack * pack = nullptr) {
         if (T <= 0) { return; }
         last_step_warmup_ = false;
         if (tp_) {
@@ -36289,7 +36406,7 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
-        const bool can_graph = graph_on && !capturing && (embd == nullptr) && (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) &&
+        const bool can_graph = !pack && graph_on && !capturing && (embd == nullptr) && (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) &&
                                (!token_embd_on_host_) && (!use_vram_stage_) &&
 #if defined(MAYA_USE_HIP)
                                (!promote_enabled_) && (devs_[0].sdma_slots == 0) &&
@@ -36297,7 +36414,7 @@ class cuda_backend final : public backend {
                                (T <= kVerifyWindow) &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
         const bool use_pipe_graph = can_graph && (!pipe_graph_oom_) && !pipe_segs_.empty() && pipe_segs_[0].di == 0;
-        const bool use_mixed_graph = mixed_graph_on_ && (!mixed_graph_oom_) && !capturing && mixed_helper_ && mixed_flag_sync_ &&
+        const bool use_mixed_graph = !pack && mixed_graph_on_ && (!mixed_graph_oom_) && !capturing && mixed_helper_ && mixed_flag_sync_ &&
                                      (n_lead_devs_ == 1) && (embd == nullptr) && (!any_ssd_) &&
                                      !(any_ram_ && cpu_moe_) && (!token_embd_on_host_) && (!use_vram_stage_) &&
                                      (!promote_enabled_) && (T <= kVerifyWindow) &&
@@ -36318,7 +36435,7 @@ class cuda_backend final : public backend {
             (env_flag("MAYA_NC_CPU_MOE_FULL_GRAPH") != 0);
 #endif
         const int max_layer_graph_t = full_graph_cap_ok ? kVerifyWindow : std::min(4, kVerifyWindow);
-        const bool use_layer_graph = layer_graph_enabled && (!layer_graph_oom_) && (!use_pipe_graph) && (!use_mixed_graph) && (!mixed_helper_) &&
+        const bool use_layer_graph = !pack && layer_graph_enabled && (!layer_graph_oom_) && (!use_pipe_graph) && (!use_mixed_graph) && (!mixed_helper_) &&
                                      (!do_ablate) && (!capturing) &&
                                      cpu_moe_ && cpu_moe_mapped_sync_ &&
                                      (d_moe_pack_h_ != nullptr) && (d_moe_pack_flag_h_ != nullptr) &&
@@ -36329,7 +36446,7 @@ class cuda_backend final : public backend {
         if (mtp_) {
             flush_mtp_pipe(st);
         }
-        maybe_switch_kv_auto(st, T);
+        if (!pack) { maybe_switch_kv_auto(st, T); }
         if (use_pipe_graph || use_layer_graph) {
             // Drain any asynchronous legacy stream-0 work (prefill, MTP catch-up, restore) before non-blocking graph launch.
             for (size_t di = 0; di < devs_.size(); ++di) {
@@ -36339,7 +36456,7 @@ class cuda_backend final : public backend {
         } else if (!use_mixed_graph) {
             drain_mixed_helper_if_needed();
         }
-        if (mtp_) {
+        if (mtp_ && !pack) {
             cudaSetDevice(devs_[0].runtime);
             const cudaStream_t prev_st = (use_pipe_graph || use_mixed_graph || use_layer_graph) ? devs_[0].stream : st0;
             truncate_kv_st(st.mtp_kv, std::max<int64_t>(0, pos0 - 1), st.kv_mode, prev_st);
@@ -37080,10 +37197,10 @@ class cuda_backend final : public backend {
                     }
                     const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
                     run_layer(l, st, devs_[(size_t) cur_di].ws, pos0, T, save_vw, cur_st, false, false,
-                              use_ungraphed_flag, false, il, do_ablate, capturing, cap_mode);
+                              use_ungraphed_flag, false, il, do_ablate, capturing, cap_mode, pack);
                 }
             }
-            st.len = pos0 + T;
+            if (!pack) { st.len = pos0 + T; }
         }
         if (lmode != logits_mode::none || mtp_) {
             DevCtx & d = devs_[0];
@@ -37103,7 +37220,7 @@ class cuda_backend final : public backend {
                 if (save_vw && vw_last_h_) {
                     NCCK(cudaMemcpyAsync(vw_last_h_, d.ws.hidden, (size_t) T * E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
                 }
-                if (mtp_) {
+                if (mtp_ && !pack) {
                     NCCK(cudaMemcpyAsync(st.last_h, d.ws.hidden + (size_t) (T - 1) * E_, (size_t) E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, st0));
                 }
@@ -37202,8 +37319,25 @@ class cuda_backend final : public backend {
                 }
             }
             bool ran_eager_mtp = false;
-            if (mtp_) {
-                const bool can_defer_mtp = (tokens != nullptr && embd == nullptr && T <= kVerifyWindow &&
+            if (mtp_ && pack) {
+                // Commit the shifted hidden rows independently. window_keep()
+                // discards rejected rows before the next proposal.
+                for (const auto & lane : *pack) {
+                    SeqGpu & seq = *lane.seq;
+                    float * dst = d.ws.streams + (size_t) lane.offset * E_;
+                    float * src = d.ws.hidden + (size_t) lane.offset * E_;
+                    NCCK(cudaMemcpyAsync(dst, seq.last_h, E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
+                    if (lane.count > 1) {
+                        NCCK(cudaMemcpyAsync(dst + E_, src, (size_t) (lane.count - 1) * E_ * sizeof(float),
+                                             cudaMemcpyDeviceToDevice, st0));
+                    }
+                    NCCK(cudaMemcpyAsync(seq.last_h, src + (size_t) (lane.count - 1) * E_, E_ * sizeof(float),
+                                         cudaMemcpyDeviceToDevice, st0));
+                }
+                run_mtp_batch(st, tokens, nullptr, d.ws.streams, T, false, nullptr, false, pack);
+                NCCK(cudaStreamSynchronize(st0));
+            } else if (mtp_) {
+                const bool can_defer_mtp = (n_seq_max_ == 1 && tokens != nullptr && embd == nullptr && T <= kVerifyWindow &&
                                             (T == 1 || (save_vw && vw_last_h_ != nullptr)) && !mtp_layer_.has_helper);
                 if (can_defer_mtp) {
                     st.mtp_pend_toks.assign(tokens, tokens + T);

@@ -794,7 +794,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 80}]}
             with mock.patch.object(maya, "ROOT", root), mock.patch.object(maya, "NEMOCHONK_EXE", exe), \
                  mock.patch.object(maya, "check_pc", return_value=pc), mock.patch.object(maya, "setup_gpus", return_value=[]), \
-                 mock.patch.object(maya, "ask", side_effect=["0", "4", "0", "2", "3", "3", "3", "4"]), \
+                 mock.patch.object(maya, "ask", side_effect=["0", "4", "2", "2", "0", "2", "3", "3", "3", "4"]), \
                  mock.patch.object(maya.S, "ask_text", return_value=str(src)), \
                  mock.patch.object(maya, "choose_context", return_value=32768), \
                  mock.patch.object(maya, "check_build_disk_space"), mock.patch.object(maya, "tools_step"), \
@@ -817,6 +817,15 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             self.assertEqual(path.name, "maya-nemochonk-local-ud-q8_k_xl.json")
             self.assertEqual(cfg["installer"]["mtp"], "external")
             self.assertTrue(models.nemochonk_has_mtp(cfg))
+            for flag in ("--parallel", "--batch-decode"):
+                self.assertEqual(models.flag(cfg["args"], flag), "2")
+            settings = models.settings_of(cfg)
+            self.assertEqual((settings["parallel"], settings["batch_decode"]), (2, 2))
+            with self.assertRaises(ValueError):
+                models.apply(cfg, {"batch_decode": 3})
+            single = models.apply(cfg, {"parallel": 1})
+            self.assertEqual(models.settings_of(single)["batch_decode"], 1)
+            self.assertEqual(models.flag(cfg["args"], "--mtp"), models.flag(single["args"], "--mtp"))
             for flag, original in (("--model", first), ("--mtp", draft), ("--mmproj", vision)):
                 link = Path(models.flag(cfg["args"], flag))
                 self.assertTrue(link.is_symlink())

@@ -62,6 +62,70 @@ def run_serve_gen(engine: str, gguf: pathlib.Path, backend: str, mtp_arg: pathli
     return toks, dp_line
 
 
+def check_parallel_mtp(engine: str, gguf: pathlib.Path, backend: str, group: int):
+    """Two distinct prompts, unequal verify windows, then mixed MTP on/off in the same process."""
+    cmd = [engine, "--serve", "--model", str(gguf), "--backend", backend, "--kv", "f32",
+           "--max-context", "64", "--drafting", "mtp", "--parallel", "2", "--batch-decode", str(group)]
+    if backend != "cpu":
+        cmd += ["--gpus", "0"]
+    prompts = {12: "1,2,3,4,5", 47: "4,1,6,9,3,2,7"}
+    env = dict(os.environ, MAYA_NC_DRAFT_POLICY="0")
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
+        def read():
+            line = proc.stdout.readline()
+            assert line and not line.startswith("ERR"), line
+            return line.split()
+
+        def run(windows):
+            tokens = {rid: [] for rid in windows}
+            offered = {}
+            lp = []
+            dp = set()
+            for rid, window in windows.items():
+                extra = "logprobs=2 " if rid == 47 else ""
+                print(f"GEN 12 rid={rid} cold=1 temperature=0 {extra}spec={window} spec_n_min={window - 1} "
+                      f"spec_min_p=0 {prompts[rid]}", file=proc.stdin)
+            proc.stdin.flush()
+            while len(offered) < len(windows):
+                parts = read()
+                if parts[0] not in ("T", "LP", "DP", "DONE"):
+                    continue
+                rid = int(parts[1])
+                assert rid in windows and rid not in offered
+                if parts[0] == "T":
+                    tokens[rid].append(int(parts[2]))
+                elif parts[0] == "LP":
+                    assert rid == 47 and np.isfinite(float(parts[3]))
+                    lp.append(int(parts[2]))
+                elif parts[0] == "DP":
+                    dp.add(rid)
+                    if group > 1 and min(windows.values()) > 1:
+                        stats = dict(kv.split("=", 1) for kv in parts[2:])
+                        assert int(stats["packed_mtp"]) > 0 and int(stats["packed_target"]) > 0, stats
+                else:
+                    assert int(parts[2]) == len(tokens[rid]) == 12, parts
+                    offered[rid] = int(parts[8])
+                    assert (offered[rid] > 0) == (windows[rid] > 1), parts
+                    assert not offered[rid] or rid in dp
+            assert lp == tokens.get(47, [])
+            return tokens
+
+        try:
+            while True:
+                fields = read()
+                if fields[0] == "READY":
+                    assert "multi=2" in fields
+                    break
+            ref = {rid: run({rid: 1})[rid] for rid in prompts}
+            assert run({12: 4, 47: 3}) == ref
+            assert run({12: 1, 47: 4}) == ref
+        finally:
+            if proc.poll() is None:
+                print("QUIT", file=proc.stdin, flush=True)
+                proc.wait(timeout=30)
+        assert proc.returncode == 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", default=str(ROOT / "build" / "maya-nemochonk"))
@@ -154,6 +218,10 @@ def main() -> int:
                                          "GEN 10 temperature=0 spec=4 spec_n_min=3 spec_min_p=0 1,2,3,4,5")
             print(f"{backend} serve: plain={plain_toks} mtp={mtp_toks} ({dp})")
             ok = ok and len(plain_toks) == 10 and (plain_toks == mtp_toks) and ("ds_offered=" in dp)
+
+            check_parallel_mtp(a.engine, trunk_gguf, backend, 1)
+            if backend == "cuda":
+                check_parallel_mtp(a.engine, trunk_gguf, backend, 2)
 
         del mref
         gc.collect()

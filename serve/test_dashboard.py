@@ -1998,6 +1998,8 @@ const hipFacts = Object.fromEntries(set.facts());
 st.S.metrics = {engine: {engine_kind: "nemochonk", nc_flash: true, backend: "cuda", kv: "f16", spec: "mtp",
                         drafter_name: "head.gguf", speculation: ["MTP"], max_context: 131072, trained_context: 1048576}};
 console.log(JSON.stringify({
+  cudaFlags: md.fieldsOf({...mCpu, backend:"cuda", command:{args:["--backend", "cuda"]}},
+    {...mCpu.settings, parallel:2, batch_decode:2}).flatMap(g => g.rows).map(r => r?.props?.flag),
   name: lib.modelName("nemochonk-nano-95b-a7b-preview"),
   flash: lib.modelName("nemochonk-flash-422b-a24b-preview-mxfp4_moe"),
   flashFacts: Object.fromEntries(set.facts()),
@@ -2030,7 +2032,9 @@ console.log(JSON.stringify({
         self.assertEqual(got["backHip"], "HIP")
         for want in ("--drafting auto", "--mmproj", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
             self.assertIn(want, got["flags"])
-        for forbid in ("--dspark", "--mmap-experts", "--tp", "--parallel"):
+        self.assertIn("--parallel", got["flags"])
+        self.assertIn("--batch-decode", got["cudaFlags"])
+        for forbid in ("--dspark", "--mmap-experts", "--tp", "--batch-decode"):
             self.assertNotIn(forbid, got["flags"])
         self.assertEqual(got["tierKeys"], ["ram_fetch", "disk", "promo"])
         self.assertEqual(got["tipCpu"], "")

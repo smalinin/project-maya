@@ -1027,6 +1027,10 @@ std::string draft_stats::dp_line(const std::string & tag) const {
                   (unsigned long long) pos_offered[i]);
         first = false;
     }
+    if (packed_mtp || packed_target) {
+        s += strf(" packed_mtp=%llu packed_target=%llu", (unsigned long long) packed_mtp,
+                  (unsigned long long) packed_target);
+    }
     return s;
 }
 
@@ -1040,6 +1044,8 @@ void draft_stats::add(const draft_stats & o) {
         pos_kept[i] += o.pos_kept[i];
         pos_offered[i] += o.pos_offered[i];
     }
+    packed_mtp += o.packed_mtp;
+    packed_target += o.packed_target;
     appends += o.appends;
     rollbacks += o.rollbacks;
     replayed += o.replayed;
@@ -1333,6 +1339,10 @@ void spec_decoder::flush_carry() {
 }
 
 const spec_decoder::plan & spec_decoder::prepare() {
+    return prepare_impl(nullptr);
+}
+
+const spec_decoder::plan & spec_decoder::prepare_impl(deferred_head * head) {
     // STAT can fire mid-verification, before the current token is counted. Report completed rounds only.
     if (s_.stat_every > 0 && eff_window_ > 1) {
         stat_kept_    = st_.kept_all();
@@ -1435,41 +1445,19 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 last_asked_k_ = qm.n_max;
                 if (qm.n_max > 0) {
                     flush_carry();  // the head reads the sequence's last hidden state
+                    if (head) {
+                        *head = {qm, n, lk_take, have_lk, use_pol};
+                        st_.draft_ms += ms_since(t);
+                        return plan_; // completed after the common MTP pass
+                    }
                     const clk::time_point tm = clk::now();
                     mtp_.propose(qm, prop_);
                     last_draft_ms_    = ms_since(tm);
-                    last_draft_steps_ = prop_.steps_run;
-                    cut(prop_, false);
-                    if (use_pol && !prop_.tokens.empty()) {
-                        const int keep_k = pol_->trim_mtp(prop_.step_p.data(), (int) prop_.tokens.size(),
-                                                          std::min(dp_.n_min, (int) prop_.tokens.size()));
-                        prop_.resize_to((size_t) std::max(0, keep_k), n_vocab_);
-                    }
-                    if (!prop_.tokens.empty()) {
-                        src_ = draft_source::mtp;
-                    }
+                    apply_head(use_pol);
                 }
             }
             if (src_ == draft_source::none && have_lk) {
-                if (adaptive_ && lk_take > 0 && (size_t) lk_take < lk_.tokens.size()) {
-                    lk_.resize_to((size_t) lk_take, n_vocab_);
-                }
-                if (!adaptive_ || lk_take > 0 || !dp_.mtp || last_match_ >= dp_.lookup_min) {
-                    int use_lk = lk_take;
-                    if (use_pol && use_lk == 0) {
-                        use_lk = pol_->choose_lookup(n, (int) lk_.tokens.size(), last_match_, /*mtp_on=*/false,
-                                                     dp_.lookup_trust);
-                    } else if (adaptive_ && !use_pol && use_lk == 0 && (dp_.lookup_trust || last_match_ >= 4)) {
-                        use_lk = std::min<int>(n, (int) lk_.tokens.size());
-                    }
-                    if (!adaptive_ || use_lk > 0) {
-                        if (adaptive_ && (size_t) use_lk < lk_.tokens.size()) {
-                            lk_.resize_to((size_t) use_lk, n_vocab_);
-                        }
-                        std::swap(prop_, lk_);
-                        src_ = draft_source::lookup;
-                    }
-                }
+                take_lookup(n, lk_take, use_pol);
             }
         }
         if (prop_.tokens.size() > (size_t) n) {
@@ -1477,6 +1465,45 @@ const spec_decoder::plan & spec_decoder::prepare() {
         }
         st_.draft_ms += ms_since(t);
     }
+    return seal_plan();
+}
+
+void spec_decoder::apply_head(bool use_pol) {
+    last_draft_steps_ = prop_.steps_run;
+    cut(prop_, false);
+    if (use_pol && !prop_.tokens.empty()) {
+        const int keep_k = pol_->trim_mtp(prop_.step_p.data(), (int) prop_.tokens.size(),
+                                          std::min(dp_.n_min, (int) prop_.tokens.size()));
+        prop_.resize_to((size_t) std::max(0, keep_k), n_vocab_);
+    }
+    if (!prop_.tokens.empty()) {
+        src_ = draft_source::mtp;
+    }
+}
+
+void spec_decoder::take_lookup(int n, int lk_take, bool use_pol) {
+    if (adaptive_ && lk_take > 0 && (size_t) lk_take < lk_.tokens.size()) {
+        lk_.resize_to((size_t) lk_take, n_vocab_);
+    }
+    if (!adaptive_ || lk_take > 0 || !dp_.mtp || last_match_ >= dp_.lookup_min) {
+        int use_lk = lk_take;
+        if (use_pol && use_lk == 0) {
+            use_lk = pol_->choose_lookup(n, (int) lk_.tokens.size(), last_match_, /*mtp_on=*/false,
+                                         dp_.lookup_trust);
+        } else if (adaptive_ && !use_pol && use_lk == 0 && (dp_.lookup_trust || last_match_ >= 4)) {
+            use_lk = std::min<int>(n, (int) lk_.tokens.size());
+        }
+        if (!adaptive_ || use_lk > 0) {
+            if (adaptive_ && (size_t) use_lk < lk_.tokens.size()) {
+                lk_.resize_to((size_t) use_lk, n_vocab_);
+            }
+            std::swap(prop_, lk_);
+            src_ = draft_source::lookup;
+        }
+    }
+}
+
+const spec_decoder::plan & spec_decoder::seal_plan() {
     if (!carry_.empty() && carry_.size() + 1 + prop_.tokens.size() > (size_t) SPEC_MAX) {
         flush_carry();  // too many to ride along with this round
     }
@@ -1772,6 +1799,136 @@ void spec_decoder::finish_nucleus(const std::vector<top_nucleus> & nucs) {
     }
     if (s_.held) { s_.held(*s_.live); }
     record_round(k, kept);
+}
+
+// A sampled proposal carries its own distribution into rejection sampling,
+// exactly as in mtp_drafter. A greedy proposal is a point mass.
+bool spec_decoder::draw_head(const draft_query & q, int step, const std::vector<float> & row) {
+    if (row.size() != n_vocab_) { throw error("incomplete MTP row"); }
+    const auto best = std::max_element(row.begin(), row.end());
+    double sum = 0;
+    for (float x : row) { sum += std::exp((double) x - *best); }
+    if (!std::isfinite(sum) || sum <= 0) { throw error("invalid MTP logits"); }
+    ++prop_.steps_run;
+    float p = (float) (1.0 / sum);
+    if (step >= q.n_free && p < q.p_min) { return false; }
+    int32_t tok = (int32_t) (best - row.begin());
+    if (q.q_smp) {
+        std::vector<std::pair<int32_t, double>> dist;
+        q.q_smp->distribution(row.data(), dist);
+        tok = spec_draw(dist, q.rng->uniform());
+        if (tok < 0) { return false; }
+        const size_t base = prop_.q.size();
+        prop_.q.resize(base + n_vocab_, 0.0f);
+        for (const auto & x : dist) { prop_.q[base + x.first] = (float) x.second; }
+        p = prop_.q[base + tok];
+    }
+    prop_.tokens.push_back(tok);
+    prop_.step_p.push_back(p);
+    prop_.cum.push_back((prop_.cum.empty() ? 1.0f : prop_.cum.back()) * p);
+    return true;
+}
+
+void spec_decoder::round_group(const std::vector<spec_decoder *> & group) {
+    if (group.empty()) { return; }
+    backend & be = *group.front()->s_.be;
+    if (group.size() == 1 || !be.packs_sequences()) {
+        for (auto * d : group) { d->round(); }
+        return;
+    }
+    const size_t count = group.size();
+    std::vector<deferred_head> heads(count);
+    std::vector<int32_t> tokens(count);
+    std::vector<decode_lane> lanes;
+    for (size_t i = 0; i < count; ++i) {
+        group[i]->prepare_impl(&heads[i]);
+        tokens[i] = group[i]->pending_;
+    }
+    const auto draft_start = clk::now();
+    for (int step = 0; ; ++step) {
+        lanes.clear();
+        for (size_t i = 0; i < count; ++i) {
+            auto & d = *group[i];
+            if (heads[i].query.n_max > step) {
+                lanes.push_back({d.s_.seq, &tokens[i], 1, &d.rows_, false, false});
+            }
+        }
+        if (lanes.empty()) { break; }
+        const bool packed = be.packed_decode(lanes, true, step == 0);
+        if (!packed) {
+            for (auto & lane : lanes) {
+                float p = 0;
+                if (!be.draft_row(lane.seq, *lane.tokens, step == 0, *lane.rows, p)) {
+                    throw error("MTP head did not return a row");
+                }
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            auto & q = heads[i].query;
+            if (q.n_max <= step) { continue; }
+            auto & d = *group[i];
+            if (packed) { ++d.st_.packed_mtp; }
+            if (d.draw_head(q, step, d.rows_)) { tokens[i] = d.prop_.tokens.back(); }
+            else { q.n_max = step; }
+        }
+    }
+    const double draft_ms = ms_since(draft_start);
+    for (size_t i = 0; i < count; ++i) {
+        const auto & h = heads[i];
+        if (!h.n) { continue; }
+        auto & d = *group[i];
+        d.last_draft_ms_ = draft_ms;
+        d.st_.draft_ms += draft_ms;
+        d.apply_head(h.policy);
+        if (d.src_ == draft_source::none && h.have_lookup) { d.take_lookup(h.n, h.lookup, h.policy); }
+        if (d.prop_.tokens.size() > (size_t) h.n) { d.prop_.resize_to(h.n, d.n_vocab_); }
+        d.seal_plan();
+    }
+
+    // One bank of rollback rows per backend. Consume a group's results
+    // before allowing another group to overwrite that bank.
+    for (size_t at = 0; at < count;) {
+        lanes.clear();
+        size_t rows = 0;
+        for (size_t i = at; i < count; ++i) {
+            auto & d = *group[i];
+            const auto & plan = d.plan_;
+            if (i > at && (rows + plan.input.size() > (size_t) be.info().verify_window ||
+                           d.s_.ablate != lanes.front().ablate)) { break; }
+            lanes.push_back({d.s_.seq, plan.input.data(), (int) plan.input.size(), &d.rows_,
+                             plan.verify_window, d.s_.ablate});
+            rows += plan.input.size();
+        }
+        auto start = clk::now();
+        const bool packed = be.packed_decode(lanes, false, false);
+        const double packed_ms = ms_since(start);
+        for (auto & lane : lanes) {
+            auto & d = *group[at++];
+            if (!packed) {
+                seq_input in;
+                in.tokens = lane.tokens;
+                in.n = lane.count;
+                in.pos = d.first_positions(in.n);
+                append_options ao;
+                ao.cvec = d.s_.cvec;
+                ao.ablate = lane.ablate;
+                ao.logits = d.plan_.logits;
+                ao.logits_out = lane.rows;
+                ao.verify_window = lane.verify;
+                start = clk::now();
+                be.append(lane.seq, in, ao);
+            } else {
+                ++d.st_.packed_target;
+                d.placed_ = true;
+                if (d.plan_.logits == logits_mode::last && lane.count > 1) {
+                    d.rows_.erase(d.rows_.begin(), d.rows_.end() - d.n_vocab_);
+                }
+            }
+            d.last_verify_ms_ = packed ? packed_ms : ms_since(start);
+            d.st_.verify_ms += d.last_verify_ms_;
+            d.finish(d.rows_);
+        }
+    }
 }
 
 void spec_decoder::round() {

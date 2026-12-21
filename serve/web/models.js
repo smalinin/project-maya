@@ -794,23 +794,32 @@ function qwen4moeFields(m, d, s, ch, gpus) {
 }
 
 function nemochonkFields(m, d, s, ch, gpus) {
-  const cpu = qwen4moeBackend(m.command && m.command.args) === "CPU";
+  const backend = qwen4moeBackend(m.command && m.command.args);
+  const cpu = backend === "CPU";
   const mtp = m.choices.draft.includes("mtp");
   const layers = 12 + Number(mtp && !["off", "none", "lookup"].includes(d.draft));
   const kb = m.nc_flash ? {cpu: layers * 2560, f16: layers * 1280, q8: layers * 680} : NEMOCHONK_KV_BYTES;
   const kv = d.kv === "q8" ? "q8" : "f16";
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
+      contextRow(m, d, ch, cpu ? {host: kb.cpu * d.parallel} : {vram: kb[kv] * d.parallel}, ["parallel", "kv", "draft"]),
       html`<${Row} label="Drafting" flag=${"--drafting " + qwen4moeDraftFlag(d.draft)} changed=${ch("draft")}
-        hint=${mtp ? "The model's own MTP layer drafts tokens for the model to check: the same answers. Auto measures once on this PC whether drafting is faster, and keeps the faster. Off decodes token by token."
+        hint=${mtp ? "MTP proposes tokens for each request. The main model verifies them. Auto can also use prompt lookup."
             : "This model file has no MTP layer: it decodes token by token."}>
         <${Seg} label="Drafting" value=${d.draft} options=${qwen4moeDraftOptions(m.choices, s.draft)} onChange=${(v) => setDraft({draft: v})}/><//>`,
       html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
         hint=${m.choices.images ? "Reads pictures in chats using the vision projector (holds 0 MiB of VRAM between pictures). Off reads text only."
           : "This model was set up without its vision projector (--mmproj): the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Answers at once" hint="Coming soon: NemoChonk answers one request at a time for now."/>`]},
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Each request has its own full context, recurrent state and draft history. More requests use more memory.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8}
+          on=${(v) => setDraft({parallel: v, batch_decode: Math.min(v, d.batch_decode || 1)})}/><//>`,
+      ...(backend === "CUDA" && d.parallel > 1 ? [
+        html`<${Row} label="Decode group" flag="--batch-decode" changed=${ch("batch_decode")}
+          hint="Group up to this many requests for MTP and target decoding. Groups above 1 use a layer split.">
+          <${Stepper} label="Decode group" value=${d.batch_decode || 1} min=${1} max=${d.parallel}
+            on=${(v) => setDraft({batch_decode: v})}/><//>`] : [])]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint=${"Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : "")}

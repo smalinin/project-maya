@@ -315,6 +315,8 @@ struct draft_stats {
     uint64_t rounds[DRAFT_SOURCES]  = {};  // rounds with drafts, per source
     uint64_t pos_kept[SPEC_MAX]     = {};  // per draft position (0: the first draft of a round)
     uint64_t pos_offered[SPEC_MAX]  = {};
+    uint64_t packed_mtp = 0;               // head passes shared with another sequence
+    uint64_t packed_target = 0;            // target passes shared with another sequence
     uint64_t appends   = 0;                // backend appends of the decode
     uint64_t rollbacks = 0;                // rounds that went back to their restore point
     uint64_t replayed  = 0;                // kept inputs appended again after a rollback
@@ -394,6 +396,8 @@ class spec_decoder {
     const plan & prepare();
     void         finish(const std::vector<float> & rows);
     void         round();
+    // Up to one independent round per decoder. Only the GPU calls are packed.
+    static void round_group(const std::vector<spec_decoder *> & group);
 
     // After the last round, also after a halt: brings the sequence to the prompt and everything written but the
     // last token, and frees the restore point. Not after an exception: abandon() then frees what it can.
@@ -407,6 +411,16 @@ class spec_decoder {
     bool                drafting() const { return dp_.on(); }
 
   private:
+    struct deferred_head {
+        draft_query query;
+        int n = 0, lookup = 0;
+        bool have_lookup = false, policy = false;
+    };
+    const plan & prepare_impl(deferred_head * head);
+    const plan & seal_plan();
+    void apply_head(bool use_pol);
+    void take_lookup(int n, int lk_take, bool use_pol);
+    bool draw_head(const draft_query & query, int step, const std::vector<float> & row);
     bool   consume(const float * row, int64_t at);
     bool   consume_argmax(int32_t tok, int64_t at);
     void   finish_argmax(const std::vector<int32_t> & ids);

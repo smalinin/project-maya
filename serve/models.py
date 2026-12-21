@@ -76,13 +76,12 @@ QWEN4MOE_OFF = {"parallel": 1, "images": False}
 QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one request at a time for now",
                     "images": "Images: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine "
                               "yet)"}
-# NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): its GGUF read in place with --model, text only, one answer at a time
+# NemoChonk Nano and Flash share the multi-sequence protocol and CUDA batch decoder.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
-NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "reserve_gb", "prefill_chunk", "cpu_threads")
-NEMOCHONK_OFF = {"parallel": 1, "images": False}
-NEMOCHONK_NOT_YET = {"parallel": "Answers at once: NemoChonk answers one request at a time for now",
-                     "images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
+NEMOCHONK_KEYS = ("parallel", "batch_decode", "context", "draft", "images", "gpus", "env", "kv", "reserve_gb", "prefill_chunk", "cpu_threads")
+NEMOCHONK_OFF = {"images": False}
+NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
 # files the setup's quant list (tools/maya_quants.py) does not name, by their config's installer key
@@ -917,7 +916,8 @@ def settings_of(cfg: dict) -> dict:
     if family(cfg) == "nemochonk":
         kv = str(flag(args, "--kv", "auto")).lower()
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
-        out.update(images=nemochonk_pictures(cfg), parallel=1, kv=kv, draft=nemochonk_draft_of(args),
+        out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1),
+                   batch_decode=_int(flag(args, "--batch-decode"), 1), kv=kv, draft=nemochonk_draft_of(args),
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
@@ -1155,6 +1155,18 @@ def apply(cfg: dict, settings: dict) -> dict:
             v = _num(s, key, lo, hi, what)
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
     elif fam == "nemochonk":
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        group = _num(s, "batch_decode", 1, 8, "Decode group", none_ok=False)
+        if "batch_decode" not in settings:
+            group = min(group, par)
+        if group > par:
+            raise ValueError("Decode group cannot exceed Answers at once")
+        if group > 1 and cfg.get("backend", "cuda") != "cuda":
+            raise ValueError("Decode groups require CUDA")
+        if par > 1 or "--parallel" in args:
+            args = set_flag(args, "--parallel", par)
+        if group > 1 or "--batch-decode" in args:
+            args = set_flag(args, "--batch-decode", group)
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
             if cfg.get("backend") == "intel":

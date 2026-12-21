@@ -3395,11 +3395,11 @@ def setup_title(cfg: dict) -> str:
 # --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
 # parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step)
-PARALLEL_FAMILIES = ("glm", "glm53", "deepseek", "minimax", "qwen4moe", "glimmer")
+PARALLEL_FAMILIES = ("nemochonk", NC_FLASH, "glm", "glm53", "deepseek", "minimax", "qwen4moe", "glimmer")
 
 
 def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
-    """Whether --parallel is a setting of this model: GLM, DeepSeek, MiniMax, Qwen4, Glimmer and Inkling 2 Mini (from the
+    """Whether --parallel is a setting of this model: GLM, DeepSeek, MiniMax, Qwen4, Glimmer, NemoChonk and Inkling 2 Mini (from the
     config when there is one, else from the setup's options) - not Inkling 2 Small, whose engine runs it only where
     every expert stays on one GPU, which Maya has not run Small on."""
     if family == "ik2":
@@ -3410,11 +3410,13 @@ def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
 def check_parallel(a, family: str, cfg: dict | None = None) -> None:
     """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2 Small, from the
     config when there is one, else from the setup's options)."""
+    if getattr(a, "batch_decode", None) is not None and family not in ("nemochonk", NC_FLASH):
+        fail("--batch-decode on the launcher requires NemoChonk Nano or Flash")
     if getattr(a, "parallel", None) is not None and not parallel_ok(a, family, cfg):
         ik2 = (ik2_cfg_shown(cfg) if cfg is not None else ik2_shown(a)) if family == "ik2" else None
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
             HY4_FULL if family == "hy4_full" else IK2_SMALL if family == "ik2_small" else ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else NEMOCHONK_SHOWN if family == "nemochonk" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Muse Glimmer, {IK2_SHOWN} and "
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Muse Glimmer, NemoChonk, {IK2_SHOWN} and "
              f"{QWEN4_SHOWN}; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
@@ -9938,8 +9940,12 @@ def server_command(cfg_path: Path, a) -> tuple:
         cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     if renamed:
         ok(f"{cfg_path.name}: the programs are named after Maya now ({Path(cfg['exe']).name})")
-    if getattr(a, "parallel", None):                   # --parallel given at a start: kept in the config
-        set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
+    if getattr(a, "parallel", None) or getattr(a, "batch_decode", None):
+        args = cfg.setdefault("args", [])
+        if config_family(cfg) == "nemochonk":
+            nemochonk_parallel_args(a, args, args, cfg.get("backend", "cuda"))
+        else:
+            set_arg(args, "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     select_build_backend(cfg.get("backend", "cuda"))
     args = cfg.get("args") or []
@@ -17975,6 +17981,22 @@ def nemochonk_tokenizer_step(a, home: Path, gguf: Path, *, flash: bool = False) 
     return out
 
 
+def nemochonk_parallel_args(a, args: list, old: list, backend: str) -> None:
+    parallel = int(getattr(a, "parallel", None) or flag_value(old, "--parallel") or 1)
+    previous = flag_value(old, "--batch-decode")
+    group = getattr(a, "batch_decode", None)
+    if group is None:
+        group = min(parallel, int(previous or 1))
+    if not 1 <= group <= parallel <= 8:
+        fail("NemoChonk needs 1 <= --batch-decode <= --parallel <= 8")
+    if group > 1 and backend != "cuda":
+        fail("NemoChonk batch decoding needs CUDA")
+    if parallel > 1 or "--parallel" in args:
+        set_arg(args, "--parallel", parallel)
+    if group > 1 or "--batch-decode" in args:
+        set_arg(args, "--batch-decode", group)
+
+
 def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
                            models_root: Path, home: Path, mmproj: Path | None, prev: dict,
                            key: str | None = "maya-l", *, linked: dict | None = None) -> Path:
@@ -17994,6 +18016,7 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
         args += ["--prefill-chunk", "256"]
     if linked and linked.get("drafter"):
         args += ["--mtp", str(linked["drafter"])]
+    nemochonk_parallel_args(a, args, old.get("args") or [], pc.get("backend", "cuda"))
     kept = keep_args([str(x) for x in old.get("args") or []], args, NEMOCHONK_KEPT_FLAGS)
     if getattr(a, "vram_reserve_mib", None) is not None:
         put = set_vram_reserve(args, "nemochonk", a.vram_reserve_mib)
@@ -18224,6 +18247,17 @@ def set_up_nemochonk(a, prev: dict, *, flash: bool = False) -> Path | None:
         models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
     kv_given = getattr(a, "kv", None)
     kv = nemochonk_normalize_kv(kv_given) if kv_given else "auto"
+    if getattr(a, "parallel", None) is None:
+        previous = int(flag_value(prev_args, "--parallel") or 1)
+        a.parallel = previous if a.yes else 1 + choose("Answers at once?",
+            ["Each conversation has its own full context, recurrent state and MTP history."],
+            [(str(n), None, f"Allow up to {n} simultaneous requests.") for n in range(1, 9)], previous - 1, False)
+    if a.parallel > 1 and pc.get("backend") == "cuda" and getattr(a, "batch_decode", None) is None and not a.yes:
+        previous = min(a.parallel, int(flag_value(prev_args, "--batch-decode") or 1))
+        a.batch_decode = 1 + choose("Requests per decode group?",
+            ["Group MTP and target rows on a CUDA layer split. 1 keeps the original GPU placement."],
+            [(str(n), None, f"Up to {n} conversations per pass.") for n in range(1, a.parallel + 1)],
+            previous - 1, False)
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
     if not kv_given and str(prev_kv).lower() in ("q8", "q8_0", "int8"):
         ok("KV cache switched from Q8 to AUTO (F16 up to 512K, then Q8; pass --kv q8 to force Q8)")
@@ -18233,7 +18267,7 @@ def set_up_nemochonk(a, prev: dict, *, flash: bool = False) -> Path | None:
     if flash and drafting == "mtp" and not has_head:
         fail("Flash MTP requested without a draft head", "select its MTP GGUF or use --drafting off")
     layers = 12 + int(has_head and drafting != "off") if flash else 9
-    kv_gib = nemochonk_kv_bytes(ctx, kv, layers) / (1 << 30)
+    kv_gib = a.parallel * nemochonk_kv_bytes(ctx, kv, layers) / (1 << 30)
     label = linked["model"].name if linked else Q.shown("nemochonk", key)
     ok(f"model: {label} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, drafting {drafting})")
     ok(f"model folder: {d}")
@@ -18583,8 +18617,11 @@ def main() -> int:
                                    "0,1,2,3")
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
+    ap.add_argument("--batch-decode", type=int, choices=range(1, 9), metavar="N",
+                    help="NemoChonk Nano/Flash on CUDA: group up to N concurrent requests for MTP and target "
+                         "decoding (default 1, at most --parallel).")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="Muse Glimmer runs up to N simultaneous requests with shared weights and a full context per "
+                    help="NemoChonk and Muse Glimmer run up to N simultaneous requests with shared weights and a full context per "
                          "request. GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
                          "requests at once (1-8, default 1), kept in the config: they are decoded together, more "
                          "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
