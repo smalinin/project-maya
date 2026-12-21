@@ -12473,6 +12473,48 @@ def intel_ds4_config(gpu_ids: list, env: dict) -> dict:
     return env
 
 
+def ds4_gguf_tp_shape(pack: Path) -> tuple[int, int, int, int] | None:
+    """Read the expert FFN width, attention heads, output groups and largest down block from the pack index."""
+    from tools.ds4.pack_gguf import TYPES
+    blocks = {name: n for name, n, _ in TYPES.values() if n == 256 or name in ("MXFP4", "IQ4_NL")}
+    try:
+        geo = dict(line.split(None, 1) for line in (pack / "ds4.txt").read_text(encoding="utf-8").splitlines()
+                   if line.strip())
+        ff, heads, groups = (int(geo[k]) for k in ("moe_intermediate_size", "num_attention_heads", "o_groups"))
+        if min(ff, heads, groups) <= 0:
+            return None
+        # Match ds4_model.cu: only w2 splits the input dimension. Include every layer and the drafter.
+        block = 0
+        trunk = False
+        with (pack / "tensors.txt").open(encoding="utf-8") as f:
+            for line in f:
+                if ".ffn.experts." not in line or ".w2.weight " not in line:
+                    continue
+                fields = line.split()
+                if len(fields) != 8 or fields[0] != "t" or int(fields[-1]) != ff:
+                    return None
+                block = max(block, blocks[fields[2]])
+                trunk |= fields[1].startswith("layers.")
+        return (ff, heads, groups, block) if trunk else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def ds4_gguf_tp_fits(shape, width: int, uneven: bool = False) -> bool:
+    """Mirror gguf_tp_ff_fits in ds4_prompt_mem.hpp and the attention split in ds4_model.cu."""
+    if width == 1:
+        return True
+    if not shape or width < 1:
+        return False
+    ff, heads, groups, block = shape
+    if heads % width or groups % width or ff % block:
+        return False
+    if uneven:
+        lo, rem = divmod(ff // block, width)
+        return lo > 0 and lo * block % 64 == 0 and (not rem or (lo + 1) * block % 64 == 0)
+    return ff % width == 0 and (ff // width) % block == 0 and (ff // width) % 128 == 0
+
+
 def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
                      quant: str = "exl3", vision: bool | None = None, *, linked_files: dict | None = None) -> Path:
     """maya-ds4.json and run-maya-ds4.sh (a second quant beside it: a config of its own - ds4_config_path).  A setup
@@ -12493,20 +12535,21 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     # 205 tok/s against 103 with --tp 2, and a 63.8K one at 595 against 571 (decode 10.8 against 8.5).
     gpus = len(pc["gpus"])
     gguf = quant not in DS4_EXL3
-    # (a GGUF's experts split only in whole blocks of their type - Maya's quants' 256-value ones leave n_ff 2304 = 9
-    #  blocks, no even share of 2 or more - so --tp 2 forms no group on them: the layer split those packs always ran,
-    #  written as itself, --tp 1.  MAYA_DS4_TP_GGUF_UNEVEN=1 in the config's env splits whole blocks as even as they
-    #  go - 5 + 4 of the 9 - and takes --tp 2; where the config before had that and more than one GPU, its width stays)
-    old_env = old.get("env") or {}
-    gguf_tp = not gguf or "1" in (old_env.get("MAYA_DS4_TP_GGUF_UNEVEN"), old_env.get("DS4_TP_GGUF_UNEVEN"))
-    old_tp = flag_value(old.get("args") or [], "--tp")
     intel = pc.get("backend") == "intel"
-    if intel:
-        gguf_tp = False    # (Intel's tensor parallel all-reduce waits in the kernels; the layer split, --tp 1, is the path there)
+    old_tp = flag_value(old.get("args") or [], "--tp")
+    same_gpus = tp_keepable(old, pc)
+    tp = "1" if intel else str(min(2, gpus))
+    keep_tp = same_gpus and not intel
     if gguf:
-        tp = "1" if intel else (old_tp if gguf_tp and old_tp and gpus > 1 else "1")
-    else:
-        tp = "1" if intel else str(min(2, gpus))
+        shape = ds4_gguf_tp_shape(pack) if gpus > 1 and not intel else None
+        settings = {**(old.get("env") or {}), **parse_env(a.env)}
+        uneven = settings.get("MAYA_DS4_TP_GGUF_UNEVEN", settings.get("DS4_TP_GGUF_UNEVEN")) == "1"
+        # Consecutive GPUs of the same memory class form pairs (ds4_tp_kind.hpp).
+        vram = [g.get("vram_gb") for g in pc["gpus"]]
+        pair = any(a is None or b is None or abs(a - b) <= 0.005 * max(a, b) for a, b in zip(vram, vram[1:]))
+        tp = "2" if pair and ds4_gguf_tp_fits(shape, 2, uneven) else "1"
+        # Keep explicit widths on the same GPUs, including legacy uneven splits without a readable index.
+        keep_tp = keep_tp and (ds4_gguf_tp_fits(shape, int(old_tp or 1), uneven) or (uneven and not shape))
     gpu_ids = [int(g["index"]) for g in pc["gpus"]]
     args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", tp]
     if intel and (len(gpu_ids) > 1 or any(g != 0 for g in gpu_ids)):
@@ -12514,25 +12557,15 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--gpus", ",".join(str(g) for g in gpu_ids)]
     if gpus <= 1 and "--threads" not in args[:-1]:
         args += ["--threads", "on"]
-    # (--tp follows the GPUs chosen now: the config before's is kept only for the same GPUs - #436, two GPUs -> one
-    #  kept --tp 2 and the engine failed later - and, on a GGUF, only where the config before made a wider group work,
-    #  MAYA_DS4_TP_GGUF_UNEVEN in its env: a --tp the pack's shapes do not split in warns loudly now, then falls
-    #  back - writing the width that actually runs keeps that warning out of the log for a config this setup wrote)
-    same_gpus = tp_keepable(old, pc)
-    kept = keep_args(old.get("args") or [], args, (("--tp",) if same_gpus and gguf_tp else ()) +
+    kept = keep_args(old.get("args") or [], args, (("--tp",) if keep_tp else ()) +
                      ("--prefill-chunk", "--reserve-mib", "--vram-experts", "--cpu-threads", "--threads", "--dspark",
                       "--dspark-conf", "--expert-profile", "--mmap-experts", "--parallel", "--ssd-cache",
                       "--ssd-policy"))
     if getattr(a, "parallel", None):   # given now: written, and a later setup keeps it
         set_arg(args, "--parallel", a.parallel)
         ok(f"answers at once: {a.parallel} (--parallel; each its own context's caches in VRAM)")
-    if not same_gpus and gguf_tp and old_tp not in (None, tp):
-        ok(f"--tp {tp} for the GPU{'s' if gpus != 1 else ''} chosen now (the config before had "
-           f"--tp {old_tp} for GPUs {old.get('gpu')})")
-    if gguf and gpus > 1 and not gguf_tp:
-        say("  (a GGUF's experts split only in whole blocks of their type, so no --tp above 1 splits them evenly: the "
-            "layer split, --tp 1 - the layout these packs ran all along; MAYA_DS4_TP_GGUF_UNEVEN=1 in the config's env "
-            "takes --tp 2, whole blocks as even as they go)")
+    if not keep_tp and old_tp not in (None, tp):
+        ok(f"--tp {tp} for the selected GPUs and model (previously --tp {old_tp})")
     if getattr(a, "mmap_experts", None):   # given now: written, and a later setup keeps it (issue #422)
         set_arg(args, "--mmap-experts", a.mmap_experts)
         ok(f"the CPU lane's experts: --mmap-experts {a.mmap_experts}")
@@ -12622,14 +12655,22 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     cal = saved_calibration(cfg, any_context=True)     # --tp and the CPU threads tuned on this PC for this quant before
     if cal is not None and isinstance(cal.get("args"), dict):
         had = [f for f in CAL4.KEYS if f in (old.get("args") or [])[:-1] and   # (the config before's own values win,
-               (f != "--tp" or same_gpus)]                                       #  its --tp for the same GPUs only)
+               (f != "--tp" or keep_tp)]                                       #  its --tp for the same GPUs only)
         new = {k: v for k, v in cal["args"].items() if k not in had}
+        if gguf and "--tp" in new:
+            width = str(new["--tp"])
+            if not width.isdecimal() or int(width) > gpus or not ds4_gguf_tp_fits(shape, int(width), uneven):
+                del new["--tp"]
         if new:
             cfg["args"] = CAL4.apply(cfg["args"], new)
             ok("the settings tuned for this PC earlier are used" + (f" ({cal['date']})" if cal.get("date") else "") +
                f": {ds4_tuned(new)}")
             if cal.get("context"):
                 ok(f"(tuned at context {cal['context']}: {ME} --calibrate tunes this context too)")
+    if gguf and gpus > 1 and not intel:
+        width = flag_value(cfg["args"], "--tp")
+        detail = f"expert FFN {shape[0]}, largest down block {shape[3]}" if shape else "unknown expert layout"
+        ok(f"DeepSeek GGUF: --tp {width} ({detail})")
     keep_thinking_budget(cfg, old)                     # (a setup again keeps the budget the user set)
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")

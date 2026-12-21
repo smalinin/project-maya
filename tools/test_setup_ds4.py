@@ -492,11 +492,51 @@ class Config(unittest.TestCase):
         self.assertEqual(c["installer"]["ds4_quant"], "gguf-q8")
         self.assertEqual(maya.config_family(c), "deepseek")
 
-    def test_gguf_tp_is_the_layer_split_it_ran(self):
-        """A GGUF's experts split only in whole blocks of their type, so --tp 2 forms no group on them: the config
-        asks for the layer split it always fell back to, --tp 1 - and a --tp the shapes do not split in is an engine
-        error now, not that quiet fall-back.  Where the config before had UNEVEN in its env (a width made to work),
-        its --tp stays."""
+    def test_gguf_tp_uses_expert_down_blocks(self):
+        pack = self.root / "maya-ds4"
+        pack.mkdir()
+        (pack / "ds4.txt").write_text("moe_intermediate_size 2304\nnum_attention_heads 64\no_groups 8\n")
+        rows = ("t layers.0.ffn.experts.0.w1.weight Q4_K 0 0 1 2304 5120\n"
+                "t layers.1.engram.embed.weight Q8_0 1 0 1 420 256\n"
+                "t layers.0.ffn.experts.0.w2.weight MXFP4 0 0 1 5120 2304\n")
+
+        def write(extra="", before=None, sizes=(48, 48, 48, 48, 48, 24), env=None, cal=None):
+            (pack / "tensors.txt").write_text(rows + extra)
+            pc = {"backend": "cuda", "gpus": [dict(index=i, vram_gb=v) for i, v in enumerate(sizes)]}
+            linked = {"model": self.root / "first.gguf", "ds4_checkpoint": "1214"}
+            dst = maya.glm_config_path(pc, self.root.name)
+            if before is None:
+                dst.unlink(missing_ok=True)
+            else:
+                dst.write_text(json.dumps({"gpu": list(range(6)), "args": ["--tp", str(before)]}))
+            with patch.object(maya, "saved_calibration", return_value=cal):
+                p = maya.write_config_ds4(args(env=env or []), pc, {}, pack, 524288, self.root.parent, self.root,
+                                          "local-gguf", linked_files=linked)
+            return maya.flag_value(json.loads(p.read_text())["args"], "--tp")
+
+        self.assertEqual(write(), "2")
+        self.assertEqual(write(before=2), "2")
+        self.assertEqual(write(before=1), "1")
+        self.assertEqual(write(before=2, sizes=(48,)), "1")
+        self.assertEqual(write(sizes=(48, 24, 16)), "1")
+        self.assertEqual(write(sizes=(47.99, 48, 24)), "2")
+        mixed = "t layers.39.ffn.experts.1.w2.weight IQ3_S 0 0 1 5120 2304\n"
+        self.assertEqual(write(mixed, before=2), "1")
+        self.assertEqual(write(mixed, cal={"args": {"--tp": 2}}), "1")
+        self.assertEqual(write(mixed, env=["MAYA_DS4_TP_GGUF_UNEVEN=1"]), "2")
+        self.assertEqual(write("t mtp.2.ffn.experts.0.w2.weight Q5_K 2 0 1 5120 2304\n"), "1")
+        self.assertEqual(write("t mtp.2.ffn.experts.0.w2.weight IQ4_NL 2 0 1 5120 2304\n"), "2")
+        self.assertEqual(write("t layers.3.ffn.experts.0.w2.weight UNKNOWN 1 0 1 5120 2304\n"), "1")
+        self.assertEqual(write("t layers.3.ffn.experts.0.w2.weight MXFP4 1 0 1 5120 2048\n"), "1")
+
+    def test_gguf_tp_alignment(self):
+        self.assertTrue(maya.ds4_gguf_tp_fits((2048, 64, 8, 256), 2))
+        self.assertFalse(maya.ds4_gguf_tp_fits((2304, 64, 8, 32), 4))
+        self.assertFalse(maya.ds4_gguf_tp_fits((2304, 63, 8, 32), 2))
+        self.assertFalse(maya.ds4_gguf_tp_fits((2304, 64, 7, 32), 2))
+
+    def test_gguf_tp_without_index(self):
+        """Keep legacy uneven overrides, otherwise use layer split for an unknown layout."""
         pc = {"gpus": [{"index": i} for i in range(2)]}
         p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
                                   "gguf-q8")
