@@ -63,7 +63,7 @@ CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does n
 #  longer context has been run end to end on it yet, though Qwen4-35B-A3B is trained for 1,048,576.  Raised as the
 #  long-context runs of docs/QWEN4MOE_PLAN.md (steps 8 and 9) pass)
 CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 32768, "hy4-q4": 262144, "ik2": 262144, "ling": 262144,
-                  "qwen4moe": 32768, "nemochonk": 32768}
+                  "qwen4moe": 32768, "nemochonk": 32768, "glimmer": 131072}
 CONTEXT_TESTED_DEFAULT = 262144
 # Qwen4-35B-A3B (maya-qwen4moe): the contexts offered - the setup's choices (tools/qwen4moe_setup.py CONTEXTS), up to
 # its 1M reach (past CONTEXT_TESTED the page says untested) - its --kv, its settings, and what its engine does not
@@ -769,7 +769,20 @@ def ergo_drafter_file(cfg: dict) -> Path | None:
     return path if path and path.is_file() else None
 
 
+def glimmer_companion(cfg: dict, flag_name: str) -> Path | None:
+    args = cfg.get("args") or []
+    active = flag(args, flag_name)
+    key = "local_vision" if flag_name == "--mmproj" else "local_drafter"
+    saved = (cfg.get("installer") or {}).get(key)
+    base = flag(args, "--model")
+    path = Path(active) if active else Path(base).parent / saved if base and saved else None
+    return path if path and path.is_file() else None
+
+
 def _choices(cfg: dict) -> dict:
+    if family(cfg) == "glimmer":
+        return {"draft": ["dflash2", "none"] if glimmer_companion(cfg, "--dflash") else ["none"],
+                "images": bool(glimmer_companion(cfg, "--mmproj")), "kv": ["f16"]}
     if family(cfg) == "minimax":
         return {"draft": ["dspark", "none"] if mm3_pack_has(cfg, "dspark.num_hidden_layers") else ["none"],
                 "images": mm3_pack_has(cfg, "vision.hidden_size")}
@@ -841,6 +854,12 @@ def settings_of(cfg: dict) -> dict:
     out = {"context": _int(ctx_flag, 32768), "gpus": gpus_of(cfg), "env": env,
            # (refusal ablation: the default for requests that leave `ablate` out - ablate_default)
            "ablate": ablate_default(cfg)}
+    if family(cfg) == "glimmer":
+        out.update(images=bool(flag(args, "--mmproj")), draft="dflash2" if flag(args, "--dflash") else "none",
+                   kv="f16", prefill_chunk=_int(flag(args, "--chunk"), 512),
+                   draft_max_tokens=_int(flag(args, "--spec-draft-n-max"), 4),
+                   reserve_mib=_int(flag(args, "--reserve-mib"), 1024))
+        return out
     if family(cfg) == "minimax":                       # (maya-mm3's own defaults where the config names none)
         vision, kvs = flag(args, "--vision"), flag(args, "--kv-streaming")
         out.update(images=vision == "on" or (vision is None and mm3_pack_has(cfg, "vision.hidden_size")),
@@ -1011,6 +1030,8 @@ def apply(cfg: dict, settings: dict) -> dict:
     fam = family(cfg)
     ds4 = fam == "deepseek"
     known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS, "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS,
+             "glimmer": ("context", "gpus", "env", "draft", "images", "kv", "prefill_chunk", "reserve_mib",
+                         "draft_max_tokens"),
              "nemochonk": NEMOCHONK_KEYS, "ergo": ("context","gpus","env","draft"),
              "step5": ("context","gpus","env","draft","images","kv","kv_swa","kv_csa","prefill_chunk","cpu_threads","reserve_mib")}.get(fam, GLM_KEYS)
     known += ("ablate",)
@@ -1205,6 +1226,30 @@ def apply(cfg: dict, settings: dict) -> dict:
             out["env"] = env2
         else:
             out.pop("env", None)
+    elif fam == "glimmer":
+        if s["draft"] not in can["draft"] or s["kv"] != "f16" or not isinstance(s["images"], bool):
+            raise ValueError("Glimmer needs F16 KV and a linked DFlash-2 file for drafting")
+        for opt, key, enable in (("--dflash", "local_drafter", s["draft"] == "dflash2"),
+                                 ("--mmproj", "local_vision", s["images"])):
+            companion = glimmer_companion(cfg, opt)
+            if enable and not companion:
+                raise ValueError(f"Glimmer needs a linked file for {opt}")
+            if companion:
+                model = flag(args, "--model")
+                out.setdefault("installer", {})[key] = (companion.name if model and
+                    companion.parent == Path(model).parent else str(companion))
+            args = set_flag(args, opt, companion) if enable else drop_flag(args, opt)
+        chunk = _num(s, "prefill_chunk", 1, 2048, "Prompt chunk") or 512
+        nmax = _num(s, "draft_max_tokens", 1, 15, "Max draft tokens") or 4
+        if s["draft"] == "dflash2" or "--spec-draft-n-max" in args:
+            args = set_flag(args, "--spec-draft-n-max", nmax)
+        if s["draft"] != "none" and chunk <= nmax:
+            raise ValueError("Glimmer prompt chunk must exceed the draft length")
+        args = set_flag(args, "--chunk", chunk)
+        args = (set_flag(args, "--reserve-mib", reserve) if reserve is not None
+                else drop_flag(args, "--reserve-mib"))
+        if gpus != gpus_of(cfg):
+            args = drop_flag(set_flag(args, "--layer-split", "auto"), "--gpus")
     elif fam == "ergo":
         if gpus != gpus_of(cfg):
             args = drop_flag(args, "--layer-split")
@@ -1606,7 +1651,7 @@ def describe(path: Path, running: str | None) -> dict:
     cur = shown_settings(cfg)
     rng = context_range(trained_context_of(cfg), cur.get("context"),
                         {"deepseek": "ds4", "minimax": "mm3", "ik2": "ik2", "ling": "ling", "qwen4moe": "qwen4moe",
-                         "nemochonk": "nemochonk",
+                         "nemochonk": "nemochonk", "glimmer": "glimmer",
                          "hy4": "hy4-q4" if hy4_plain(cfg) else "hy4"}.get(family(cfg), ""))
     hy4_fits = hy4_contexts(cfg) if family(cfg) == "hy4" else []
     ik2 = family(cfg) == "ik2"
@@ -1693,6 +1738,7 @@ def describe(path: Path, running: str | None) -> dict:
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
                          "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS, "qwen4moe": QWEN4MOE_CONTEXTS,
                          "nemochonk": NEMOCHONK_CONTEXTS, "ergo": (8192, 16384, 32768, 65536, 128000, 131072),
+                         "glimmer": tuple(8192 << i for i in range(8)),
                          "step5": (8192, 16384, 32768, 65536, 128000, 131072, 144000)}.get(family(cfg), GLM53_CONTEXTS if own else GLM_FLASH_CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
@@ -2352,6 +2398,9 @@ def vision_files(cfg: dict) -> list:
         v = cfg.get(key)
         if isinstance(v, dict):
             out += [Path(v[k]) for k in ("mmproj", "model") if isinstance(v.get(k), str) and v[k]]
+    if family(cfg) == "glimmer":
+        projector = glimmer_companion(cfg, "--mmproj")
+        return [projector] if projector else []
     mmproj = flag(cfg.get("args") or [], "--mmproj") if family(cfg) in ("qwen4moe", "nemochonk") else None
     mm_off = cfg.get("mmproj_off") if family(cfg) == "nemochonk" else None
     return out + [Path(p) for p in (mmproj, mm_off) if isinstance(p, str) and p]

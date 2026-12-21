@@ -3542,7 +3542,7 @@ def choose_family(a, prev: dict) -> str:
     rows.append((IK2_SMALL, None, ik2_about(small=True) + " Add downloaded model accepts local GGUFs."))
     rows.append(("Step-5-Preview", None, "Local Step-5 GGUF on the native Maya CUDA runtime."))
     rows.append(("Ergo", None, "Local Amazon Ergo GGUF on the native Maya CUDA runtime."))
-    rows.append((Q.MODEL["glimmer"], None, "Local Muse Glimmer GGUF. CUDA text generation with F16 KV."))
+    rows.append((Q.MODEL["glimmer"], None, "Local Muse Glimmer GGUF with optional DFlash-2, images and video."))
     keys = tuple(k for k in FAMILIES if k not in ("ling", "qwen4moe", "nemochonk", NC_FLASH))
     if default == "ling" or any(map(ling_published, LING_QUANTS)):
         rows.append((LING_SHOWN, None, ling_about()))
@@ -5544,8 +5544,11 @@ def review_candidates(src: Path, family: str) -> dict[str, list[dict]]:
     files = [path for path, _ in listing]
     found = {"model": [], "drafter": [], "vision": []}
     if family == "glimmer":
-        return {"model": [review_candidate(p, "model", files, family) for p in files
-                          if p.suffix.lower() == ".gguf" and gguf_head(p)[0] == "muse-glimmer"]}
+        from tools.glimmer_link import file_role
+        for path in files:
+            if path.suffix.lower() == ".gguf" and (role := file_role(path)):
+                found[role].append(review_candidate(path, role, files, family))
+        return found
     if family == "qwen4moe":
         found["engram"] = []
         for path in files:
@@ -5719,7 +5722,7 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
     found = review_candidates(src, family)
     if family == "glimmer":
         from tools.glimmer_link import review
-        return review(sys.modules[__name__], src, found["model"])
+        return review(sys.modules[__name__], src, found)
     if not found["model"]:
         for path in sorted(src.rglob("*.gguf")):
             if path.is_symlink() and not path.exists():
@@ -10412,7 +10415,9 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
         pack = next((Path(args[args.index(k) + 1]) for k in ("--glm-pack", "--pack") if k in args[:-1]), None)
         ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else "?"
         d = pack.parent if pack else None
-        if config_family(cfg) == "deepseek":   # (maya-ds4 runs its vision tower itself: on unless --vision off, #416)
+        if config_family(cfg) == "glimmer":
+            images = "on (images and videos)" if flag_value(args, "--mmproj") else "off"
+        elif config_family(cfg) == "deepseek":   # (maya-ds4 runs its vision tower itself: on unless --vision off, #416)
             images = "off" if "--vision" in args[:-1] and args[args.index("--vision") + 1] == "off" else "on"
         elif config_family(cfg) == "minimax":   # (maya-mm3's too: --vision on when the pack has it, left out without)
             images = "on" if flag_value(args, "--vision") == "on" else "off"
@@ -18495,6 +18500,8 @@ def main() -> int:
                          f"{Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
+    ap.add_argument("--glimmer-draft", metavar="FILE", help="Muse Glimmer DFlash-2 GGUF, or off")
+    ap.add_argument("--glimmer-mmproj", metavar="FILE", help="Muse Glimmer 1.5 vision projector GGUF, or off")
     ap.add_argument("--model-dir", help=f"use the files you already have of NemoChonk Flash, {DS4}, MiniMax, {HY4}, {QWEN_SHOWN} or "
                                         f"{IK2_SMALL}: their "
                                         "folder (a GGUF's shards, or the EXL3 quant's files and the Engram shards 47 / "

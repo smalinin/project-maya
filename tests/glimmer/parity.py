@@ -12,14 +12,14 @@ def logprob(x):
     return x - np.log(np.exp(x).sum())
 
 
-def compare(exe, model, ref, folder, gpus, split):
+def compare(exe, model, ref, folder, gpus, split, extra=()):
     ids = Path(str(ref) + ".ids").read_text().split()
     cases = Path(str(ref) + ".txt").read_text().splitlines()[1:]
     context = max(8192, max(int(s.split()[0]) for s in cases) + 512)
     folder.mkdir(parents=True, exist_ok=True)
     output = folder / (ref.name + ".f32")
     proc = subprocess.Popen([exe, "--serve", "--model", model, "--gpus", gpus, "--layer-split", split,
-                             "--max-context", str(context), "--dump-logits", output],
+                             "--max-context", str(context), "--dump-logits", output, *extra],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def line():
@@ -72,7 +72,23 @@ def compare(exe, model, ref, folder, gpus, split):
             if n > 2048:
                 again, stats = run(prompt, len(want))
                 print("reused", stats[8], flush=True)
-                assert again == tokens and int(stats[8]) == n - 1
+                assert again == tokens and int(stats[8]) == n
+        # Exercise rollback both within the SWA ring and beyond its retained window.
+        if any(int(row.split()[0]) == 4097 for row in cases):
+            prefix = (ids * (1 + 4097 // len(ids)))[:4097]
+            for size in (4050, 1800):
+                reset()
+                run(prefix, 12)
+                changed = prefix[:size] + ["34", "422", "31"]
+                resumed, stats = run(changed, 12)
+                reset()
+                cold, _ = run(changed, 12)
+                assert resumed == cold
+                expected = size // 512 * 512
+                if size == 1800 and ("--swa-full" not in extra or "--dflash" in extra):
+                    expected = 0
+                assert int(stats[8]) == expected, stats
+                print("edit", size, "reused", expected, "matches cold", flush=True)
         reset()
         tokens, stats = run(ids, 128, cancel=True)
         assert 0 < len(tokens) < 128 and stats[5] == "cancel"
@@ -93,5 +109,14 @@ if __name__ == "__main__":
         ap.add_argument(arg, type=Path)
     ap.add_argument("--gpus", default="0")
     ap.add_argument("--split", default="auto")
+    ap.add_argument("--dflash", type=Path)
+    ap.add_argument("--mmproj", type=Path)
+    ap.add_argument("--swa-full", action="store_true")
+    ap.add_argument("--spec-draft-n-max", type=int, default=4)
     a = ap.parse_args()
-    compare(a.exe, a.model, a.reference, a.output, a.gpus, a.split)
+    extra = ["--swa-full"] if a.swa_full else []
+    if a.dflash:
+        extra += ["--dflash", a.dflash, "--spec-draft-n-max", str(a.spec_draft_n_max)]
+    if a.mmproj:
+        extra += ["--mmproj", a.mmproj]
+    compare(a.exe, a.model, a.reference, a.output, a.gpus, a.split, extra)

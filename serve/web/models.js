@@ -383,6 +383,32 @@ function fieldsOf(m, d) {
     <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "700" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
   if (m.family === "minimax") return mm3Fields(m, d, s, ch, images, gpus);
   if (m.family === "qwen") return qwenFields(m, d, s, ch, gpus);
+  if (m.family === "glimmer") return [
+    {label: "Model", rows: [
+      context,
+      html`<${Row} label="Images and video" flag="--mmproj" changed=${ch("images")}
+        hint=${m.choices.images ? "The first GPU runs the linked Glimmer vision encoder."
+                                : "Link a Glimmer 1.5 projector in Setup to enable images and video."}>
+        <${Switch} label="Images and video" on=${d.images} disabled=${!m.choices.images && !d.images}
+          onChange=${(v) => setDraft({images: v})}/><//>`,
+      html`<${Row} label="Drafting" flag="--dflash" changed=${ch("draft")}
+        hint=${m.choices.draft.includes("dflash2") ? "The last GPU runs the DFlash-2 drafter."
+                                                  : "Link a compatible DFlash-2 file in Setup to enable drafting."}>
+        <${Switch} label="DFlash-2" on=${d.draft === "dflash2"} disabled=${!m.choices.draft.includes("dflash2") && d.draft === "none"}
+          onChange=${(v) => setDraft({draft: v ? "dflash2" : "none"})}/><//>`,
+      ...(d.draft === "dflash2" ? [
+        html`<${Row} label="Max draft tokens" flag="--spec-draft-n-max" changed=${ch("draft_max_tokens")}
+          hint="Propose up to 15 tokens per round. The default is 4."
+          warn=${draftCount(d.draft_max_tokens) ? null : "Enter a whole number from 1 to 15."}>
+          <${Num} label="Max draft tokens" value=${d.draft_max_tokens} ph="4" unit="tokens"
+            on=${(v) => setDraft({draft_max_tokens: v})}/><//>`] : [])]},
+    {label: "GPUs and memory", rows: [gpus, reserve,
+      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
+        hint="Use up to 2048 tokens per batch. With DFlash-2 the batch must exceed the draft length."
+        warn=${whole(d.prefill_chunk) ? null : "Enter a whole number."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="512" unit="tokens"
+          on=${(v) => setDraft({prefill_chunk: v})}/><//>`]},
+  ];
   if (m.family === "step5") return [
     {label: "Model", rows: [
       context, images,

@@ -63,6 +63,7 @@ from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 from serve import qwen4moe_vision  # noqa: E402  Qwen4: its own Qwen3-VL tower runs in maya-qwen4moe
+from serve import glimmer_vision
 from serve import nemochonk_vision  # noqa: E402  NemoChonk: its Pixtral tower runs in maya-nemochonk
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision, qwen4moe_vision.Vision, nemochonk_vision.Vision)  # the engines that run their vision
@@ -2453,7 +2454,7 @@ class StrataEngine:
 
 
 PICTURE_DIR_PREFIXES = ("maya-vision-", "maya-ds4-pictures-", "maya-hy4-pictures-", "maya-mm3-pictures-",
-                        "maya-qwen4moe-pictures-")
+                        "maya-qwen4moe-pictures-", "maya-glimmer-pictures-")
 PICTURE_DIR_PID = ".maya-pid"       # the server that owns the folder (a second server running at once keeps its own)
 
 
@@ -5036,7 +5037,11 @@ class Service:
             media = []
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                   else [src for kind, src in media if kind == "image"])
-        if images and isinstance(self.vision, ENGINE_VISION):
+        if media and getattr(self.template, "glimmer", False):
+            if not isinstance(self.vision, glimmer_vision.Vision):
+                raise ValueError("Glimmer needs a matching mmproj to read pictures and videos")
+            ids, self.embeddings.path = self.vision.prepare(ids, media, self.tok, self.engine.max_context, cancel)
+        elif images and isinstance(self.vision, ENGINE_VISION):
             # DeepSeek: the engine encodes the pictures itself; each placeholder the template wrote (user text's are
             # plain text, see render_ids) becomes its picture's span, the resized pixels go in the GENI file
             pics = []
@@ -5258,6 +5263,13 @@ class Service:
         tools and tokenizer as prepare(), with nothing run (no image encoder: a picture or a video counts as its
         marker, so the count is approximate then).  The web app's context meter."""
         messages, tools, kw = self.chat_prompt(req)
+        if isinstance(self.vision, glimmer_vision.Vision):
+            media = media_of(messages)
+            ids = self.render_ids(messages, tools, kw)
+            if media:
+                ids, _ = self.vision.prepare(ids, media, self.tok, self.engine.max_context, measure=True)
+            return {"tokens": len(ids), "images": len(media), "approximate": False,
+                    "max_context": self.engine.max_context}
         if getattr(self.template, "deepseek", False) or isinstance(self.vision, (mm3_vision.Vision,
                                                                                qwen4moe_vision.Vision,
                                                                                nemochonk_vision.Vision)):
@@ -8045,7 +8057,8 @@ def make_handler(svc: Service):
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities); DeepSeek's and
                                  # MiniMax's engine-run towers read pictures only
-                                 "videos": isinstance(svc.vision, Vision) and not svc.vision.step5_layout,
+                                 "videos": isinstance(svc.vision, glimmer_vision.Vision) or
+                                           (isinstance(svc.vision, Vision) and not svc.vision.step5_layout),
                                  "version": MAYA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
@@ -8134,7 +8147,7 @@ def make_handler(svc: Service):
                              "context_length": svc.engine.max_context,
                              # (videos: the llama.cpp encoder's - GLM's; DeepSeek's encoder reads pictures only)
                              "architecture": {"input_modalities": ["text"] if svc.vision is None else
-                                              ["text", "image", "video"] if isinstance(svc.vision, Vision) else
+                                              ["text", "image", "video"] if isinstance(svc.vision, (Vision, glimmer_vision.Vision)) else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
                     self._json(200, {"object": "list", "data": [model] if loaded or svc.unloaded else []})
@@ -9470,7 +9483,9 @@ def main() -> int:
         engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
         two_gpus = bool(getattr(engine, "mixed_on", False))   # (DeepSeek on both GPUs: serve/mixed_gpus.py)
         warn_tight_ram(engine.info.get("arena_mib"))
-        if vision is None and not vcfg and engine.info.get("vision") == "ds4":
+        if vision is None and not vcfg and engine.info.get("vision") == "glimmer":
+            vision = glimmer_vision.Vision(picture_dir("maya-glimmer-pictures-"), Vision.load, Vision.video_container)
+        elif vision is None and not vcfg and engine.info.get("vision") == "ds4":
             # DeepSeek-V4.1: the engine's own vision tower (the checkpoint's); the server resizes the pictures
             vision = ds4_vision.Vision(ds4_vision.Geometry.from_info(engine.info),
                                        picture_dir("maya-ds4-pictures-"), Vision.load)

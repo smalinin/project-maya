@@ -1,4 +1,4 @@
-"""Create a local text-only Muse Glimmer profile, using the template in the original GGUF."""
+"""Create a local Muse Glimmer profile, using the template in the original GGUF."""
 from pathlib import Path
 import argparse
 import os
@@ -13,7 +13,8 @@ from tools import maya_quants
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def link(model, engine, directory, gpus, context, port, *, models_dir=None, setup_api=None, options=None):
+def link(model, engine, directory, gpus, context, port, *, models_dir=None, setup_api=None, options=None,
+         drafter=None, vision=None):
     from tools import strata_tokenizer
 
     model, engine, directory = Path(model).absolute(), Path(engine).resolve(), Path(directory).resolve()
@@ -28,7 +29,17 @@ def link(model, engine, directory, gpus, context, port, *, models_dir=None, setu
     target = base / model.name
     cfgfile = directory / f"maya-glimmer-{name}.json"
     launcher = directory / f"run-glimmer-{name}.sh"
-    subprocess.run([engine, "--model", model, "--max-context", str(context), "--check"], check=True)
+    companions = {}
+    check = [engine, "--model", model, "--max-context", str(context), "--check"]
+    for flag, path in (("--dflash", drafter), ("--mmproj", vision)):
+        if path:
+            src = Path(path).expanduser().absolute()
+            dest = base / src.name
+            if dest == target or any(dest == pair[1] for pair in companions.values()):
+                raise ValueError(f"duplicate GGUF file name: {src.name}")
+            companions[flag] = src, dest
+            check.extend([flag, src])
+    subprocess.run(check, check=True)
     base.mkdir(parents=True, exist_ok=True)
     if not target.is_symlink() and not target.exists():
         target.symlink_to(model)
@@ -36,6 +47,11 @@ def link(model, engine, directory, gpus, context, port, *, models_dir=None, setu
         raise ValueError(f"{target} already refers to another model")
     if setup_api:
         setup_api.step(6, "extracting the embedded tokenizer and template")
+    for src, dest in companions.values():
+        if not dest.exists() and not dest.is_symlink():
+            dest.symlink_to(src)
+        if not dest.samefile(src):
+            raise ValueError(f"{dest} already refers to another file")
     pack = base / "maya-glimmer"
     tokenizer = pack / "tokenizer"
     strata_tokenizer.extract(target, pack)
@@ -61,6 +77,17 @@ def link(model, engine, directory, gpus, context, port, *, models_dir=None, setu
             args[args.index(flag) + 1] = str(value)
         cfg.update(saved, exe=str(engine), gpu=gpus, port=port, installer=cfg["installer"],
                    tokenizer=str(tokenizer), chat_template=str(template))
+    args = cfg["args"]
+    for flag, key in (("--dflash", "local_drafter"), ("--mmproj", "local_vision")):
+        while flag in args:
+            i = args.index(flag)
+            del args[i:i+2]
+        if flag in companions:
+            path = companions[flag][1]
+            args.extend([flag, str(path)])
+            cfg["installer"][key] = path.name
+    if drafter and "--spec-draft-n-max" not in args:
+        args.extend(["--spec-draft-n-max", "4"])
     if setup_api:
         setup_api.step(7, "checking VRAM")
         env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(map(str, gpus)))
@@ -85,18 +112,59 @@ def link(model, engine, directory, gpus, context, port, *, models_dir=None, setu
     return cfgfile, launcher
 
 
-def review(api, src, options):
-    selected = options[0] if options else None
+def file_role(path):
+    """Recognize renamed files by GGUF metadata and characteristic tensors."""
+    from tools.gguf_reader import GGUFFile
+    import struct
+    try:
+        g = GGUFFile(path)
+        md = g.metadata
+        arch = md.get("general.architecture")
+        shapes = {t.name: t.shape for t in g.tensors}
+        if arch == "muse-glimmer" and md.get("muse-glimmer.embedding_length") == 6656:
+            return "model"
+        if (arch == "dflash" and md.get("dflash.target_layers") == [2, 14, 26, 38, 50]
+                and md.get("tokenizer.ggml.mask_token_id") == 201818
+                and shapes.get("fc.weight", [])[:2] == [33280, 6656]
+                and shapes.get("selector_hidden.weight", [])[:2] == [6656, 256]):
+            return "drafter"
+        if (arch == "clip" and md.get("clip.vision.projector_type") == "muse-glimmer-1.5"
+                and shapes.get("mm.2.weight", [])[:2] == [4096, 6656]):
+            return "vision"
+    except (OSError, ValueError, IndexError, KeyError, struct.error, OverflowError):
+        return None
+
+
+def review(api, src, found):
+    roles = ("model", "drafter", "vision")
+    chosen = {k: (v[0] if v else None) for k, v in found.items()}
+    # A drafter changes VRAM requirements. Let the user opt in and choose its quant.
+    chosen["drafter"] = None
     while True:
-        label = api.review_path(selected["path"], src) if selected else "Browse..."
-        rows = [("Model: " + label, None, "Select a local Muse Glimmer text model."),
-                ("Link files", None, "Use a symbolic link. No download, checksum or copy.")]
-        if not api.choose("Detected model files", [f"Directory: {src}"], rows, int(bool(selected)), False):
-            selected = api.review_pick_file(src, "model", options, selected, "glimmer")
-        elif selected and api.gguf_head(selected["anchor"])[0] == "muse-glimmer":
-            return {"model": selected["anchor"]}
-        else:
+        rows = []
+        for role in roles:
+            item = chosen[role]
+            label = api.review_path(item["path"], src) if item else ("Browse..." if role == "model" else "None")
+            rows.append((f"{role.title()}: {label}", None, "Select a compatible GGUF or browse files."))
+        rows.append(("Link files", None, "Create symbolic links without copying weights."))
+        pick = api.choose("Detected model files", [f"Directory: {src}"], rows, 3 if chosen["model"] else 0, False)
+        if pick == len(roles):
+            if chosen["model"]:
+                return {k: v["anchor"] if v else None for k, v in chosen.items()}
             api.warn("Choose a Muse Glimmer text GGUF.")
+            continue
+        role = roles[pick]
+        item = api.review_pick_file(src, role, found[role], chosen[role], "glimmer")
+        if item and file_role(item["anchor"]) != role:
+            api.warn(f"{item['path'].name} is not a Glimmer {role} file")
+            continue
+        chosen[role] = item
+
+
+def kv_gib(context, cards, chunk=512):
+    ring = min(context, (2048 + chunk + 16 + 255) // 256 * 256)
+    work = min(39, cards)*context if ring < context else 0
+    return (13*context + 39*ring + work)/2**20
 
 
 def build(api, rebuild=False, pc=None, host_compiler=None):
@@ -167,12 +235,20 @@ def setup(api, a, prev):
             api.fail("Glimmer needs a local model. Use --model-dir with a path to the text GGUF.")
         local = {"model": Path(inst["model_dir"]) / inst["local_model"]}
     else:
-        local = api.choose_with_add(a, "Which Muse Glimmer files?", ["Text only, F16 KV, no drafting."],
+        local = api.choose_with_add(a, "Which Muse Glimmer files?", ["F16 KV. Optional DFlash-2 and image/video projector."],
                                     [], 0, False, models, "glimmer")
     if not isinstance(local, dict):
         return None
     model = local["model"]
     old = prev if model.name == inst.get("local_model") else {}
+    for role, flag, arg in (("drafter", "--dflash", "glimmer_draft"), ("vision", "--mmproj", "glimmer_mmproj")):
+        override = getattr(a, arg, None)
+        if override is not None:
+            local[role] = None if override.lower() in ("off", "none") else Path(override).expanduser()
+        elif role not in local:
+            local[role] = api.flag_value(old.get("args", []), flag)
+        if local[role] and file_role(local[role]) != role:
+            api.fail(f"Not a compatible Glimmer {role} GGUF: {local[role]}")
     a.gpus_before = old.get("gpu")
     pc = api.check_pc(a, "glimmer")
     if pc["backend"] != "cuda":
@@ -183,16 +259,18 @@ def setup(api, a, prev):
         api.fail("Glimmer supports --kv f16")
     sizes = [8192 << i for i in range(8)]
     ctx = api.choose_context(a, int(api.flag_value(old.get("args", []), "--max-context") or 0),
-                             sizes, 8192, {n: f"{52*n/2**20:.2f} GiB F16 KV" for n in sizes})
+                             sizes, 8192, {n: f"{kv_gib(n, len(ids)):.2f} GiB compact F16 KV" for n in sizes})
     api.step(3, "Python packages and build tools")
     packages = ["numpy", "jinja2", "regex", "pyyaml", "requests", "psutil", "jsonschema", "cmake"]
+    if local["vision"]:
+        packages += ["pillow", "av"]
     api.S.pip_install(packages, "Glimmer dependencies")
     api.step(4, "the engine")
     engine = build(api, a.rebuild, pc, a.host_compiler)
     api.step(5, "the local GGUF model")
     try:
         cfg, _ = link(model, engine, api.ROOT, ids, ctx, a.port or old.get("port", 8080),
-                      models_dir=models, setup_api=api, options=a)
+                      models_dir=models, setup_api=api, options=a, drafter=local["drafter"], vision=local["vision"])
     except (OSError, ValueError, subprocess.CalledProcessError) as e:
         api.fail(str(e))
     api.ok(f"config: {cfg}")
@@ -202,10 +280,12 @@ def setup(api, a, prev):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("model", type=Path)
+    ap.add_argument("--dflash", type=Path)
+    ap.add_argument("--mmproj", type=Path)
     ap.add_argument("--engine", type=Path, default=ROOT / "build-glimmer/maya-glimmer")
     ap.add_argument("--directory", type=Path, required=True)
     ap.add_argument("--gpus", default="0")
     ap.add_argument("--context", type=int, default=8192)
     ap.add_argument("--port", type=int, default=8080)
     a = ap.parse_args()
-    print(*link(a.model, a.engine, a.directory, [int(i) for i in a.gpus.split(",")], a.context, a.port), sep="\n")
+    print(*link(a.model, a.engine, a.directory, [int(i) for i in a.gpus.split(",")], a.context, a.port, drafter=a.dflash, vision=a.mmproj), sep="\n")

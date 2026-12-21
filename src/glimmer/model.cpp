@@ -30,9 +30,15 @@ Tokens parse_numbers(const string &s) {
     check(!r.empty() && s.back() != ',', "expected comma-separated integers");
     return r;
 }
-static string prefix(int i) {
-    return "blk." + to_string(i) + ".";
+static string prefix(int i) { return "blk." + to_string(i) + "."; }
+using Context = unique_ptr<ggml_context, decltype(&ggml_free)>;
+using Buffer = unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+static Context context(size_t bytes) {
+    Context c(ggml_init({bytes, nullptr, true}), ggml_free);
+    check(bool(c), "ggml_init failed");
+    return c;
 }
+#include "companions.hpp"
 Model::Model(Options o) : opt(move(o)), file(opt.path) {
     const auto &md = file.metadata();
     auto num = [&](string key) { return md.at("muse-glimmer." + key).num(); };
@@ -45,6 +51,16 @@ Model::Model(Options o) : opt(move(o)), file(opt.path) {
     check(opt.ctx > 0 && opt.ctx <= 1048576 && opt.ctx <= num("context_length") && opt.chunk > 0 &&
               opt.chunk <= 2048 && opt.reserve >= 0,
           "invalid context, chunk (1..2048) or VRAM reserve");
+    if (!opt.draft.empty()) {
+        check(opt.nmax >= 1 && opt.nmax <= 15 && opt.pmin >= 0 && opt.pmin <= 1 && opt.chunk > opt.nmax,
+              "DFlash expects n-max 1..15 below chunk, p-min 0..1");
+        draft = make_shared<Companion>(opt.draft, true);
+        draft_bytes = draft->bytes + uint64_t(5 * 1024 * 4) * opt.ring();
+    }
+    if (!opt.vision.empty()) {
+        vision = make_shared<Companion>(opt.vision, false);
+        vision_bytes = vision->bytes;
+    }
     base = num("rope.freq_base");
     eps = num("attention.layer_norm_rms_epsilon");
     cap = num("final_logit_softcapping");
@@ -92,13 +108,11 @@ Model::Model(Options o) : opt(move(o)), file(opt.path) {
     for (size_t i = 1; i < ranges.size(); ++i)
         check(ranges[i - 1].second <= ranges[i].first, "overlapping tensors");
 }
-static int padded(int n) {
-    return (n + 255) / 256 * 256;
-}
-int Model::slots() const {
-    // Match b13494 swa_full. Wrapping K/V changes the reduction order and can
-    // change logits even on the first token following the wrap.
-    return padded(opt.ctx);
+static int padded(int n) { return (n + 255) / 256 * 256; }
+int Model::slots(bool sw) const {
+    // All rows of a batch are stored before its first query is evaluated.
+    // Keep an extra batch for that write, including speculative verification.
+    return padded(sw && !opt.full ? min(opt.ctx, opt.ring()) : opt.ctx);
 }
 vector<Part> Model::plan() const {
     int n = opt.devices.size();
@@ -106,7 +120,7 @@ vector<Part> Model::plan() const {
           "invalid GPU list");
     vector<uint64_t> room(n), cost(N);
     for (int i = 0; i < N; ++i)
-        cost[i] = bytes[i] + uint64_t(slots()) * KV * D * 4;
+        cost[i] = bytes[i] + uint64_t(slots(local[i])) * KV * D * 4;
     for (int i = 0; i < n; ++i) {
         int id = opt.devices[i];
         check(id >= 0 && id < ggml_backend_cuda_get_device_count(), "GPU not visible: " + to_string(id));
@@ -114,6 +128,12 @@ vector<Part> Model::plan() const {
         ggml_backend_cuda_get_device_memory(id, &free, &total);
         uint64_t overhead = uint64_t(opt.reserve) * MiB + 512 * MiB +
                             uint64_t(opt.chunk) * (4 * padded(opt.ctx) + 512 * 1024);
+        if (slots(true) < slots(false))
+            overhead += uint64_t(slots(false)) * D * KV * 4;
+        if (i == n - 1 && draft)
+            overhead += draft_bytes + 512 * MiB;
+        if (i == 0 && vision)
+            overhead += vision_bytes + 1536 * MiB;
         uint64_t fixed = overhead + (i == 0 ? emb : 0) + (i == n - 1 ? out : 0);
         check(free > fixed, "GPU " + to_string(id) + " lacks room for fixed weights and workspace");
         room[i] = free - fixed;
@@ -158,20 +178,15 @@ vector<Part> Model::plan() const {
         part = {opt.devices[d], i, j, (d == 0 ? emb : 0) + (d == n - 1 ? out : 0), 0};
         for (int k = i; k < j; ++k) {
             part.weights += bytes[k];
-            part.cache += uint64_t(slots()) * D * KV * 4;
+            part.cache += uint64_t(slots(local[k])) * D * KV * 4;
         }
+        if (slots(true) < slots(false) && any_of(local + i, local + j, [](bool b) { return b; }))
+            part.cache += uint64_t(slots(false)) * D * KV * 4;
         j = i;
     }
     return parts;
 }
 
-using Context = unique_ptr<ggml_context, decltype(&ggml_free)>;
-using Buffer = unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
-static Context context(size_t bytes) {
-    Context c(ggml_init({bytes, nullptr, true}), ggml_free);
-    check(bool(c), "ggml_init failed");
-    return c;
-}
 struct Stage {
     const Model &m;
     Part part;
@@ -179,13 +194,14 @@ struct Stage {
     Context tensors = context(2 * MiB);
     Buffer weights{nullptr, ggml_backend_buffer_free}, cache{nullptr, ggml_backend_buffer_free};
     map<string, Tensor> w;
-    Tensor keys[N]{}, values[N]{};
+    Tensor keys[N]{}, values[N]{}, scratch[2]{}, scatter = nullptr;
     unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> alloc{nullptr, ggml_gallocr_free};
     Context graph_ctx{nullptr, ggml_free};
     ggml_cgraph *graph = nullptr;
     Tensor input = nullptr, pos = nullptr, mask[2]{}, rows[2]{}, result = nullptr;
     int batch = 0, width[2]{};
-    bool want_logits = false;
+    bool want_logits = false, verify_all = false, embed_input = false;
+    Tensor tap[5]{};
     Stage(const Model &model, Part p)
         : m(model), part(p), backend(ggml_backend_cuda_init(p.gpu), ggml_backend_free) {
         check(bool(backend), "CUDA backend unavailable");
@@ -210,19 +226,28 @@ struct Stage {
                 ggml_backend_tensor_set(it->second, m.file.tensor_data(t), 0, ggml_nbytes(it->second));
             }
         for (int i = p.first; i < p.end; ++i) {
-            keys[i] = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F16, D * KV, m.slots());
+            keys[i] = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F16, D * KV, m.slots(m.local[i]));
             values[i] = ggml_dup_tensor(tensors.get(), keys[i]);
         }
+        // Recreate absolute row offsets in one shared pair of buffers. This keeps
+        // Flash Attention's tile/reduction order identical to the full KV path.
+        if (m.slots(true) < m.slots(false) &&
+            any_of(m.local + p.first, m.local + p.end, [](bool b) { return b; }))
+            for (auto &t : scratch)
+                t = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F16, D * KV, m.slots(false));
         cache.reset(ggml_backend_alloc_ctx_tensors(tensors.get(), backend.get()));
         check(bool(cache), "KV allocation failed");
         ggml_backend_buffer_clear(cache.get(), 0);
     }
 
-    void build(int n, int end, bool output) {
+    void build(int n, int end, bool output, bool verify, bool visual) {
         int gw = padded(end), lw = gw;
-        if (batch == n && width[0] == gw && width[1] == lw && output == want_logits)
+        if (batch == n && width[0] == gw && width[1] == lw && output == want_logits && verify == verify_all &&
+            visual == embed_input)
             return;
         batch = 0;
+        verify_all = verify;
+        embed_input = visual;
         width[0] = gw;
         width[1] = lw;
         graph_ctx = context(12 * MiB);
@@ -234,6 +259,7 @@ struct Stage {
             return t;
         };
         pos = in(GGML_TYPE_I32, n);
+        scatter = scratch[0] && gw > m.slots(true) ? in(GGML_TYPE_I64, m.slots(true)) : nullptr;
         rows[0] = rows[1] = mask[0] = mask[1] = nullptr;
         for (int i = part.first; i < part.end; ++i) {
             int k = m.local[i];
@@ -247,11 +273,15 @@ struct Stage {
         };
         Tensor x;
         if (part.first == 0) {
-            input = in(GGML_TYPE_I32, n);
-            x = ggml_rms_norm(c, ggml_get_rows(c, w.at("token_embd.weight"), input), m.eps);
+            input = visual ? in(GGML_TYPE_F32, E, n) : in(GGML_TYPE_I32, n);
+            x = ggml_rms_norm(c, visual ? input : ggml_get_rows(c, w.at("token_embd.weight"), input), m.eps);
         } else
             x = input = in(GGML_TYPE_F32, E, n);
         for (int i = part.first; i < part.end; ++i) {
+            if (m.draft && i % 12 == 2) {
+                tap[i / 12] = x;
+                ggml_set_output(x);
+            }
             int sw = m.local[i];
             auto p = prefix(i);
             auto mm = [&](const char *name, Tensor a) {
@@ -272,6 +302,10 @@ struct Stage {
             auto store = [&](Tensor dest, Tensor src) {
                 auto updated = ggml_set_rows(c, dest, ggml_reshape_2d(c, src, D * KV, n), rows[sw]);
                 ggml_build_forward_expand(graph, updated);
+                if (sw && scatter) {
+                    updated = ggml_set_rows(c, scratch[dest == values[i]], updated, scatter);
+                    ggml_build_forward_expand(graph, updated);
+                }
                 auto view = ggml_view_3d(c, updated, D, KV, width[sw], D * sizeof(uint16_t),
                                          D * KV * sizeof(uint16_t), 0);
                 return ggml_permute(c, view, 0, 2, 1, 3);
@@ -281,9 +315,11 @@ struct Stage {
             auto attn = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), ck, cv, mask[sw],
                                             1.f / sqrtf(D), 0, 0);
             ggml_prec_set_acc(attn, GGML_PREC_F32);
+            if (sw && scatter)
+                ggml_build_forward_expand(graph, attn);
             auto attended = ggml_reshape_2d(c, attn, D * H, n);
             // At the last layer only the final token needs a gate, output projection and MLP.
-            if (i == N - 1 && n > 1) {
+            if (i == N - 1 && n > 1 && !verify) {
                 auto last = [&](Tensor t) {
                     return ggml_view_2d(c, t, t->ne[0], 1, t->nb[1], t->nb[1] * (n - 1));
                 };
@@ -316,17 +352,27 @@ struct Stage {
         want_logits = output;
         batch = n;
     }
-    void compute(span<const int32_t> ids, int start, Tensor previous, bool output) {
+    void compute(span<const int32_t> ids, int start, Tensor previous, bool output, bool verify,
+                 span<const float> media) {
         int n = ids.size(), end = start + n;
-        build(n, end, output);
+        build(n, end, output, verify, !previous && !media.empty());
         if (previous)
             ggml_backend_tensor_copy(previous, input);
+        else if (!media.empty())
+            ggml_backend_tensor_set(input, media.data(), 0, media.size_bytes());
         else
             ggml_backend_tensor_set(input, ids.data(), 0, ids.size_bytes());
         Tokens positions(n);
         iota(positions.begin(), positions.end(), start);
         if (rows[1])
             ggml_backend_tensor_set(pos, positions.data(), 0, n * sizeof(int));
+        if (scatter) {
+            int cap = m.slots(true);
+            vector<int64_t> at(cap);
+            for (int i = end - cap; i < end; ++i)
+                at[i % cap] = i;
+            ggml_backend_tensor_set(scatter, at.data(), 0, cap * sizeof(int64_t));
+        }
         for (int k = 0; k < 2; ++k)
             if (rows[k]) {
                 const int size = width[k];
@@ -334,7 +380,7 @@ struct Stage {
                 vector<uint16_t> bias(size_t(n) * size, 0xfc00); // -infinity in fp16
                 for (int j = 0; j < n; ++j) {
                     const int t = start + j;
-                    index[j] = t;
+                    index[j] = t % m.slots(k);
                     int first = k ? max(t - W + 1, 0) : 0;
                     auto row = bias.begin() + size_t(j) * size;
                     fill(row + first, row + t + 1, 0);
@@ -346,18 +392,29 @@ struct Stage {
     }
 };
 
+#include "draft.hpp"
+#include "vision.hpp"
+
 Engine::Engine(const Model &m, const vector<Part> &plan) {
     for (auto p : plan) {
         stages.push_back(make_unique<Stage>(m, p));
+        if (m.vision && !p.first)
+            vision = make_unique<Vision>(*m.vision, stages.back()->backend.get());
+        if (m.draft && p.end == N)
+            draft = make_unique<Draft>(m, stages.back()->backend.get(), stages.back()->w.at("output.weight"));
         ggml_backend_dev_props props{};
         ggml_backend_dev_get_props(ggml_backend_get_device(stages.back()->backend.get()), &props);
         cout << "VRAM dev=" << p.gpu << " pci=" << (props.device_id ? props.device_id : "-")
              << " total=" << props.memory_total << " free=" << props.memory_free << " weights=" << p.weights
-             << " kv=" << p.cache << " layers=" << p.first << "-" << p.end - 1 << endl;
+             << " drafter=" << (p.end == N ? m.draft_bytes : 0)
+             << " vision_own=" << (p.first == 0 ? m.vision_bytes : 0) << " kv=" << p.cache
+             << " layers=" << p.first << "-" << p.end - 1 << endl;
     }
 }
 Engine::~Engine() = default;
-vector<float> Engine::run(span<const int32_t> ids, int start, bool logits) {
+vector<float> Engine::run(span<const int32_t> ids, int start, bool logits, bool verify,
+                          span<const float> media) {
+    check(media.empty() || media.size() == ids.size() * E, "bad media batch");
     auto &opt = stages.front()->m.opt;
     check(!ids.empty() && ids.size() <= size_t(opt.chunk) && start >= 0 &&
               ids.size() + start <= size_t(opt.ctx),
@@ -366,14 +423,36 @@ vector<float> Engine::run(span<const int32_t> ids, int start, bool logits) {
         check(id >= 0 && id < V, "token out of range");
     Tensor prev = nullptr;
     for (auto &s : stages) {
-        s->compute(ids, start, prev, logits && s->part.end == N);
+        s->compute(ids, start, prev, logits && s->part.end == N, verify, media);
         prev = s->result;
     }
+    if (!verify)
+        commit(start, ids.size());
     if (!logits)
         return {};
-    vector<float> out(V);
+    vector<float> out(V * (verify ? ids.size() : 1));
     ggml_backend_tensor_get(prev, out.data(), 0, out.size() * sizeof(float));
     check(all_of(out.begin(), out.end(), [](float v) { return isfinite(v); }), "nonfinite logits");
     return out;
+}
+vector<float> Engine::encode(int width, int height, int frames, span<const uint8_t> rgb) {
+    check(bool(vision), "Glimmer vision requires --mmproj");
+    return vision->encode(width, height, frames, rgb);
+}
+Tokens Engine::predict(int anchor, int start, int count) {
+    return draft->predict(anchor, start, count, stages.front()->m.opt.pmin);
+}
+void Engine::commit(int pos, int n) {
+    if (!draft || !n)
+        return;
+    vector<float> features(size_t(n) * 5 * E), tmp(size_t(n) * E);
+    for (auto &s : stages)
+        for (int j = 0; j < 5; ++j)
+            if (auto t = s->tap[j]) {
+                ggml_backend_tensor_get(t, tmp.data(), 0, tmp.size() * sizeof(float));
+                for (int i = 0; i < n; ++i)
+                    copy_n(tmp.data() + i * E, E, features.data() + (5 * i + j) * E);
+            }
+    draft->inject(features, pos, n);
 }
 } // namespace glimmer

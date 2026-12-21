@@ -1,4 +1,4 @@
-# Muse Glimmer text engine
+# Muse Glimmer 1.5 30B
 
 The Linux CUDA engine builds the GGML core and CUDA backend from the sources in
 `third_party/ggml-glimmer` and links them statically. It needs a CUDA toolkit including
@@ -24,10 +24,46 @@ a JSON profile and launcher. For a noninteractive setup use
 ./maya.sh --setup --yes --no-start --model glimmer --model-dir "$M" --gpu 0 --context 8192
 ~~~
 
-For BF16 select enough cards to hold all weights, KV and temporary buffers.
-The runtime splits contiguous layers. The current text implementation uses full F16 storage
-for both global and sliding layers, with an attention mask of 2048 tokens for the latter.
-There is no draft or vision support in this build.
+## DFlash-2 and visual inputs
+
+In Setup choose **Add downloaded model**, select the main GGUF and review the
+Drafter and Vision rows. Setup recognizes files by their metadata and shapes.
+Choose **None** to disable either component. **Link files** creates symlinks.
+For unattended setup, set D to the compatible Glimmer DFlash-2 GGUF and P to
+the Glimmer 1.5 BF16 projector. Either optional path also accepts `off`.
+
+~~~sh
+./maya.sh --setup --yes --no-start --model glimmer --model-dir "$M" --gpu 0 --context 8192 \
+    --glimmer-draft "$D" --glimmer-mmproj "$P"
+"$T/build/maya-glimmer" --plan --model "$M" --gpus 0 --max-context 131072 \
+    --dflash "$D" --spec-draft-n-max 4 --mmproj "$P"
+~~~
+
+The engine splits contiguous layers. Select enough cards for all weights, KV
+and temporary buffers. The first GPU hosts the vision encoder. The last GPU
+hosts DFlash-2 and the target output matrix. Tested target formats are BF16,
+Q8_0 and UD-Q4_K_XL. Tested draft formats are Q4_K_M, Q8_0 and BF16.
+
+* Drafting is optional. With a drafter, each step proposes up to
+  `--spec-draft-n-max` tokens (1–15, default 4, below the prompt chunk size).
+  The optional confidence cutoff `--spec-draft-p-min` ranges from 0 to 1 and
+  defaults to 0. Only target samples are emitted. Batched CUDA arithmetic can
+  change a near-tied choice relative to one-token decoding.
+* The projector enables images and video on the same server. Setup installs
+  Pillow and PyAV when selected. The server samples around two frames per
+  second, up to 600 frames, and passes pairs in temporal order. A still
+  image uses up to 1024 visual tokens and a pair up to 256, plus delimiters
+  and timestamps. Video input accepts MP4/MOV, WebM/MKV and AVI.
+* The engine always uses F16 KV. All 13 global layers keep the full prefix.
+  The 39 sliding layers retain a 2048-token window plus space for one prompt
+  chunk and speculative rollback. At the default 512-token chunk this uses
+  2816 slots per local layer. Each GPU with compact layers also shares a
+  full-length workspace between those layers to preserve the reduction
+  order. At 128K on one GPU this totals about 1.85 GiB for target KV and
+  workspace. Use `--swa-full` to compare with the 6.50 GiB full-cache path.
+* Exact text repeats reuse cached prompt logits while the window is valid.
+  Edits resume at a complete prompt chunk or rebuild from the start when
+  necessary. A new media request always re-encodes its inputs.
 
 ## Optional reference comparison
 
@@ -55,5 +91,16 @@ tokens, final-position logits, prefix reuse, STOP and repeatability with an expl
 Its short decode rates exclude the first token. The reference also processes the last
 generated token, so timing comparisons are approximate.
 
+To include optional components in parity.py pass `--dflash "$D" --mmproj "$P"`.
+The projection test uses synthetic RGB data, including two different video
+frames. The reference receives the same resized pixels as the native engine.
+
+~~~sh
+g++ -O3 -std=c++17 tests/glimmer/vision_reference.cpp -I"$L/tools/mtmd" -I"$L/include" \
+    -I"$L/ggml/include" -L"$L/build/bin" -Wl,-rpath,"$L/build/bin" \
+    -lmtmd -lllama -lggml -lggml-base -o "$T/vision-reference"
+python tests/glimmer/vision_parity.py "$T/build/maya-glimmer" "$T/vision-reference" "$M" "$P"
+~~~
+
 For frontend tests point GLIMMER_TOKENIZER at the tokenizer directory in the setup profile
-and run python -m unittest serve.test_glimmer_frontend.
+and run python -m unittest serve.test_glimmer_frontend serve.test_glimmer_vision.
