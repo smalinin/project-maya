@@ -29,7 +29,7 @@ Adds interactive setup for downloaded GGUF models, including directory/file brow
 - [DeepSeek-V4.1-Flash-1017 — MXFP4]
 - [DeepSeek-V4.1-Flash-1017 — Q3_K]
 
-- [DeepSeek-V4.1-Flash-1214 — MXFP4 ](https://huggingface.co/heabsy/DeepSeek-V4.1-Flash-1214-Uncensored-GGUF)
+- [DeepSeek-V4.1-Flash-1214-Uncensored — MXFP4 ](https://huggingface.co/heabsy/DeepSeek-V4.1-Flash-1214-Uncensored-GGUF)
 
 - [Qwen3.8-Flash-Next-Uncensored — Q8_0](https://huggingface.co/orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF)
 - [Qwen3.8-Flash-Next -- Q8_0](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/Q8_0)
