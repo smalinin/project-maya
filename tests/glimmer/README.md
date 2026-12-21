@@ -65,6 +65,46 @@ Q8_0 and UD-Q4_K_XL. Tested draft formats are Q4_K_M, Q8_0 and BF16.
   Edits resume at a complete prompt chunk or rebuild from the start when
   necessary. A new media request always re-encodes its inputs.
 
+## Concurrent requests
+
+Choose **Answers at once** in Setup or in the web model settings. The default
+is one request. Use `--parallel 2` in Setup or on the generated launcher for
+two independent conversations in the same process. A launcher override is
+saved in the profile. The allowed range is 1–8.
+
+~~~sh
+./maya.sh --setup --yes --no-start --model glimmer --model-dir "$M" --gpu 0 --context 8192 \
+    --parallel 2 --glimmer-draft "$D" --glimmer-mmproj "$P"
+"$T/build/maya-glimmer" --plan --parallel 2 --model "$M" --max-context 131072 \
+    --dflash "$D" --mmproj "$P"
+~~~
+
+The main GGUF, drafter and projector weights are loaded once. Every slot has
+its own CUDA streams, graphs, working buffers, full configured context and
+draft state. For example, two 128K slots on one GPU use about 3.71 GiB for
+the target KV caches and their shared-per-layer scratch space combined.
+Other allocations, including the draft caches, are additional. Use `--plan`
+to check the selected GPUs first. Concurrent requests compete for GPU
+bandwidth and may each generate more slowly than a single request.
+
+Maya automatically selects an idle slot with the longest reusable prefix.
+Use the zero-based `id_slot` field on `/v1/chat/completions` to pin a
+request. Requests pinned to the same slot wait for their turn. Additional
+requests beyond the configured limit wait on the server. With more than one
+slot, the native protocol advertises `multi=N` and tags every progress, token,
+error and completion line with the request ID. `STOP <rid>` cancels only that
+request. `STOP` cancels all current requests. Binary debug dumps require one
+slot.
+
+To test concurrent generation, cache isolation and cancellation, use the
+`.ids` file from the reference test below. Optional flags are forwarded to
+the engine.
+
+~~~sh
+python tests/glimmer/parallel.py "$T/build/maya-glimmer" "$M" "$T/vector.ids" \
+    --parallel 2 --dflash "$D" --mmproj "$P"
+~~~
+
 ## Optional reference comparison
 
 Only the comparison program needs llama.cpp. Set L to the b13494 checkout with its

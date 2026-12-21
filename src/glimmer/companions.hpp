@@ -119,8 +119,12 @@ struct Network {
     Context graph_ctx{nullptr, ggml_free};
     ggml_context *c = nullptr;
     ggml_cgraph *graph = nullptr;
-    Network(const Companion &m, ggml_backend_t backend) : model(m), gpu(backend) {
+    Network(const Companion &m, ggml_backend_t backend, const Network *owner) : model(m), gpu(backend) {
         alloc.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu)));
+        if (owner) {
+            borrow_weights(tensors.get(), w, owner->w);
+            return;
+        }
         for (auto &t : m.file.tensors()) {
             vector<int64_t> shape(t.shape.begin(), t.shape.end());
             auto a = ggml_new_tensor(tensors.get(), ggml_type(t.type), shape.size(), shape.data());

@@ -119,6 +119,21 @@ class GlimmerVision(unittest.TestCase):
         with self.assertRaises(ValueError):
             models.apply(off, {"draft": "dflash2"})
 
+    def test_parallel_contexts(self):
+        cfg = {"exe": "/build/maya-glimmer", "gpu": [0],
+               "args": ["--serve", "--model", "model.gguf", "--max-context", "131072"]}
+        self.assertEqual(models.settings_of(cfg)["parallel"], 1)
+        for count in (2, 8, 1):
+            cfg = models.apply(cfg, {"parallel": count})
+            self.assertEqual(cfg["args"].count("--parallel"), 1)
+            self.assertEqual(models.settings_of(cfg)["parallel"], count)
+            self.assertEqual(models.settings_of(cfg)["context"], 131072)
+        for count in (0, 9, True, None, 2.5):
+            with self.assertRaises(ValueError):
+                models.apply(cfg, {"parallel": count})
+        self.assertEqual(glimmer_link.kv_gib(131072, 1, parallel=2), 2*glimmer_link.kv_gib(131072, 1))
+        self.assertEqual(glimmer_link.kv_gib(131072, 1, parallel=2, full=True), 13.)
+
     def test_setup_selection(self):
         api = Mock()
         api.review_path.side_effect = lambda path, src: path.name

@@ -7,8 +7,8 @@ struct Draft : Network {
     const maya::GgufFile &target;
     int capacity;
     float eps;
-    Draft(const Model &m, ggml_backend_t backend, Tensor out)
-        : Network(*m.draft, backend), head(out), target(m.file), capacity(m.opt.ring()),
+    Draft(const Model &m, ggml_backend_t backend, Tensor out, const Draft *owner)
+        : Network(*m.draft, backend, owner), head(out), target(m.file), capacity(m.opt.ring()),
           eps(model.file.metadata().at("dflash.attention.layer_norm_rms_epsilon").num()) {
         for (int i = 0; i < F; i++) {
             key[i] = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F16, A, capacity);

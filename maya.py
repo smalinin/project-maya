@@ -3395,11 +3395,11 @@ def setup_title(cfg: dict) -> str:
 # --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
 # parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step)
-PARALLEL_FAMILIES = ("glm", "glm53", "deepseek", "minimax", "qwen4moe")
+PARALLEL_FAMILIES = ("glm", "glm53", "deepseek", "minimax", "qwen4moe", "glimmer")
 
 
 def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
-    """Whether --parallel is a setting of this model: GLM-5.3-Flash, DeepSeek, MiniMax, and Inkling 2 Mini (from the
+    """Whether --parallel is a setting of this model: GLM, DeepSeek, MiniMax, Qwen4, Glimmer and Inkling 2 Mini (from the
     config when there is one, else from the setup's options) - not Inkling 2 Small, whose engine runs it only where
     every expert stays on one GPU, which Maya has not run Small on."""
     if family == "ik2":
@@ -3414,7 +3414,7 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
         ik2 = (ik2_cfg_shown(cfg) if cfg is not None else ik2_shown(a)) if family == "ik2" else None
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
             HY4_FULL if family == "hy4_full" else IK2_SMALL if family == "ik2_small" else ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else NEMOCHONK_SHOWN if family == "nemochonk" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN} and "
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Muse Glimmer, {IK2_SHOWN} and "
              f"{QWEN4_SHOWN}; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
@@ -18584,7 +18584,8 @@ def main() -> int:
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
+                    help="Muse Glimmer runs up to N simultaneous requests with shared weights and a full context per "
+                         "request. GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
                          "requests at once (1-8, default 1), kept in the config: they are decoded together, more "
                          "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
                          "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "

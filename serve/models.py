@@ -855,7 +855,8 @@ def settings_of(cfg: dict) -> dict:
            # (refusal ablation: the default for requests that leave `ablate` out - ablate_default)
            "ablate": ablate_default(cfg)}
     if family(cfg) == "glimmer":
-        out.update(images=bool(flag(args, "--mmproj")), draft="dflash2" if flag(args, "--dflash") else "none",
+        out.update(parallel=_int(flag(args, "--parallel"), 1),
+                   images=bool(flag(args, "--mmproj")), draft="dflash2" if flag(args, "--dflash") else "none",
                    kv="f16", prefill_chunk=_int(flag(args, "--chunk"), 512),
                    draft_max_tokens=_int(flag(args, "--spec-draft-n-max"), 4),
                    reserve_mib=_int(flag(args, "--reserve-mib"), 1024))
@@ -1030,7 +1031,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     fam = family(cfg)
     ds4 = fam == "deepseek"
     known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS, "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS,
-             "glimmer": ("context", "gpus", "env", "draft", "images", "kv", "prefill_chunk", "reserve_mib",
+             "glimmer": ("context", "gpus", "env", "draft", "images", "kv", "prefill_chunk", "reserve_mib", "parallel",
                          "draft_max_tokens"),
              "nemochonk": NEMOCHONK_KEYS, "ergo": ("context","gpus","env","draft"),
              "step5": ("context","gpus","env","draft","images","kv","kv_swa","kv_csa","prefill_chunk","cpu_threads","reserve_mib")}.get(fam, GLM_KEYS)
@@ -1227,6 +1228,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         else:
             out.pop("env", None)
     elif fam == "glimmer":
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par)
         if s["draft"] not in can["draft"] or s["kv"] != "f16" or not isinstance(s["images"], bool):
             raise ValueError("Glimmer needs F16 KV and a linked DFlash-2 file for drafting")
         for opt, key, enable in (("--dflash", "local_drafter", s["draft"] == "dflash2"),

@@ -1,4 +1,6 @@
 #include "model.hpp"
+#include <algorithm>
+#include <charconv>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -18,7 +20,25 @@ using Clock = chrono::steady_clock;
 static double elapsed(Clock::time_point t) {
     return chrono::duration<double, milli>(Clock::now() - t).count();
 }
+static int64_t number(string_view text, const char *what) {
+    int64_t n;
+    auto end = text.data() + text.size();
+    auto result = from_chars(text.data(), end, n);
+    if (result.ec != errc{} || result.ptr != end || n < 0)
+        throw runtime_error(string("invalid ") + what);
+    return n;
+}
+static mutex output_lock;
+template <class... Args> static void reply(const char *kind, int64_t rid, const Args &...values) {
+    lock_guard guard(output_lock);
+    cout << kind;
+    if (rid >= 0)
+        cout << " " << rid;
+    ((cout << " " << values), ...);
+    cout << endl;
+}
 struct Request {
+    int slot = -1;
     Tokens ids;
     string media;
     int limit = 0, top_k = 64;
@@ -42,7 +62,12 @@ struct Request {
                 continue;
             }
             string k = s.substr(0, p), v = s.substr(p + 1);
-            if (k == "temperature")
+            if (k == "slot") {
+                auto index = number(v, "slot");
+                if (index >= 8)
+                    throw runtime_error("slot out of range");
+                slot = int(index);
+            } else if (k == "temperature")
                 temp = stof(v);
             else if (k == "seed")
                 gen.seed(stoul(v));
@@ -53,8 +78,9 @@ struct Request {
             else if (k == "min_p")
                 min_p = stof(v);
         }
-        if (ids.empty() || !(temp >= 0 && isfinite(temp) && top_k >= 0 && top_p > 0 && top_p <= 1 &&
-                             min_p >= 0 && min_p <= 1))
+        if (path || ids.empty() ||
+            !(temp >= 0 && isfinite(temp) && top_k >= 0 && top_p > 0 && top_p <= 1 && min_p >= 0 &&
+              min_p <= 1))
             throw runtime_error("invalid prompt or sampling parameters");
     }
     int sample(span<const float> x) {
@@ -129,6 +155,15 @@ struct Media {
     }
 };
 
+struct Completion {
+    int produced, prompt;
+    double pp_ms, tg_ms;
+    string reason;
+    int kept, offered, reused;
+    void send(int64_t rid) const {
+        reply("DONE", rid, produced, prompt, pp_ms, tg_ms, reason, kept, offered, reused, 0, 0);
+    }
+};
 struct Session {
     Engine &engine;
     const Options &opt;
@@ -136,13 +171,15 @@ struct Session {
     ofstream trace, vision_trace;
     int high_water = 0, prompt_size = 0;
     vector<float> prompt_logits;
-    void generate(Request r, atomic<bool> &cancel) {
-        int n = r.ids.size();
-        if (n >= opt.ctx)
-            throw runtime_error("prompt exceeds context");
-        Media media(r.media, r.ids);
+    void reset() {
+        history.clear();
+        prompt_logits.clear();
+        prompt_size = high_water = 0;
+    }
+    int reusable(const Request &r) const {
         if (!r.media.empty())
-            history.clear();
+            return 0;
+        int n = r.ids.size();
         int reuse = 0;
         while (reuse < n && reuse < prompt_size && reuse < int(history.size()) &&
                history[reuse] == r.ids[reuse])
@@ -153,6 +190,14 @@ struct Session {
             reuse = min(reuse, n - 1) / opt.chunk * opt.chunk;
         if ((!opt.full || !opt.draft.empty()) && high_water - max(0, reuse - W + 1) > opt.ring())
             reuse = 0;
+        return reuse;
+    }
+    Completion generate(Request r, atomic<bool> &cancel, int64_t rid = -1) {
+        int n = r.ids.size();
+        if (n >= opt.ctx)
+            throw runtime_error("prompt exceeds context");
+        Media media(r.media, r.ids);
+        int reuse = reusable(r);
         if (!reuse)
             high_water = 0;
         history.resize(reuse);
@@ -160,7 +205,7 @@ struct Session {
         vector<float> x;
         if (reuse == n) {
             x = prompt_logits;
-            cout << "PP " << n << " " << n << " 0 0 " << n << endl;
+            reply("PP", rid, n, n, 0, 0, n);
         }
         prompt_logits.clear();
         prompt_size = 0;
@@ -191,8 +236,7 @@ struct Session {
             history.insert(history.end(), input.begin(), input.end());
             i += count;
             double m = elapsed(t);
-            cout << "PP " << i << " " << n << " " << m << " " << 1000 * (i - reuse) / max(m, .001) << " "
-                 << reuse << endl;
+            reply("PP", rid, i, n, m, 1000 * (i - reuse) / max(m, .001), reuse);
         }
         double pp = elapsed(t);
         if (!cancel && r.media.empty()) {
@@ -209,7 +253,7 @@ struct Session {
         int max_new = min(r.limit ? r.limit : opt.ctx - n, opt.ctx - n);
         int kept = 0, offered = 0;
         auto emit = [&](int token) {
-            cout << "T " << token << endl;
+            reply("T", rid, token);
             ++produced;
             if (token == 200001 || token == 200008)
                 why = "stop";
@@ -261,69 +305,166 @@ struct Session {
         high_water = max(high_water, int(history.size()));
         if (!r.media.empty())
             history.clear();
-        cout << "DONE " << produced << " " << n << " " << pp << " " << elapsed(t) << " "
-             << (cancel ? "cancel" : why) << " " << kept << " " << offered << " " << reuse << " 0 0" << endl;
+        return {produced, n, pp, elapsed(t), cancel ? "cancel" : why, kept, offered, reuse};
     }
 };
-static void serve(Session &session) {
+// The stdin reader assigns work to idle contexts. Workers only share immutable
+// device weights and this short admission lock, never an inference lock.
+struct Job {
+    Request request;
+    int64_t rid;
+    atomic<bool> cancel{false};
+    Job(string const &cmd, int64_t id) : request(cmd), rid(id) {}
+};
+struct Slot {
+    Session session;
+    shared_ptr<Job> job;
+    uint64_t last = 0;
+    Slot(Engine &engine, const Options &opt) : session{engine, opt} {}
+};
+struct Pool {
     mutex lock;
     condition_variable cv;
-    using Stop = shared_ptr<atomic<bool>>;
-    deque<pair<string, Stop>> requests;
-    bool eof = false;
-    thread reader([&] {
-        Stop last;
-        for (string line; getline(cin, line);) {
-            if (line == "STOP") {
-                if (last)
-                    *last = true;
+    vector<Slot> slots;
+    deque<shared_ptr<Job>> pending;
+    bool closed = false;
+    uint64_t clock = 0;
+
+    // Called with lock held. Histories are examined only while a slot is idle.
+    void assign() {
+        for (auto it = pending.begin(); it != pending.end();) {
+            auto &req = (*it)->request;
+            Slot *best = nullptr;
+            int score = -1;
+            for (int i = 0; i < int(slots.size()); ++i) {
+                auto &slot = slots[i];
+                if (slot.job || (req.slot >= 0 && req.slot != i))
+                    continue;
+                int reuse = slot.session.reusable(req);
+                if (!best || reuse > score || (reuse == score && slot.last < best->last)) {
+                    score = reuse;
+                    best = &slot;
+                }
+            }
+            if (!best) {
+                ++it;
                 continue;
             }
-            if (line == "QUIT")
-                break;
-            last = make_shared<atomic<bool>>(false);
-            {
-                lock_guard g(lock);
-                requests.emplace_back(move(line), last);
-            }
-            cv.notify_one();
+            best->job = *it;
+            best->last = ++clock;
+            it = pending.erase(it);
         }
-        {
-            lock_guard g(lock);
-            eof = true;
-        }
-        cv.notify_one();
-    });
-    cout << "INFO engine_kind=glimmer kv=f16 dflash=" << (!session.opt.draft.empty())
-         << " spec=" << (session.opt.draft.empty() ? 0 : session.opt.nmax)
-         << (session.opt.vision.empty() ? "" : " vision=glimmer") << " layers=52 swa=2048\nREADY "
-         << session.opt.ctx << " stop" << endl;
-    for (;;) {
+        cv.notify_all();
+    }
+    void worker(Slot &slot) {
         unique_lock guard(lock);
-        cv.wait(guard, [&] { return eof || !requests.empty(); });
-        if (requests.empty())
-            break;
-        auto [cmd, stop] = move(requests.front());
-        requests.pop_front();
-        guard.unlock();
-        if (cmd == "RESET") {
-            session.history.clear();
-            session.prompt_logits.clear();
-            session.prompt_size = 0;
-            cout << "OK" << endl;
-            continue;
-        }
-        try {
-            session.generate(Request(cmd), *stop);
-        } catch (const exception &e) {
-            session.history.clear();
-            session.prompt_logits.clear();
-            session.prompt_size = 0;
-            cout << "ERR " << e.what() << "\nDONE 0 0 0 0 error 0 0 0 0 0" << endl;
+        for (;;) {
+            cv.wait(guard, [&] { return closed || slot.job; });
+            if (!slot.job)
+                return;
+            auto job = slot.job;
+            guard.unlock();
+            try {
+                auto done = slot.session.generate(move(job->request), job->cancel, job->rid);
+                // Admission after DONE must see this slot's updated prefix.
+                guard.lock();
+                done.send(job->rid);
+            } catch (const exception &e) {
+                if (!guard.owns_lock())
+                    guard.lock();
+                slot.session.reset();
+                reply("ERR", job->rid, e.what());
+                reply("DONE", job->rid, "0 0 0 0 error 0 0 0 0 0");
+            }
+            slot.job.reset();
+            assign();
         }
     }
-    reader.join();
-}
+    void stop(int64_t id) {
+        for (auto &slot : slots)
+            if (slot.job && (id < 0 || slot.job->rid == id))
+                slot.job->cancel = true;
+        for (auto it = pending.begin(); it != pending.end();) {
+            if (id >= 0 && (*it)->rid != id) {
+                ++it;
+                continue;
+            }
+            reply("DONE", (*it)->rid, 0, (*it)->request.ids.size(), "0 0 cancel 0 0 0 0 0");
+            it = pending.erase(it);
+        }
+    }
+    void read(bool multi) {
+        for (string line; getline(cin, line);) {
+            if (line == "QUIT")
+                break;
+            if (line == "RESET") {
+                unique_lock guard(lock);
+                cv.wait(guard, [&] {
+                    return pending.empty() &&
+                           none_of(slots.begin(), slots.end(), [](auto &s) { return s.job != nullptr; });
+                });
+                for (auto &s : slots)
+                    s.session.reset();
+                cout << "OK" << endl;
+                continue;
+            }
+            int64_t id = -1;
+            try {
+                if (line == "STOP" || line.starts_with("STOP ")) {
+                    if (multi && line != "STOP")
+                        id = number(line.substr(5), "STOP request ID");
+                    lock_guard guard(lock);
+                    stop(id);
+                    continue;
+                }
+                if (multi) {
+                    auto pos = line.find(" rid=");
+                    if (pos == string::npos)
+                        throw runtime_error("parallel GEN needs rid=<id>");
+                    pos += 5;
+                    id = number(line.substr(pos, line.find(' ', pos) - pos), "request ID");
+                }
+                auto job = make_shared<Job>(line, id);
+                if (job->request.slot >= int(slots.size()))
+                    throw runtime_error("slot out of range");
+                lock_guard guard(lock);
+                pending.push_back(move(job));
+                assign();
+            } catch (const exception &e) {
+                reply("ERR", id, e.what());
+                if (id >= 0 || !multi)
+                    reply("DONE", id, "0 0 0 0 error 0 0 0 0 0");
+            }
+        }
+    }
+    void serve(const Options &opt) {
+        cin.tie(nullptr);
+        vector<jthread> workers;
+        auto shutdown = [&] {
+            lock_guard guard(lock);
+            closed = true;
+            cv.notify_all();
+        };
+        try {
+            for (auto &slot : slots)
+                workers.emplace_back([this, &slot] { worker(slot); });
+            bool multi = slots.size() > 1;
+            cout << "INFO engine_kind=glimmer kv=f16 dflash=" << (!opt.draft.empty())
+                 << " spec=" << (opt.draft.empty() ? 0 : opt.nmax)
+                 << (opt.vision.empty() ? "" : " vision=glimmer")
+                 << " layers=52 swa=2048 slot=1 parallel=" << slots.size() << "\nREADY " << opt.ctx
+                 << " stop";
+            if (multi)
+                cout << " multi=" << slots.size();
+            cout << endl;
+            read(multi);
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+        shutdown();
+    }
+};
 } // namespace glimmer
 int main(int argc, char **argv) {
     using namespace glimmer;
@@ -341,7 +482,8 @@ int main(int argc, char **argv) {
             if (k == "--help") {
                 cout << "maya-glimmer --model FILE --check|--info|--plan|--serve|--ids CSV [--max-new N] "
                         "[--gpus 0,1] [--layer-split "
-                        "auto|COUNTS] [--max-context N] [--chunk N] [--kv f16] [--reserve-mib N] "
+                        "auto|COUNTS] [--max-context N] [--parallel 1..8] [--chunk N] [--kv f16] "
+                        "[--reserve-mib N] "
                         "[--swa-full] [--dflash FILE --spec-draft-n-max 4 --spec-draft-p-min 0] [--mmproj "
                         "FILE] [--dump-logits FILE] [--dump-vision FILE]\n";
                 return 0;
@@ -365,7 +507,12 @@ int main(int argc, char **argv) {
                 opt.devices = parse_numbers(value());
             else if (k == "--layer-split")
                 opt.split = value();
-            else if (k == "--max-context")
+            else if (k == "--parallel") {
+                auto count = number(value(), "parallel count");
+                if (count < 1 || count > 8)
+                    throw runtime_error("expected --parallel 1..8");
+                opt.parallel = int(count);
+            } else if (k == "--max-context")
                 opt.ctx = stoi(value());
             else if (k == "--reserve-mib")
                 opt.reserve = stoi(value());
@@ -387,6 +534,8 @@ int main(int argc, char **argv) {
         }
         if (opt.path.empty() || mode.empty())
             throw runtime_error("use --help for usage");
+        if (opt.parallel > 1 && (mode == "--ids" || !trace.empty() || !vision_trace.empty()))
+            throw runtime_error("--ids and binary dumps require --parallel 1");
         Model m(opt);
         cerr << "Muse Glimmer: " << m.file.tensors().size() << " tensors, "
              << count(m.local, m.local + N, true) << " SWA, " << opt.ctx << " context\n";
@@ -402,7 +551,15 @@ int main(int argc, char **argv) {
             return 0;
         }
         Engine engine(m, plan);
-        Session session{engine, opt, {}, {}, {}, 0, 0, {}};
+        vector<unique_ptr<Engine>> extra;
+        Pool pool;
+        pool.slots.emplace_back(engine, opt);
+        for (int i = 1; i < opt.parallel; ++i) {
+            extra.push_back(make_unique<Engine>(m, plan, &engine));
+            pool.slots.emplace_back(*extra.back(), opt);
+        }
+        engine.report();
+        auto &session = pool.slots.front().session;
         if (!vision_trace.empty()) {
             session.vision_trace.open(vision_trace, ios::binary);
             if (!session.vision_trace)
@@ -415,9 +572,9 @@ int main(int argc, char **argv) {
         }
         if (mode == "--ids") {
             atomic<bool> cancel{false};
-            session.generate(Request("GEN " + to_string(max_new) + " temperature=0 " + ids), cancel);
+            session.generate(Request("GEN " + to_string(max_new) + " temperature=0 " + ids), cancel).send(-1);
         } else {
-            serve(session);
+            pool.serve(opt);
         }
         return 0;
     } catch (const exception &e) {

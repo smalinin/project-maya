@@ -13,7 +13,7 @@ struct Options {
     bool full = false;
     // Leave room to roll back a partial prefill chunk and one verification block.
     int ring() const { return (W + chunk + 16 + 255) / 256 * 256; }
-    int nmax = 4;
+    int nmax = 4, parallel = 1;
     float pmin = 0;
 };
 struct Part {
@@ -42,8 +42,11 @@ class Engine {
     std::unique_ptr<Vision> vision;
 
   public:
-    explicit Engine(const Model &m, const std::vector<Part> &plan);
+    // Secondary execution contexts borrow immutable weights from the first,
+    // which must outlive them. CUDA streams, graphs and caches are private.
+    explicit Engine(const Model &m, const std::vector<Part> &plan, const Engine *owner = nullptr);
     ~Engine();
+    void report() const;
     std::vector<float> run(std::span<const int32_t> ids, int pos, bool logits = true, bool verify = false,
                            std::span<const float> media = {});
     std::vector<float> encode(int width, int height, int frames, std::span<const uint8_t> rgb);

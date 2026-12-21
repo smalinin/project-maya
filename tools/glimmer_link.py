@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def link(model, engine, directory, gpus, context, port, *, models_dir=None, setup_api=None, options=None,
-         drafter=None, vision=None):
+         drafter=None, vision=None, parallel=None):
     from tools import strata_tokenizer
 
     model, engine, directory = Path(model).absolute(), Path(engine).resolve(), Path(directory).resolve()
@@ -29,6 +29,8 @@ def link(model, engine, directory, gpus, context, port, *, models_dir=None, setu
     target = base / model.name
     cfgfile = directory / f"maya-glimmer-{name}.json"
     launcher = directory / f"run-glimmer-{name}.sh"
+    if parallel is not None and not 1 <= parallel <= 8:
+        raise ValueError("Glimmer supports 1 to 8 simultaneous answers")
     companions = {}
     check = [engine, "--model", model, "--max-context", str(context), "--check"]
     for flag, path in (("--dflash", drafter), ("--mmproj", vision)):
@@ -78,6 +80,10 @@ def link(model, engine, directory, gpus, context, port, *, models_dir=None, setu
         cfg.update(saved, exe=str(engine), gpu=gpus, port=port, installer=cfg["installer"],
                    tokenizer=str(tokenizer), chat_template=str(template))
     args = cfg["args"]
+    if "--parallel" not in args:
+        args.extend(["--parallel", str(parallel or 1)])
+    elif parallel is not None:
+        args[args.index("--parallel") + 1] = str(parallel)
     for flag, key in (("--dflash", "local_drafter"), ("--mmproj", "local_vision")):
         while flag in args:
             i = args.index(flag)
@@ -161,10 +167,11 @@ def review(api, src, found):
         chosen[role] = item
 
 
-def kv_gib(context, cards, chunk=512):
-    ring = min(context, (2048 + chunk + 16 + 255) // 256 * 256)
+def kv_gib(context, cards, chunk=512, parallel=1, full=False):
+    context = (context + 255) // 256 * 256
+    ring = context if full else min(context, (2048 + chunk + 16 + 255) // 256 * 256)
     work = min(39, cards)*context if ring < context else 0
-    return (13*context + 39*ring + work)/2**20
+    return parallel * (13*context + 39*ring + work)/2**20
 
 
 def build(api, rebuild=False, pc=None, host_compiler=None):
@@ -257,9 +264,23 @@ def setup(api, a, prev):
     api.step(2, "your choices")
     if a.kv not in (None, "auto", "f16"):
         api.fail("Glimmer supports --kv f16")
+    old_args = old.get("args", [])
+    parallel = a.parallel
+    if parallel is None:
+        previous = int(api.flag_value(old_args, "--parallel") or 1)
+        if a.yes:
+            parallel = previous
+        else:
+            parallel = 1 + api.choose("Answers at once?",
+                ["Each request has the full context and a private KV cache. Model weights are shared."],
+                [(str(n), None, f"Allow up to {n} simultaneous requests.") for n in range(1, 9)],
+                previous - 1, False)
+    chunk = int(api.flag_value(old_args, "--chunk") or 512)
+    full = "--swa-full" in old_args
     sizes = [8192 << i for i in range(8)]
     ctx = api.choose_context(a, int(api.flag_value(old.get("args", []), "--max-context") or 0),
-                             sizes, 8192, {n: f"{kv_gib(n, len(ids)):.2f} GiB compact F16 KV" for n in sizes})
+                             sizes, 8192, {n: f"{kv_gib(n, len(ids), chunk, parallel, full):.2f} GiB F16 KV total"
+                                           for n in sizes})
     api.step(3, "Python packages and build tools")
     packages = ["numpy", "jinja2", "regex", "pyyaml", "requests", "psutil", "jsonschema", "cmake"]
     if local["vision"]:
@@ -270,7 +291,8 @@ def setup(api, a, prev):
     api.step(5, "the local GGUF model")
     try:
         cfg, _ = link(model, engine, api.ROOT, ids, ctx, a.port or old.get("port", 8080),
-                      models_dir=models, setup_api=api, options=a, drafter=local["drafter"], vision=local["vision"])
+                      models_dir=models, setup_api=api, options=a, drafter=local["drafter"], vision=local["vision"],
+                      parallel=parallel)
     except (OSError, ValueError, subprocess.CalledProcessError) as e:
         api.fail(str(e))
     api.ok(f"config: {cfg}")
@@ -285,7 +307,9 @@ if __name__ == "__main__":
     ap.add_argument("--engine", type=Path, default=ROOT / "build-glimmer/maya-glimmer")
     ap.add_argument("--directory", type=Path, required=True)
     ap.add_argument("--gpus", default="0")
+    ap.add_argument("--parallel", type=int, choices=range(1, 9))
     ap.add_argument("--context", type=int, default=8192)
     ap.add_argument("--port", type=int, default=8080)
     a = ap.parse_args()
-    print(*link(a.model, a.engine, a.directory, [int(i) for i in a.gpus.split(",")], a.context, a.port, drafter=a.dflash, vision=a.mmproj), sep="\n")
+    print(*link(a.model, a.engine, a.directory, [int(i) for i in a.gpus.split(",")], a.context, a.port, drafter=a.dflash,
+                vision=a.mmproj, parallel=a.parallel), sep="\n")

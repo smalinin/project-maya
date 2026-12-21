@@ -38,6 +38,17 @@ static Context context(size_t bytes) {
     check(bool(c), "ggml_init failed");
     return c;
 }
+// GGML's graph traversal updates tensor flags. Share only device storage,
+// never a mutable tensor descriptor between concurrent graphs.
+static void borrow_weights(ggml_context *ctx, map<string, Tensor> &dest, const map<string, Tensor> &source) {
+    for (auto &[name, tensor] : source) {
+        auto copy = ggml_dup_tensor(ctx, tensor);
+        ggml_set_name(copy, name.c_str());
+        check(ggml_backend_tensor_alloc(tensor->buffer, copy, tensor->data) == GGML_STATUS_SUCCESS,
+              "cannot bind shared weight " + name);
+        dest.emplace(name, copy);
+    }
+}
 #include "companions.hpp"
 Model::Model(Options o) : opt(move(o)), file(opt.path) {
     const auto &md = file.metadata();
@@ -51,11 +62,12 @@ Model::Model(Options o) : opt(move(o)), file(opt.path) {
     check(opt.ctx > 0 && opt.ctx <= 1048576 && opt.ctx <= num("context_length") && opt.chunk > 0 &&
               opt.chunk <= 2048 && opt.reserve >= 0,
           "invalid context, chunk (1..2048) or VRAM reserve");
+    check(opt.parallel >= 1 && opt.parallel <= 8, "expected --parallel 1..8");
     if (!opt.draft.empty()) {
         check(opt.nmax >= 1 && opt.nmax <= 15 && opt.pmin >= 0 && opt.pmin <= 1 && opt.chunk > opt.nmax,
               "DFlash expects n-max 1..15 below chunk, p-min 0..1");
         draft = make_shared<Companion>(opt.draft, true);
-        draft_bytes = draft->bytes + uint64_t(5 * 1024 * 4) * opt.ring();
+        draft_bytes = draft->bytes + uint64_t(5 * 1024 * 4) * opt.ring() * opt.parallel;
     }
     if (!opt.vision.empty()) {
         vision = make_shared<Companion>(opt.vision, false);
@@ -120,20 +132,20 @@ vector<Part> Model::plan() const {
           "invalid GPU list");
     vector<uint64_t> room(n), cost(N);
     for (int i = 0; i < N; ++i)
-        cost[i] = bytes[i] + uint64_t(slots(local[i])) * KV * D * 4;
+        cost[i] = bytes[i] + uint64_t(slots(local[i])) * KV * D * 4 * opt.parallel;
     for (int i = 0; i < n; ++i) {
         int id = opt.devices[i];
         check(id >= 0 && id < ggml_backend_cuda_get_device_count(), "GPU not visible: " + to_string(id));
         size_t free, total;
         ggml_backend_cuda_get_device_memory(id, &free, &total);
-        uint64_t overhead = uint64_t(opt.reserve) * MiB + 512 * MiB +
-                            uint64_t(opt.chunk) * (4 * padded(opt.ctx) + 512 * 1024);
+        uint64_t workspace = 512 * MiB + uint64_t(opt.chunk) * (4 * padded(opt.ctx) + 512 * 1024);
         if (slots(true) < slots(false))
-            overhead += uint64_t(slots(false)) * D * KV * 4;
+            workspace += uint64_t(slots(false)) * D * KV * 4;
+        uint64_t overhead = uint64_t(opt.reserve) * MiB + workspace * opt.parallel;
         if (i == n - 1 && draft)
-            overhead += draft_bytes + 512 * MiB;
+            overhead += draft_bytes + 512 * MiB * opt.parallel;
         if (i == 0 && vision)
-            overhead += vision_bytes + 1536 * MiB;
+            overhead += vision_bytes + 1536 * MiB * opt.parallel;
         uint64_t fixed = overhead + (i == 0 ? emb : 0) + (i == n - 1 ? out : 0);
         check(free > fixed, "GPU " + to_string(id) + " lacks room for fixed weights and workspace");
         room[i] = free - fixed;
@@ -182,6 +194,7 @@ vector<Part> Model::plan() const {
         }
         if (slots(true) < slots(false) && any_of(local + i, local + j, [](bool b) { return b; }))
             part.cache += uint64_t(slots(false)) * D * KV * 4;
+        part.cache *= opt.parallel;
         j = i;
     }
     return parts;
@@ -202,29 +215,33 @@ struct Stage {
     int batch = 0, width[2]{};
     bool want_logits = false, verify_all = false, embed_input = false;
     Tensor tap[5]{};
-    Stage(const Model &model, Part p)
+    Stage(const Model &model, Part p, const Stage *owner)
         : m(model), part(p), backend(ggml_backend_cuda_init(p.gpu), ggml_backend_free) {
         check(bool(backend), "CUDA backend unavailable");
         alloc.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())));
-        for (auto &t : m.file.tensors()) {
-            if (t.name.starts_with("blk.")) {
-                int i = stoi(t.name.substr(4));
-                if (i < p.first || i >= p.end)
+        if (owner) {
+            borrow_weights(tensors.get(), w, owner->w);
+        } else {
+            for (auto &t : m.file.tensors()) {
+                if (t.name.starts_with("blk.")) {
+                    int i = stoi(t.name.substr(4));
+                    if (i < p.first || i >= p.end)
+                        continue;
+                } else if (t.name == "token_embd.weight" ? p.first != 0 : p.end != N)
                     continue;
-            } else if (t.name == "token_embd.weight" ? p.first != 0 : p.end != N)
-                continue;
-            auto a = ggml_new_tensor_2d(tensors.get(), ggml_type(t.type), t.shape[0],
-                                        t.shape.size() == 1 ? 1 : t.shape[1]);
-            ggml_set_name(a, t.name.c_str());
-            w.emplace(t.name, a);
-        }
-        weights.reset(ggml_backend_alloc_ctx_tensors(tensors.get(), backend.get()));
-        check(bool(weights), "weights allocation failed");
-        ggml_backend_buffer_set_usage(weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        for (auto &t : m.file.tensors())
-            if (auto it = w.find(t.name); it != w.end()) {
-                ggml_backend_tensor_set(it->second, m.file.tensor_data(t), 0, ggml_nbytes(it->second));
+                auto a = ggml_new_tensor_2d(tensors.get(), ggml_type(t.type), t.shape[0],
+                                            t.shape.size() == 1 ? 1 : t.shape[1]);
+                ggml_set_name(a, t.name.c_str());
+                w.emplace(t.name, a);
             }
+            weights.reset(ggml_backend_alloc_ctx_tensors(tensors.get(), backend.get()));
+            check(bool(weights), "weights allocation failed");
+            ggml_backend_buffer_set_usage(weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (auto &t : m.file.tensors())
+                if (auto it = w.find(t.name); it != w.end()) {
+                    ggml_backend_tensor_set(it->second, m.file.tensor_data(t), 0, ggml_nbytes(it->second));
+                }
+        }
         for (int i = p.first; i < p.end; ++i) {
             keys[i] = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F16, D * KV, m.slots(m.local[i]));
             values[i] = ggml_dup_tensor(tensors.get(), keys[i]);
@@ -395,15 +412,24 @@ struct Stage {
 #include "draft.hpp"
 #include "vision.hpp"
 
-Engine::Engine(const Model &m, const vector<Part> &plan) {
+Engine::Engine(const Model &m, const vector<Part> &plan, const Engine *owner) {
     for (auto p : plan) {
-        stages.push_back(make_unique<Stage>(m, p));
+        const Stage *source = owner ? owner->stages.at(stages.size()).get() : nullptr;
+        stages.push_back(make_unique<Stage>(m, p, source));
         if (m.vision && !p.first)
-            vision = make_unique<Vision>(*m.vision, stages.back()->backend.get());
+            vision = make_unique<Vision>(*m.vision, stages.back()->backend.get(),
+                                         owner ? owner->vision.get() : nullptr);
         if (m.draft && p.end == N)
-            draft = make_unique<Draft>(m, stages.back()->backend.get(), stages.back()->w.at("output.weight"));
+            draft = make_unique<Draft>(m, stages.back()->backend.get(), stages.back()->w.at("output.weight"),
+                                       owner ? owner->draft.get() : nullptr);
+    }
+}
+void Engine::report() const {
+    for (auto &stage : stages) {
+        auto &m = stage->m;
+        auto p = stage->part;
         ggml_backend_dev_props props{};
-        ggml_backend_dev_get_props(ggml_backend_get_device(stages.back()->backend.get()), &props);
+        ggml_backend_dev_get_props(ggml_backend_get_device(stage->backend.get()), &props);
         cout << "VRAM dev=" << p.gpu << " pci=" << (props.device_id ? props.device_id : "-")
              << " total=" << props.memory_total << " free=" << props.memory_free << " weights=" << p.weights
              << " drafter=" << (p.end == N ? m.draft_bytes : 0)

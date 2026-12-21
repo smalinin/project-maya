@@ -386,6 +386,9 @@ function fieldsOf(m, d) {
   if (m.family === "glimmer") return [
     {label: "Model", rows: [
       context,
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Requests share the model weights. Each has the full context, its own KV cache and working memory.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
       html`<${Row} label="Images and video" flag="--mmproj" changed=${ch("images")}
         hint=${m.choices.images ? "The first GPU runs the linked Glimmer vision encoder."
                                 : "Link a Glimmer 1.5 projector in Setup to enable images and video."}>
