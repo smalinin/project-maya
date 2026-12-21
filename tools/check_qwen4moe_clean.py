@@ -2615,7 +2615,7 @@ def base_changes(root, ref):
 def in_engine_licence_paths(rel):
     """True for a path the owner put under the engine's own licence: the engine paths (docs/qwen4moe and the
     tools' scripts included), a wider set than the plan's clean set, which the guard's other rules scan."""
-    if rel == "tools/nemochonk/chat_template.jinja":
+    if rel in ("tools/nemochonk/chat_template.jinja", "tools/nemochonk/flash_chat_template.jinja"):
         return False
     return any(_match(p, rel) for p in ENGINE_LICENSE_PATTERNS)
 

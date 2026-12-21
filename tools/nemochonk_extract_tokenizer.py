@@ -20,11 +20,37 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from gguf_reader import GGUFFile  # noqa: E402
 
 
+def _flash_template(gguf: pathlib.Path, md: dict) -> str:
+    # Setup links the GGUF into Maya-data. The original weights may have a sidecar of their own.
+    external = gguf.parent / "chat_template.jinja"
+    if not external.is_file():
+        external = gguf.resolve().parent / "chat_template.jinja"
+    if external.is_file():
+        tpl = external.read_text(encoding="utf-8")
+    elif md.get("tokenizer.chat_template"):
+        tpl = md["tokenizer.chat_template"]
+    else:
+        # Some Flash conversions omit both templates. Check the control tokens used by the Preview format.
+        tokens = md["tokenizer.ggml.tokens"]
+        markers = {1: "<s>", 2: "</s>", 3: "[INST]", 4: "[/INST]", 5: "[AVAILABLE_TOOLS]",
+                   6: "[/AVAILABLE_TOOLS]", 7: "[TOOL_RESULTS]", 8: "[/TOOL_RESULTS]", 9: "[TOOL_CALLS]",
+                   10: "[IMG]", 17: "[SYSTEM_PROMPT]", 18: "[/SYSTEM_PROMPT]", 32: "[ARGS]",
+                   34: "[THINK]", 35: "[/THINK]", 36: "[MODEL_SETTINGS]", 37: "[/MODEL_SETTINGS]"}
+        if any(i >= len(tokens) or tokens[i] != marker for i, marker in markers.items()):
+            raise ValueError("Incompatible Flash control tokens. Supply chat_template.jinja beside the GGUF")
+        tpl = (pathlib.Path(__file__).parent / "nemochonk" / "flash_chat_template.jinja").read_text(encoding="utf-8")
+    if not isinstance(tpl, str) or "MODEL_SETTINGS" not in tpl or "[INST]" not in tpl:
+        raise ValueError("Flash requires a compatible chat_template.jinja beside the GGUF or in its metadata")
+    return tpl
+
+
 def extract(gguf: pathlib.Path, out: pathlib.Path, *, flash: bool = False) -> None:
     md = GGUFFile(gguf).metadata
-    out.mkdir(parents=True, exist_ok=True)
     toks = md["tokenizer.ggml.tokens"]
+    if flash:
+        flash_tpl = _flash_template(gguf, md)
     merges = md["tokenizer.ggml.merges"]
+    out.mkdir(parents=True, exist_ok=True)
     types = md.get("tokenizer.ggml.token_type") or []
     (out / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(toks)}, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")
@@ -54,10 +80,7 @@ def extract(gguf: pathlib.Path, out: pathlib.Path, *, flash: bool = False) -> No
     tpl_md = md.get("tokenizer.chat_template", "")
     tpl_file = pathlib.Path(__file__).resolve().parent / "nemochonk" / "chat_template.jinja"
     if flash:
-        external = gguf.parent / "chat_template.jinja"
-        tpl = external.read_text(encoding="utf-8") if external.is_file() else tpl_md
-        if not isinstance(tpl, str) or "MODEL_SETTINGS" not in tpl or "[INST]" not in tpl:
-            raise ValueError("Flash requires a compatible chat_template.jinja beside the GGUF or in its metadata")
+        tpl = flash_tpl
     elif isinstance(tpl_md, str) and "MODEL_SETTINGS" in tpl_md:
         tpl = tpl_md
     elif tpl_file.is_file():

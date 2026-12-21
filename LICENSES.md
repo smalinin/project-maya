@@ -18,7 +18,7 @@ The following paths use the SPDX identifier `LicenseRef-Maya-Attribution-1.0`.
 | `cmake/qwen4moe.cmake` | the text in [src/qwen4moe/LICENSE](src/qwen4moe/LICENSE) |
 | `src/nemochonk/` — the Mistral 5 Nano engine | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
 | `tests/nemochonk/` — its tests and fixtures | [tests/nemochonk/LICENSE](tests/nemochonk/LICENSE) |
-| `tools/nemochonk/` — its tools, except the upstream chat template | [tools/nemochonk/LICENSE](tools/nemochonk/LICENSE) |
+| `tools/nemochonk/` — its tools, except the upstream chat templates | [tools/nemochonk/LICENSE](tools/nemochonk/LICENSE) |
 | `tools/nemochonk_*.py` and `tools/test_setup_nemochonk.py` | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
 | `include/maya/sycl_compat/nemochonk/` — engine-specific Intel support | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
 | `cmake/nemochonk.cmake` | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
@@ -29,6 +29,9 @@ llama.cpp's `models/templates/Qwen4-35B-A3B.jinja` at `c1ba741d`, so it stays un
 
 The Mistral model weights and upstream `tools/nemochonk/chat_template.jinja` retain their upstream terms.
 See the [Mistral model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+The separate `tools/nemochonk/flash_chat_template.jinja` from the Xylolabs conversion of
+[NemoChonk Flash Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
+also retains its upstream terms.
 
 Each engine embeds its own source directory’s licence. Run `maya-qwen4moe --licence` or
 `maya-nemochonk --licence` to print it. See [CONTRIBUTING.md](CONTRIBUTING.md#qwen4-engine-contributions)

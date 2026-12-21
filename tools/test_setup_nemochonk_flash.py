@@ -9,6 +9,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import maya
+import nemochonk_extract_tokenizer as tokenizer
+from serve.frontend import ChatTemplate, effort_kwargs
 from serve import models
 from test_setup_glm_local import gguf
 
@@ -80,6 +82,36 @@ class Flash(unittest.TestCase):
                 self.assertIn("Flash", maya.Q.config_label(cfg))
                 if item is bare:
                     self.assertFalse(models.nemochonk_has_mtp(cfg))
+
+    def test_flash_template_priority(self):
+        link = self.root / "linked.gguf"
+        link.symlink_to(self.model)
+        md = {"tokenizer.chat_template": "[MODEL_SETTINGS][INST]embedded"}
+        self.assertEqual(tokenizer._flash_template(link, md), self.tpl.read_text())
+        self.tpl.write_text("invalid")
+        with self.assertRaisesRegex(ValueError, "compatible"):
+            tokenizer._flash_template(link, md)
+        self.tpl.unlink()
+        self.assertEqual(tokenizer._flash_template(link, md), md["tokenizer.chat_template"])
+
+    def test_flash_without_template(self):
+        self.tpl.unlink()
+        tokens = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+                  "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]"] + [""] * 6
+        tokens += ["[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"] + [""] * 13
+        tokens += ["[ARGS]", "[CALL_ID]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
+        out = self.root / "tokenizer"
+        with patch.object(tokenizer, "GGUFFile") as reader:
+            reader.return_value.metadata = {"tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": []}
+            tokenizer.extract(self.model, out, flash=True)
+            tpl = ChatTemplate(out / "chat_template.jinja")
+            prompt = tpl.render([{"role": "user", "content": "hello"}], **effort_kwargs("high"))
+            self.assertIn("[MODEL_SETTINGS]", prompt)
+            self.assertTrue(prompt.endswith("[INST]hello[/INST]"))
+            tokens[36] = "unknown"
+            with self.assertRaisesRegex(ValueError, "control tokens"):
+                tokenizer.extract(self.model, self.root / "bad", flash=True)
+            self.assertFalse((self.root / "bad" / "vocab.json").exists())
 
     def test_kv(self):
         for layers in (12, 13):
