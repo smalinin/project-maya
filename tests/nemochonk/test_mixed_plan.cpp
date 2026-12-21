@@ -174,6 +174,19 @@ void test_homogeneous_and_overrides() {
     std::cout << "[PASS] Homogeneous & overrides (off / lead_exp_pct=0)\n";
 }
 
+void test_layer_suffix_starts() {
+    // At layer 1 the last two cards have 10 units free in total. Neither can take two 3-unit
+    // layers, so the first card must take the second layer too, even if above its speed target.
+    assert((nc::layer_suffix_starts({3, 3, 3, 3}, {6, 5, 5}) == std::vector<size_t>{0, 2, 3, 4}));
+    // Full residency impossible despite enough total bytes. Mandatory weights still fit.
+    assert(nc::layer_suffix_starts({3, 3, 3}, {5, 5}).front() == 1);
+    assert(nc::layer_suffix_starts({2, 2, 2}, {5, 5}).front() == 0);
+    // A small device can be skipped. A single oversized layer cannot be split.
+    assert((nc::layer_suffix_starts({6, 4}, {6, 1, 4}) == std::vector<size_t>{0, 1, 1, 2}));
+    assert(nc::layer_suffix_starts({7}, {4, 4}).front() == 1);
+    std::cout << "[PASS] Contiguous layer capacity\n";
+}
+
 void test_hot_ranking() {
     std::vector<uint64_t> hits = {5, 100, 20, 100, 0};
     auto ord = nc::rank_experts_by_hits(5, hits);
@@ -189,6 +202,7 @@ int main() {
     test_small_discrete_hybrid();
     test_windows_commit_clamp();
     test_homogeneous_and_overrides();
+    test_layer_suffix_starts();
     test_hot_ranking();
     std::cout << "ALL MIXED PLANNER TESTS PASSED\n";
     return 0;

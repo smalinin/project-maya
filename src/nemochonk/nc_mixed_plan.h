@@ -13,6 +13,23 @@
 
 namespace nc {
 
+// First layer of the largest contiguous suffix that fits on devices [d, end).
+// Packing from the back is exact: leaving more layers for earlier devices cannot help them.
+// Empty device ranges are legal, just as in an explicit layer split.
+inline std::vector<size_t> layer_suffix_starts(const std::vector<uint64_t> & cost,
+                                               const std::vector<uint64_t> & cap) {
+    size_t first = cost.size();
+    std::vector<size_t> starts(cap.size() + 1, first);
+    for (size_t d = cap.size(); d > 0; --d) {
+        uint64_t room = cap[d - 1];
+        while (first > 0 && cost[first - 1] <= room) {
+            room -= cost[--first];
+        }
+        starts[d - 1] = first;
+    }
+    return starts;
+}
+
 enum class helper_policy : uint8_t {
     auto_mode,     // activate automatically when >= 1 discrete GPU and >= 1 integrated GPU are present
     off,           // disabled (keep stock single-GPU / TP / pipeline behaviour)

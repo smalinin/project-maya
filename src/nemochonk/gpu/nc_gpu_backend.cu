@@ -21716,13 +21716,26 @@ class cuda_backend final : public backend {
                 if (total_avail < total_mand_cost) {
                     throw error("cuda backend: even mandatory non-expert weights and KV cache do not fit in VRAM; add GPUs or lower --max-context");
                 }
-                const bool fit_all = !force_offload && (total_avail >= total_full_cost);
+                // A sum of free bytes cannot guarantee a contiguous split of indivisible layers.
+                // Keep the MTP experts on GPU 0 when testing full residency.
+                std::vector<uint64_t> cap = avail;
+                std::vector<size_t> suffix;
+                bool fit_all = !force_offload && total_avail >= total_full_cost && cap[0] >= mtp_exp_bytes;
+                if (fit_all) {
+                    cap[0] -= mtp_exp_bytes;
+                    suffix = layer_suffix_starts(layer_cost, cap);
+                    fit_all = suffix.front() == 0;
+                }
+                if (!fit_all) {
+                    // Let the existing expert cache use the space left after mandatory weights and KV.
+                    cap = avail;
+                    suffix = layer_suffix_starts(layer_mand_cost, cap);
+                    if (suffix.front() != 0) {
+                        throw error("cuda backend: no contiguous split fits mandatory weights and KV cache; add GPUs or lower --max-context");
+                    }
+                }
                 const auto & cost_vec = fit_all ? layer_cost : layer_mand_cost;
                 const uint64_t total_cost = fit_all ? total_full_cost : total_mand_cost;
-                std::vector<uint64_t> cap = avail;
-                if (fit_all && mtp_) {
-                    cap[0] = cap[0] > mtp_exp_bytes ? (cap[0] - mtp_exp_bytes) : 0;
-                }
                 std::vector<uint64_t> target(devs_.size(), 0);
                 if (fit_all) {
                     uint64_t rem_cost = 0;
@@ -21759,25 +21772,17 @@ class cuda_backend final : public backend {
                         target[d] = mul_div_u64(total_cost, avail[d], total_avail);
                     }
                 }
-                std::vector<uint64_t> rem_layer_cost((size_t) n_layer_ + 1, 0);
-                for (int il = (int) n_layer_ - 1; il >= 0; --il) {
-                    rem_layer_cost[(size_t) il] = rem_layer_cost[(size_t) il + 1] + cost_vec[(size_t) il];
-                }
-                std::vector<uint64_t> rem_cap_after(devs_.size(), 0);
-                for (int k = (int) devs_.size() - 2; k >= 0; --k) {
-                    rem_cap_after[(size_t) k] = rem_cap_after[(size_t) k + 1] + cap[(size_t) k + 1];
-                }
                 size_t d = 0;
                 uint64_t cur_load = 0;
                 for (uint32_t il = 0; il < n_layer_; ++il) {
                     while (d + 1 < devs_.size() &&
                            (cur_load + cost_vec[il] > cap[d] ||
                             (cur_load > 0 && cur_load + cost_vec[il] / 2 > target[d] &&
-                             rem_layer_cost[il] <= rem_cap_after[d]))) {
+                             il >= suffix[d + 1]))) {
                         ++d;
                         cur_load = 0;
                     }
-                    if (cur_load + cost_vec[il] > avail[d]) {
+                    if (cur_load + cost_vec[il] > cap[d]) {
                         throw error("cuda backend: the model's mandatory weights do not fit on GPU " +
                                     std::to_string(d) + " (layer " + std::to_string(il) + ")");
                     }
