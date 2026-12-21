@@ -114,6 +114,7 @@ struct EgRead {
 
 /// A batch of rows (one Engram layer of a window): reads, the other places a row read once goes, and its state.
 struct EgBatch {
+    size_t tail_bytes = 0;   // bytes cached after hd bytes of a row (inline Q8_0 tail or separate scales)
     std::vector<EgRead> reads;
     std::vector<std::pair<int, std::pair<uint8_t*, uint8_t*>>> dups;   // read i -> another (codes, scales)
     std::vector<uint8_t> ok;                                            // 0 pending/failed, 1 read, 2 sorted duplicate

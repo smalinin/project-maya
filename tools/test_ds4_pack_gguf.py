@@ -322,8 +322,20 @@ class PackGgufTablesAndPlanTest(unittest.TestCase):
                                                                             [HD, ROWS])])
         return m
 
-    def test_q8_0_and_bf16_tables_refused_with_the_fix(self):
-        for typ, name in ((8, "Q8_0"), (30, "BF16")):
+    def test_q8_0_table_in_last_shard(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = self.model(root, 8)
+            p = run_pack("--model", str(m), "--out", str(root / "out"))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            files, tensors = parse_tensors_txt(root / "out" / "tensors.txt")
+            typ, fi, offset, size, shape = tensors["layers.1.engram.embed.weight"]
+            self.assertEqual((typ, shape, size), ("Q8_0", [ROWS, HD], ROWS * (HD // 32) * 34))
+            self.assertEqual(files[fi], "model-00002-of-00002.gguf")
+            self.assertLessEqual(offset + size, (m / files[fi]).stat().st_size)
+
+    def test_unsupported_tables_refused_with_the_fix(self):
+        for typ, name in ((0, "F32"), (30, "BF16")):
             with self.subTest(table=name), tempfile.TemporaryDirectory() as d:
                 root = pathlib.Path(d)
                 m = self.model(root, typ)

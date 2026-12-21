@@ -6068,7 +6068,8 @@ def link_other_gguf(models: Path, chosen: dict, family: str, *, checkpoint: str 
                     warn(why)
                     return None
             companions[role] = dest / role / companion["path"].name
-    ok(f"{len(files)} local {FAMILY_TITLE[family]} GGUF file(s) linked; size and SHA-256 not checked")
+    title = DS4_1214 if family == "deepseek" and checkpoint == "1214" else FAMILY_TITLE[family]
+    ok(f"{len(files)} local {title} GGUF file(s) linked; size and SHA-256 not checked")
     if checkpoint:
         companions["ds4_checkpoint"] = checkpoint
     if external_engram:

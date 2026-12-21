@@ -1,5 +1,5 @@
 """tools/ds4/pack_gguf.py - the engine's pack for a DeepSeek-V4.1 GGUF (unsloth's DeepSeek-V4.1-Flash-1017 UD-Q8_K_XL
-and the like: dense BF16, routed experts MXFP4, Engram tables MXFP8, Q6_K, Q5_K or IQ4_NL), beside the model's files
+and the like: dense BF16, routed experts MXFP4, Engram tables MXFP8, Q8_0, Q6_K, Q5_K or IQ4_NL), beside the model's files
 (no weights copied).
 
     python tools/ds4/pack_gguf.py --model ~/models/DeepSeek-V4.1-Flash-1017-GGUF/UD-Q8_K_XL
@@ -49,8 +49,8 @@ TYPES = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34), 30: ("BF16", 1
          19: ("IQ1_S", 256, 50), 20: ("IQ4_NL", 32, 18), 21: ("IQ3_S", 256, 110), 22: ("IQ2_S", 256, 82),
          23: ("IQ4_XS", 256, 136), 29: ("IQ1_M", 256, 56)}
 # the Engram table types the engine's reader takes (ds4_model.cu, ds4_packinfo.cpp): a table in another type (unsloth's
-# 1214 UD-Q3_K_XL / UD-Q4_K_XL / Q8_0 tables in Q8_0, its BF16 ones) is refused here, with the way round it
-ENGRAM_READS = ("Q6_K", "Q5_K", "IQ4_NL", "MXFP8")
+# 1214 BF16 tables) is refused here, with the way round it
+ENGRAM_READS = ("Q6_K", "Q5_K", "IQ4_NL", "MXFP8", "Q8_0")
 # --sizes: the real sizes of files given as header prefixes ({file name: bytes}) - the pack planned from the first
 # megabytes of each file (--dry-run), nothing else of them read
 SIZES: dict = {}
@@ -676,7 +676,7 @@ def main() -> int:
             src = names[fi]
             raise SystemExit("%s: the n-gram (Engram) table %s is in %s - the engine reads tables in %s.  Take them from "
                              "a set in one of those: --engram <Maya's Q6_K tables (the setup's Engram-Q6_K folder) or "
-                             "a table GGUF of the same model in Q6_K, Q5_K, IQ4_NL or MXFP8>%s" %
+                             "a table GGUF of the same model in Q6_K, Q5_K, IQ4_NL, MXFP8 or Q8_0>%s" %
                              (src, name, tname, ", ".join(ENGRAM_READS),
                               (" --without %s (the shard that holds only the tables)" % src)
                               if all(t[0].endswith(".engram.embed.weight") for t in tensors if t[2] == fi) else ""))

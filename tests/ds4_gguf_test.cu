@@ -3003,6 +3003,34 @@ void test_engram_q5k(cudaStream_t s) {
                     bad, at, at < got.size() ? got[at] : 0.0f, at < got.size() ? want[at] : 0.0f);
     cudaFree(d_rows), cudaFree(d_out);
 }
+void test_engram_q8(cudaStream_t s) {
+    constexpr int tokens = 5, cols = 24, hd = 256, n = tokens * cols;
+    const size_t per = cols * (hd / 32) * 34;
+    std::vector<uint8_t> rows(tokens * per);
+    std::mt19937 gen(1214);
+    for (size_t i = 0; i < rows.size(); i += 34) {
+        const __half scale = __float2half(((int) (gen() % 1025) - 512) / 4096.0f);
+        std::memcpy(&rows[i], &scale, 2);
+        for (int j = 0; j < 32; ++j) rows[i + 2 + j] = (uint8_t) gen();
+    }
+    std::vector<float> want(n * hd);
+    ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(rows.data(), want.data(), n * hd);
+    auto* raw = dev(rows);
+    auto* out = dev(std::vector<float>(n * hd));
+    bool ok = dk::eg_block_row_bytes(dk::kEgQ8, hd) * cols == per;
+    for (bool prompt : {false, true}) {
+        CU(cudaMemsetAsync(out, 0xff, n * hd * sizeof(float), s));
+        if (prompt) dk::engram_dequant_tok(raw, per, cols, tokens, hd, out, s, dk::kEgQ8);
+        else dk::engram_dequant(raw, nullptr, n, hd, out, s, dk::kEgQ8);
+        CU(cudaStreamSynchronize(s));
+        const auto got = host(out, n * hd);
+        ok &= std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0;
+    }
+    cudaFree(raw), cudaFree(out);
+    if (!ok) ++g_fail;
+    std::printf("%-52s %s\n", "Engram Q8_0 prefill/decode = ggml, bit for bit", ok ? "ok" : "FAIL");
+}
+
 void test_q6k_host() {
     const int nb = 512;
     std::vector<uint8_t> w = q_rand(gg::iq::kQ6_K, 1, nb * 256);
@@ -3752,6 +3780,13 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     CU(cudaStreamCreate(&s));
     if (!gg::prepare(s)) return 1;
+    if (argc == 2 && std::strcmp(argv[1], "--engram") == 0) {
+        test_engram_q6k(s);
+        test_engram_iq4nl(s);
+        test_engram_q5k(s);
+        test_engram_q8(s);
+        return g_fail ? 1 : 0;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--real") == 0) {   // --real <ggml type> <k> <file> <offset> <rows> [label]
         if (argc < 7) return 2;
         const int t = std::atoi(argv[2]), k = std::atoi(argv[3]), n = std::atoi(argv[6]);
@@ -3899,6 +3934,7 @@ int main(int argc, char** argv) {
     test_engram_q6k(s);
     test_engram_iq4nl(s);
     test_engram_q5k(s);
+    test_engram_q8(s);
     test_q5k_host();
     test_q6k_host();
     test_experts(512, 256, s);

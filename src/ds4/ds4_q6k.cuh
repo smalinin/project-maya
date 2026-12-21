@@ -146,6 +146,17 @@ inline void q6k_values(const uint8_t* b, float* y) {
         }
 }
 
+// Q8_0 holds a signed byte per value and one little-endian F16 scale per 32.
+// Keep the original blocks contiguous, including their two-byte scales.
+constexpr int kEgQ8 = 6;
+__host__ __device__ inline uint32_t eg_q8_bytes(int hd) { return (uint32_t) (hd / 32) * 34u; }
+
+__device__ __forceinline__ float eg_q8_value(const uint8_t* row, int e) {
+    const uint8_t* b = row + (size_t) (e / 32) * 34;
+    const float d = __half2float(__ushort_as_half((unsigned short) (b[0] | (b[1] << 8))));
+    return d * (float) (int8_t) b[2 + e % 32];
+}
+
 // value e of an Engram row in format fmt (1 Q6_K, 2 IQ4_NL, 3 Q5_K; the row's blocks from its start)
 __device__ __forceinline__ float eg_block_value(const uint8_t* __restrict__ row, int e, int fmt) {
     return fmt == 1   ? q6k_value(row + (size_t) (e / 256) * kQ6kBytes, e % 256)
@@ -155,6 +166,7 @@ __device__ __forceinline__ float eg_block_value(const uint8_t* __restrict__ row,
 
 // the bytes of an Engram row of hd values in a GGUF block format (fmt as above), its scales inside
 inline uint32_t eg_block_row_bytes(int fmt, int hd) {
+    if (fmt == kEgQ8) return eg_q8_bytes(hd);
     return (uint32_t) (fmt == 1 ? hd / 256 * kQ6kBytes : fmt == 3 ? hd / 256 * kQ5kBytes : hd / 32 * kIq4nlBytes);
 }
 

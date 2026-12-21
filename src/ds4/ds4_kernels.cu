@@ -3520,6 +3520,12 @@ __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const ui
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x;
+    if (fmt == kEgQ8) {
+        const uint8_t* row = rows + (size_t) r * eg_q8_bytes(hd);
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = eg_q8_value(row, e);
+        return;
+    }
     if (fmt >= 4) {
         const uint8_t* rr = rows + (size_t) r * hd;
         const uint8_t* ss = scales + (size_t) r * (hd / 32);
@@ -4669,6 +4675,12 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x, t = r / cols, c = r - t * cols;
+    if (fmt == kEgQ8) {
+        const uint8_t* row = src + (size_t) t * per + (size_t) c * eg_q8_bytes(hd);
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = eg_q8_value(row, e);
+        return;
+    }
     const uint8_t* rows = src + (size_t) t * per + (size_t) c * hd;
     const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / 32);
     if (fmt >= 4) {
