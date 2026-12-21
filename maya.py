@@ -1050,7 +1050,7 @@ def nemochonk_min_cc(found: list) -> int:
         return NEMOCHONK_MIN_CC
     return NEMOCHONK_PASCAL_MIN_CC
 FAMILIES = ("glm", "glm53", "deepseek", "minimax", "qwen", "qwen4moe", "hy4", "hy4_full", "ik2", "ik2_small",
-            "step5", "ergo", "ling", "nemochonk", NC_FLASH)
+            "step5", "ergo", "glimmer", "ling", "nemochonk", NC_FLASH)
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf(?:_file)?$")
 
 
@@ -3031,7 +3031,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     found = S.gpus()
     min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
               else QWEN_MIN_CC if family == "qwen" else qwen4_min_cc(found) if family == "qwen4moe"
-              else nemochonk_min_cc(found) if family == "nemochonk" else 80 if family in ("step5", "ergo") else HY4_MIN_CC if hy4
+              else nemochonk_min_cc(found) if family == "nemochonk" else 80 if family in ("step5", "ergo", "glimmer") else HY4_MIN_CC if hy4
               else IK2_MIN_CC if ik2 else MIN_CC)
     if family in ("qwen4moe", "nemochonk"):            # (maya-qwen4moe / maya-nemochonk compute on the CPU too: a PC
         usable = [g for g in found if int(g["arch"]) >= min_cc]   #  with no GPU their build takes runs them there, slower)
@@ -3441,6 +3441,8 @@ def nemochonk_flash_folder(a) -> bool:
 def choose_family(a, prev: dict) -> str:
     """The setup's model choice, or the model named by options; an earlier setup is the default."""
     if a.model:
+        if a.model == Q.MODEL["glimmer"]:
+            return "glimmer"
         if a.model == "Step-5-Preview":
             return "step5"
         if a.model == NC_FLASH_NAME:
@@ -3473,6 +3475,8 @@ def choose_family(a, prev: dict) -> str:
     if a.gguf_dir or a.draft or (metal and not a.model_dir):     # (Metal runs GLM only: no question)
         return "glm"
     if a.model_dir:                                    # (an EXL3 folder of GLM or MiniMax; else DeepSeek's files)
+        if any(gguf_head(p)[0] == "muse-glimmer" for p in Path(a.model_dir).expanduser().glob("*.gguf")):
+            return "glimmer"
         from ergo.setup_local import role as ergo_role
         if any(ergo_role(p) == "model" for p in Path(a.model_dir).expanduser().glob("*.gguf")):
             return "ergo"
@@ -3538,6 +3542,7 @@ def choose_family(a, prev: dict) -> str:
     rows.append((IK2_SMALL, None, ik2_about(small=True) + " Add downloaded model accepts local GGUFs."))
     rows.append(("Step-5-Preview", None, "Local Step-5 GGUF on the native Maya CUDA runtime."))
     rows.append(("Ergo", None, "Local Amazon Ergo GGUF on the native Maya CUDA runtime."))
+    rows.append((Q.MODEL["glimmer"], None, "Local Muse Glimmer GGUF. CUDA text generation with F16 KV."))
     keys = tuple(k for k in FAMILIES if k not in ("ling", "qwen4moe", "nemochonk", NC_FLASH))
     if default == "ling" or any(map(ling_published, LING_QUANTS)):
         rows.append((LING_SHOWN, None, ling_about()))
@@ -3649,7 +3654,7 @@ def choose_with_add(a, question: str, intro: list, rows: list, default: int, yes
     """A model-files menu with 0 to link by type or import, then choose from the same list."""
     if yes:
         return choose(question, intro, rows, default, yes)
-    help_text = ("Choose a directory and link the selected Flash files." if family == NC_FLASH else
+    help_text = ("Choose a directory and link the selected files." if family in (NC_FLASH, "glimmer") else
                  "Choose a directory, then link files by model type or import them with full verification.")
     options = [("0) Add downloaded model", None, help_text)] + rows
     while True:
@@ -5026,6 +5031,10 @@ def refresh_engine(cfg: dict) -> None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
     (the targets share one stamp), so this one is still the old build."""
+    if config_family(cfg) == "glimmer":
+        from tools.glimmer_link import refresh
+        refresh(sys.modules[__name__], cfg)
+        return
     meta = read_json(STAMP)
     target = target_of_exe(cfg["exe"])
     if not meta or target is None:
@@ -5433,6 +5442,8 @@ def linked_model_type(path: Path) -> str | None:
     """Family from a model header/config only. No size or checksum is consulted."""
     if path.suffix.lower() in (".gguf", ".gguf_file"):
         arch = gguf_head(path)[0]
+        if arch == "muse-glimmer":
+            return "glimmer"
         if arch == "ergo":
             return "ergo"
         if arch == "step35":
@@ -5532,6 +5543,9 @@ def review_candidates(src: Path, family: str) -> dict[str, list[dict]]:
     listing = [(path, real) for path, real, _ in MI.files_under(src)]
     files = [path for path, _ in listing]
     found = {"model": [], "drafter": [], "vision": []}
+    if family == "glimmer":
+        return {"model": [review_candidate(p, "model", files, family) for p in files
+                          if p.suffix.lower() == ".gguf" and gguf_head(p)[0] == "muse-glimmer"]}
     if family == "qwen4moe":
         found["engram"] = []
         for path in files:
@@ -5703,6 +5717,9 @@ def review_path(path: Path, src: Path) -> str:
 def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | dict:
     """Show detected files, let the user correct them, then link or import exactly the chosen variant."""
     found = review_candidates(src, family)
+    if family == "glimmer":
+        from tools.glimmer_link import review
+        return review(sys.modules[__name__], src, found["model"])
     if not found["model"]:
         for path in sorted(src.rglob("*.gguf")):
             if path.is_symlink() and not path.exists():
@@ -8485,7 +8502,7 @@ def busy_gpus(cfg: dict) -> list:
 DISPLAY_MIB = 1536
 
 # Maya's engines as the GPU's process list names them (and the names they had before the rename)
-ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-step5", "maya-ergo", "maya-glm-helper", "strata", "strata-ds4")
+ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-hy4-full", "maya-ik2", "maya-ling", "maya-step5", "maya-ergo", "maya-glimmer", "maya-glm-helper", "strata", "strata-ds4")
 ENGINE_PROCESSES += ("maya-qwen4moe", "maya-nemochonk", NC_FLASH_TARGET)   # (Qwen4-35B-A3B and NemoChonk engines)
 
 
@@ -9929,11 +9946,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     ling = config_family(cfg) in ("ling", "ergo")                # (maya-ling too: --gguf, the file or its first shard)
     q4 = config_family(cfg) == "qwen4moe"              # (maya-qwen4moe too: --model, its GGUF read in place)
     nc = config_family(cfg) == "nemochonk"             # (maya-nemochonk too: --model, its GGUF read in place)
-    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 or q4 or nc else
+    glimmer = config_family(cfg) == "glimmer"
+    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 or q4 or nc or glimmer else
             "--gguf" if ling else "--pack")            # (maya-ds4 and maya-mm3: --pack)
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling or q4 or nc else "the pack"),
+                    (pack, "the model's GGUF file" if metal or ik2 or ling or q4 or nc or glimmer else "the pack"),
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
@@ -10049,7 +10067,9 @@ def server_command(cfg_path: Path, a) -> tuple:
     if host not in ("127.0.0.1", "localhost", "::1"):
         say("  Other devices:    the server prints this machine's addresses when it is ready" +
             ("" if key else " - WARNING: no API key, anyone on your network can use it (--api-key KEY)"))
-    if config_family(cfg) == "minimax":
+    if config_family(cfg) == "glimmer":
+        say("  Loading the dense model and F16 KV cache into GPU memory.")
+    elif config_family(cfg) == "minimax":
         say("  Loading takes a few minutes: the engine places the experts in VRAM by how often they are used and keeps")
         say("  the rest in pinned RAM for its CPU lane - the first answers are the slowest.")
     elif config_family(cfg) == "hy4":
@@ -10465,7 +10485,7 @@ def bench_chat(family: str, tokenizer_dir: Path):
         path = Path(tokenizer_dir) / "chat_template.jinja"
         tpl = ChatTemplate(path if path.exists() else ROOT / "tools" / "mm3" / "chat_template.jinja")
         return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
-    if family == "hy4":        # (the GGUF's own template, in the pack: its thinking off)
+    if family in ("hy4", "glimmer"):
         from serve.frontend import ChatTemplate
         path = Path(tokenizer_dir) / "chat_template.jinja"
         if not path.exists():
@@ -10982,6 +11002,9 @@ def _set_up(a, prev: dict) -> Path | None:
     if family == "ergo":
         from ergo.setup_local import setup as ergo_setup
         return ergo_setup(sys.modules[__name__], a, prev)
+    if family == "glimmer":
+        from tools.glimmer_link import setup
+        return setup(sys.modules[__name__], a, prev)
     if family == "step5":
         from step5.setup_local import setup as step5_setup
         return step5_setup(sys.modules[__name__], a, prev)
@@ -18348,6 +18371,9 @@ def model_option(a) -> str | None:
     if a.model.casefold() in ("nemochonk-flash", "mistral-5-flash", NC_FLASH_NAME.lower()):
         a.model = NC_FLASH_NAME
         return None
+    if a.model.casefold() in ("glimmer", "muse-glimmer", Q.MODEL["glimmer"].casefold()):
+        a.model = Q.MODEL["glimmer"]
+        return None
     if a.model.casefold() == "ergo":
         a.model = "Ergo"
         return None
@@ -18815,7 +18841,8 @@ def main() -> int:
                                                        #  refusals, or this PC's card; the Intel backend's model)
         flash = a.model == NC_FLASH_NAME or (not a.model and not q4 and nemochonk_flash_folder(a))
         nemo = not q4 and not hy4 and not ik2 and (flash or a.model == NEMOCHONK)
-        ds4 = not q4 and not hy4 and not ik2 and not nemo and \
+        glimmer = a.model == Q.MODEL["glimmer"]
+        ds4 = not glimmer and not q4 and not hy4 and not ik2 and not nemo and \
             (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
         if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
@@ -18827,7 +18854,7 @@ def main() -> int:
                      "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
         pc = check_pc(a, "qwen4moe" if q4 else "hy4_full" if a.model == HY4_FULL else "hy4" if hy4 else
                   "ik2_small" if a.model == IK2_SMALL else "ik2" if ik2 else "deepseek" if ds4
-                      else "nemochonk" if nemo else "glm",
+                      else "nemochonk" if nemo else "glimmer" if glimmer else "glm",
                       gguf=ds4 and quant != "exl3", ds4_quant=quant or "exl3")
         if q4:                                         # (the quant this PC is suggested, and where the engine computes)
             qwen4_check_preview(a, pc)

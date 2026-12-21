@@ -2030,7 +2030,7 @@ class StrataEngine:
         return " ablate=1" if sampling.get("ablate") is True else ""
 
     def _request_sampling_keys(self, sampling):
-        return self.sampling_keys(sampling or {}, full_vocab=getattr(self, "info", {}).get("engine_kind") in ("step5","ergo"))
+        return self.sampling_keys(sampling or {}, full_vocab=getattr(self, "info", {}).get("engine_kind") in ("step5", "ergo", "glimmer"))
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -2933,7 +2933,7 @@ def engine_args(cfg: dict) -> list[str]:
     args = list(cfg["args"])
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
     gl = gpu_list(cfg)
-    if len(gl) > 1 and models.family(cfg) in ("qwen4moe", "nemochonk") and cfg.get("backend") not in ("metal", "intel"):
+    if len(gl) > 1 and models.family(cfg) in ("qwen4moe", "nemochonk", "glimmer") and cfg.get("backend") not in ("metal", "intel"):
         # child_env exposes the selected cards via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES, so the engine sees
         # runtime ordinals 0..N-1.  Remap legacy configs that stored physical card ids (e.g. --gpus 1,2) and add
         # --gpus when absent.
@@ -3734,6 +3734,8 @@ class Service:
         # GLM/Qwen engine ends at every turn-end token of its vocabulary (GLM: <|endoftext|>, <|user|>,
         # <|observation|>), and its tokenizer names them by their GGUF keys - all of stop_ids then
         sid = getattr(tokenizer, "special_ids", None) or {}
+        if getattr(template, "glimmer", False):
+            self.stop_ids = set(_special_ids("<|eot|>") + _special_ids("<|end_of_text|>"))
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
         # Qwen4: the engine's own end set (INFO eos) is eos_ids and joins the stop ids; its turns: the restore points
         self.q4_turns = qwen4moe_chat.Turns(tokenizer) if getattr(template, "qwen4", False) else None
@@ -4972,6 +4974,10 @@ class Service:
                     # which the model may still go on with in words.  Where the engine reads starts= (maya-ik2), the
                     # message opens with one of the tools' names and the call's segment, as the model picks
                     starts = self._call_openings(tools)
+            elif getattr(self.template, "glimmer", False):
+                if force and force not in {t.get("name") for t in tools}:
+                    raise ValueError("requested function is not declared")
+                prefill = " to=" + (force + "<|message|>" if force else "")
             elif getattr(self.template, "nemochonk", False):
                 prefill = "[TOOL_CALLS]" + (f"{force}[ARGS]" if force else "")
             else:
@@ -5210,6 +5216,7 @@ class Service:
             req = self.with_shared(req, "openai")
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
                                                  qwen4=getattr(self.template, "qwen4", False),
+                                                 glimmer=getattr(self.template, "glimmer", False),
                                                  nemochonk=getattr(self.template, "nemochonk", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
@@ -5604,6 +5611,8 @@ class Service:
             call_end = "</tool_calls%s>" % self.template.hy4_tag
         elif getattr(self.template, "ergo", False):
             call_end = "<ctrl4>"
+        elif getattr(self.template, "glimmer", False):
+            call_end = "</atem:function_calls>"
         elif getattr(self.template, "nemochonk", False):
             call_end = "</s>"
         out = {}
@@ -5974,6 +5983,7 @@ class Service:
                                 inkling=getattr(self.template, "inkling", False),
                                 ergo=getattr(self.template, "ergo", False),
                                 nemochonk=nemochonk,
+                                glimmer=getattr(self.template, "glimmer", False),
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
@@ -7672,6 +7682,7 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False),
                                                      nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
@@ -8022,7 +8033,7 @@ def make_handler(svc: Service):
                         svc.default_effort) or svc.default_effort
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
-                    if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5", "ergo", "qwen4", "nemochonk")):
+                    if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5", "ergo", "qwen4", "nemochonk", "glimmer")):
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
                 levels = svc.template.thinking_levels()
@@ -8582,6 +8593,7 @@ def make_handler(svc: Service):
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False),
                                                      nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
@@ -8620,6 +8632,7 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False),
                                                      nemochonk=getattr(svc.template, "nemochonk", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
@@ -8733,6 +8746,7 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                         qwen4=getattr(svc.template, "qwen4", False),
+                                                        glimmer=getattr(svc.template, "glimmer", False),
                                                         nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
@@ -9552,7 +9566,7 @@ def main() -> int:
                                                      else "none")
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
-        if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5", "ergo", "qwen4", "nemochonk")):
+        if any(getattr(svc.template, fam, False) for fam in ("hy4", "ling", "step5", "ergo", "qwen4", "nemochonk", "glimmer")):
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",
@@ -9614,7 +9628,7 @@ def main() -> int:
         tc_src = target_p if (models.family(cfg) == "ling" and target_p.is_file()) else svc.model_dir
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(tc_src)),
                          daemon=True).start()
-    elif models.family(cfg) in ("qwen4moe", "nemochonk"):  # (Qwen4 / NemoChonk: the GGUF/FITQ file read in place, --model)
+    elif models.family(cfg) in ("qwen4moe", "nemochonk", "glimmer"):  # (Qwen4 / NemoChonk: the GGUF/FITQ file read in place, --model)
         mf = next((f for f in ("--model", "--gguf", "-m") if f in args[:-1]), None)
         if mf:
             svc.model_dir = Path(args[args.index(mf) + 1]).resolve().parent

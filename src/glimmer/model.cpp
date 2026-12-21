@@ -1,0 +1,379 @@
+#include "model.hpp"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cuda.h"
+#include "ggml.h"
+#include <charconv>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <sstream>
+using namespace std;
+namespace glimmer {
+using Tensor = ggml_tensor *;
+constexpr uint64_t MiB = 1ull << 20;
+static void check(bool valid, const string &reason) {
+    if (!valid)
+        throw runtime_error(reason);
+}
+Tokens parse_numbers(const string &s) {
+    Tokens r;
+    istringstream stream(s);
+    string x;
+    while (getline(stream, x, ',')) {
+        int v = 0;
+        auto [p, ec] = from_chars(x.data(), x.data() + x.size(), v);
+        check(ec == errc() && p == x.data() + x.size() && v >= 0, "bad integer: " + x);
+        r.push_back(v);
+    }
+    check(!r.empty() && s.back() != ',', "expected comma-separated integers");
+    return r;
+}
+static string prefix(int i) {
+    return "blk." + to_string(i) + ".";
+}
+Model::Model(Options o) : opt(move(o)), file(opt.path) {
+    const auto &md = file.metadata();
+    auto num = [&](string key) { return md.at("muse-glimmer." + key).num(); };
+    check(md.at("general.architecture").s == "muse-glimmer", "expected a Muse Glimmer text GGUF");
+    check(num("block_count") == N && num("embedding_length") == E && num("feed_forward_length") == FF &&
+              num("attention.head_count") == H && num("attention.head_count_kv") == KV &&
+              num("attention.key_length") == D && num("attention.value_length") == D &&
+              num("attention.sliding_window") == W && md.at("tokenizer.ggml.tokens").count == V,
+          "unsupported Glimmer model dimensions");
+    check(opt.ctx > 0 && opt.ctx <= 1048576 && opt.ctx <= num("context_length") && opt.chunk > 0 &&
+              opt.chunk <= 2048 && opt.reserve >= 0,
+          "invalid context, chunk (1..2048) or VRAM reserve");
+    base = num("rope.freq_base");
+    eps = num("attention.layer_norm_rms_epsilon");
+    cap = num("final_logit_softcapping");
+    scale = num("logit_scale");
+    check(eps > 0 && base > 0 && cap > 0 && scale > 0, "invalid model scales");
+    auto &pattern = md.at("muse-glimmer.attention.sliding_window_pattern").items;
+    check(pattern.size() == N, "missing SWA pattern");
+    vector<pair<uint64_t, uint64_t>> ranges;
+    auto weight = [&](string key, int x, int y = 0) {
+        string name = key + ".weight";
+        auto t = file.find(name);
+        check(t && t->shape.size() >= (y ? 2 : 1) && t->shape[0] == uint64_t(x) &&
+                  (!y || t->shape[1] == uint64_t(y)) &&
+                  all_of(t->shape.begin() + (y ? 2 : 1), t->shape.end(), [](auto d) { return d == 1; }),
+              "missing or wrong shape: " + name);
+        check(y ? (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_K)
+                : t->type == GGML_TYPE_F32,
+              "unsupported type: " + name);
+        uint64_t len = ggml_row_size(ggml_type(t->type), x) * max(1, y);
+        uint64_t size = file.file_size() - file.data_start();
+        check(t->offset <= size && len <= size - t->offset, "truncated tensor: " + name);
+        ranges.emplace_back(t->offset, t->offset + len);
+        return len;
+    };
+    emb = weight("token_embd", E, V);
+    out = weight("output", E, V) + weight("output_norm", E);
+    for (int i = 0; i < N; ++i) {
+        local[i] = pattern[i].u;
+        auto p = prefix(i);
+        for (auto key : {"attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"})
+            bytes[i] += weight(p + key, E);
+        for (auto key : {"attn_q_norm", "attn_k_norm"})
+            bytes[i] += weight(p + key, D);
+        for (auto key : {"attn_q", "attn_gate"})
+            bytes[i] += weight(p + key, E, D * H);
+        for (auto key : {"attn_k", "attn_v"})
+            bytes[i] += weight(p + key, E, D * KV);
+        bytes[i] += weight(p + "attn_output", D * H, E);
+        for (auto key : {"ffn_up", "ffn_gate"})
+            bytes[i] += weight(p + key, E, FF);
+        bytes[i] += weight(p + "ffn_down", FF, E);
+    }
+    check(ranges.size() == file.tensors().size(), "unexpected Glimmer tensors");
+    sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i)
+        check(ranges[i - 1].second <= ranges[i].first, "overlapping tensors");
+}
+static int padded(int n) {
+    return (n + 255) / 256 * 256;
+}
+int Model::slots() const {
+    // Match b13494 swa_full. Wrapping K/V changes the reduction order and can
+    // change logits even on the first token following the wrap.
+    return padded(opt.ctx);
+}
+vector<Part> Model::plan() const {
+    int n = opt.devices.size();
+    check(n >= 1 && n <= N && set<int>(opt.devices.begin(), opt.devices.end()).size() == size_t(n),
+          "invalid GPU list");
+    vector<uint64_t> room(n), cost(N);
+    for (int i = 0; i < N; ++i)
+        cost[i] = bytes[i] + uint64_t(slots()) * KV * D * 4;
+    for (int i = 0; i < n; ++i) {
+        int id = opt.devices[i];
+        check(id >= 0 && id < ggml_backend_cuda_get_device_count(), "GPU not visible: " + to_string(id));
+        size_t free, total;
+        ggml_backend_cuda_get_device_memory(id, &free, &total);
+        uint64_t overhead = uint64_t(opt.reserve) * MiB + 512 * MiB +
+                            uint64_t(opt.chunk) * (4 * padded(opt.ctx) + 512 * 1024);
+        uint64_t fixed = overhead + (i == 0 ? emb : 0) + (i == n - 1 ? out : 0);
+        check(free > fixed, "GPU " + to_string(id) + " lacks room for fixed weights and workspace");
+        room[i] = free - fixed;
+        cerr << "GPU " << id << " free_MiB=" << free / MiB << " layer_budget_MiB=" << room[i] / MiB << "\n";
+    }
+    // Minimise peak memory utilisation among contiguous layer partitions.
+    vector<vector<int>> parent(n + 1, vector<int>(N + 1, -1));
+    vector<double> dp(N + 1, 2);
+    dp[0] = 0;
+    Tokens counts;
+    if (opt.split != "auto") {
+        counts = parse_numbers(opt.split);
+        check(int(counts.size()) == n && accumulate(counts.begin(), counts.end(), 0LL) == N,
+              "expected layer counts summing to 52");
+    }
+    for (int d = 0; d < n; ++d) {
+        vector<double> next(N + 1, 2);
+        for (int i = 0; i < N; ++i) {
+            if (dp[i] > 1)
+                continue;
+            uint64_t used = 0;
+            for (int j = i; j < N; ++j) {
+                used += cost[j];
+                if (used > room[d])
+                    break;
+                if (!counts.empty() && counts[d] != j - i + 1)
+                    continue;
+                double ratio = max(dp[i], double(used) / room[d]);
+                if (ratio < next[j + 1]) {
+                    next[j + 1] = ratio;
+                    parent[d + 1][j + 1] = i;
+                }
+            }
+        }
+        dp.swap(next);
+    }
+    check(dp[N] <= 1, "no contiguous split fits weights + KV + workspace. Add GPUs or reduce context");
+    vector<Part> parts(n);
+    for (int d = n - 1, j = N; d >= 0; --d) {
+        int i = parent[d + 1][j];
+        auto &part = parts[d];
+        part = {opt.devices[d], i, j, (d == 0 ? emb : 0) + (d == n - 1 ? out : 0), 0};
+        for (int k = i; k < j; ++k) {
+            part.weights += bytes[k];
+            part.cache += uint64_t(slots()) * D * KV * 4;
+        }
+        j = i;
+    }
+    return parts;
+}
+
+using Context = unique_ptr<ggml_context, decltype(&ggml_free)>;
+using Buffer = unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+static Context context(size_t bytes) {
+    Context c(ggml_init({bytes, nullptr, true}), ggml_free);
+    check(bool(c), "ggml_init failed");
+    return c;
+}
+struct Stage {
+    const Model &m;
+    Part part;
+    unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend;
+    Context tensors = context(2 * MiB);
+    Buffer weights{nullptr, ggml_backend_buffer_free}, cache{nullptr, ggml_backend_buffer_free};
+    map<string, Tensor> w;
+    Tensor keys[N]{}, values[N]{};
+    unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> alloc{nullptr, ggml_gallocr_free};
+    Context graph_ctx{nullptr, ggml_free};
+    ggml_cgraph *graph = nullptr;
+    Tensor input = nullptr, pos = nullptr, mask[2]{}, rows[2]{}, result = nullptr;
+    int batch = 0, width[2]{};
+    bool want_logits = false;
+    Stage(const Model &model, Part p)
+        : m(model), part(p), backend(ggml_backend_cuda_init(p.gpu), ggml_backend_free) {
+        check(bool(backend), "CUDA backend unavailable");
+        alloc.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())));
+        for (auto &t : m.file.tensors()) {
+            if (t.name.starts_with("blk.")) {
+                int i = stoi(t.name.substr(4));
+                if (i < p.first || i >= p.end)
+                    continue;
+            } else if (t.name == "token_embd.weight" ? p.first != 0 : p.end != N)
+                continue;
+            auto a = ggml_new_tensor_2d(tensors.get(), ggml_type(t.type), t.shape[0],
+                                        t.shape.size() == 1 ? 1 : t.shape[1]);
+            ggml_set_name(a, t.name.c_str());
+            w.emplace(t.name, a);
+        }
+        weights.reset(ggml_backend_alloc_ctx_tensors(tensors.get(), backend.get()));
+        check(bool(weights), "weights allocation failed");
+        ggml_backend_buffer_set_usage(weights.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (auto &t : m.file.tensors())
+            if (auto it = w.find(t.name); it != w.end()) {
+                ggml_backend_tensor_set(it->second, m.file.tensor_data(t), 0, ggml_nbytes(it->second));
+            }
+        for (int i = p.first; i < p.end; ++i) {
+            keys[i] = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F16, D * KV, m.slots());
+            values[i] = ggml_dup_tensor(tensors.get(), keys[i]);
+        }
+        cache.reset(ggml_backend_alloc_ctx_tensors(tensors.get(), backend.get()));
+        check(bool(cache), "KV allocation failed");
+        ggml_backend_buffer_clear(cache.get(), 0);
+    }
+
+    void build(int n, int end, bool output) {
+        int gw = padded(end), lw = gw;
+        if (batch == n && width[0] == gw && width[1] == lw && output == want_logits)
+            return;
+        batch = 0;
+        width[0] = gw;
+        width[1] = lw;
+        graph_ctx = context(12 * MiB);
+        auto c = graph_ctx.get();
+        graph = ggml_new_graph_custom(c, 8192, false);
+        auto in = [&](ggml_type type, int a, int b = 1) {
+            auto t = ggml_new_tensor_2d(c, type, a, b);
+            ggml_set_input(t);
+            return t;
+        };
+        pos = in(GGML_TYPE_I32, n);
+        rows[0] = rows[1] = mask[0] = mask[1] = nullptr;
+        for (int i = part.first; i < part.end; ++i) {
+            int k = m.local[i];
+            if (!rows[k]) {
+                rows[k] = in(GGML_TYPE_I64, n);
+                mask[k] = in(GGML_TYPE_F16, width[k], n);
+            }
+        }
+        auto norm = [&](Tensor x, const string &name, float eps) {
+            return ggml_mul(c, ggml_rms_norm(c, x, eps), w.at(name + ".weight"));
+        };
+        Tensor x;
+        if (part.first == 0) {
+            input = in(GGML_TYPE_I32, n);
+            x = ggml_rms_norm(c, ggml_get_rows(c, w.at("token_embd.weight"), input), m.eps);
+        } else
+            x = input = in(GGML_TYPE_F32, E, n);
+        for (int i = part.first; i < part.end; ++i) {
+            int sw = m.local[i];
+            auto p = prefix(i);
+            auto mm = [&](const char *name, Tensor a) {
+                return ggml_mul_mat(c, w.at(p + name + ".weight"), a);
+            };
+            Tensor a = norm(x, p + "attn_norm", m.eps);
+            auto qk = [&](string key, int heads) {
+                auto h = ggml_reshape_3d(c, mm(key.c_str(), a), D, heads, n);
+                h = norm(h, p + key + "_norm", m.eps);
+                if (sw)
+                    h = ggml_rope_ext(c, h, pos, nullptr, D, GGML_ROPE_TYPE_NORMAL, 1048576, m.base, 1, 0, 1,
+                                      0, 0);
+                return h;
+            };
+            auto q = qk("attn_q", H);
+            auto k = qk("attn_k", KV);
+            auto v = mm("attn_v", a);
+            auto store = [&](Tensor dest, Tensor src) {
+                auto updated = ggml_set_rows(c, dest, ggml_reshape_2d(c, src, D * KV, n), rows[sw]);
+                ggml_build_forward_expand(graph, updated);
+                auto view = ggml_view_3d(c, updated, D, KV, width[sw], D * sizeof(uint16_t),
+                                         D * KV * sizeof(uint16_t), 0);
+                return ggml_permute(c, view, 0, 2, 1, 3);
+            };
+            auto ck = store(keys[i], k);
+            auto cv = store(values[i], v);
+            auto attn = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), ck, cv, mask[sw],
+                                            1.f / sqrtf(D), 0, 0);
+            ggml_prec_set_acc(attn, GGML_PREC_F32);
+            auto attended = ggml_reshape_2d(c, attn, D * H, n);
+            // At the last layer only the final token needs a gate, output projection and MLP.
+            if (i == N - 1 && n > 1) {
+                auto last = [&](Tensor t) {
+                    return ggml_view_2d(c, t, t->ne[0], 1, t->nb[1], t->nb[1] * (n - 1));
+                };
+                attended = last(attended);
+                x = last(x);
+                a = last(a);
+            }
+            auto gated = ggml_mul(c, attended, ggml_sigmoid(c, mm("attn_gate", a)));
+            x = ggml_add(c, norm(mm("attn_output", gated), p + "post_attention_norm", 1e-8f), x);
+            auto f = norm(x, p + "ffn_norm", m.eps);
+            auto up = mm("ffn_up", f);
+            auto gate = mm("ffn_gate", f);
+            auto ff = mm("ffn_down", ggml_swiglu_split(c, gate, up));
+            x = ggml_add(c, norm(ff, p + "post_ffw_norm", 1e-8f), x);
+        }
+        if (part.end == N && output) {
+            auto z = ggml_mul_mat(c, w.at("output.weight"), norm(x, "output_norm", m.eps));
+            z = ggml_scale(c, z, m.scale);
+            x = ggml_scale(c, ggml_tanh(c, ggml_scale(c, z, 1.f / m.cap)), m.cap);
+        }
+        result = x;
+        ggml_set_output(result);
+        ggml_build_forward_expand(graph, result);
+        check(ggml_gallocr_alloc_graph(alloc.get(), graph), "graph allocation failed");
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            auto node = ggml_graph_node(graph, i);
+            check(ggml_backend_supports_op(backend.get(), node),
+                  string("CUDA unsupported: ") + ggml_op_desc(node));
+        }
+        want_logits = output;
+        batch = n;
+    }
+    void compute(span<const int32_t> ids, int start, Tensor previous, bool output) {
+        int n = ids.size(), end = start + n;
+        build(n, end, output);
+        if (previous)
+            ggml_backend_tensor_copy(previous, input);
+        else
+            ggml_backend_tensor_set(input, ids.data(), 0, ids.size_bytes());
+        Tokens positions(n);
+        iota(positions.begin(), positions.end(), start);
+        if (rows[1])
+            ggml_backend_tensor_set(pos, positions.data(), 0, n * sizeof(int));
+        for (int k = 0; k < 2; ++k)
+            if (rows[k]) {
+                const int size = width[k];
+                vector<int64_t> index(n);
+                vector<uint16_t> bias(size_t(n) * size, 0xfc00); // -infinity in fp16
+                for (int j = 0; j < n; ++j) {
+                    const int t = start + j;
+                    index[j] = t;
+                    int first = k ? max(t - W + 1, 0) : 0;
+                    auto row = bias.begin() + size_t(j) * size;
+                    fill(row + first, row + t + 1, 0);
+                }
+                ggml_backend_tensor_set(rows[k], index.data(), 0, n * sizeof(int64_t));
+                ggml_backend_tensor_set(mask[k], bias.data(), 0, bias.size() * sizeof(uint16_t));
+            }
+        check(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS, "CUDA graph failed");
+    }
+};
+
+Engine::Engine(const Model &m, const vector<Part> &plan) {
+    for (auto p : plan) {
+        stages.push_back(make_unique<Stage>(m, p));
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(ggml_backend_get_device(stages.back()->backend.get()), &props);
+        cout << "VRAM dev=" << p.gpu << " pci=" << (props.device_id ? props.device_id : "-")
+             << " total=" << props.memory_total << " free=" << props.memory_free << " weights=" << p.weights
+             << " kv=" << p.cache << " layers=" << p.first << "-" << p.end - 1 << endl;
+    }
+}
+Engine::~Engine() = default;
+vector<float> Engine::run(span<const int32_t> ids, int start, bool logits) {
+    auto &opt = stages.front()->m.opt;
+    check(!ids.empty() && ids.size() <= size_t(opt.chunk) && start >= 0 &&
+              ids.size() + start <= size_t(opt.ctx),
+          "bad batch length");
+    for (int id : ids)
+        check(id >= 0 && id < V, "token out of range");
+    Tensor prev = nullptr;
+    for (auto &s : stages) {
+        s->compute(ids, start, prev, logits && s->part.end == N);
+        prev = s->result;
+    }
+    if (!logits)
+        return {};
+    vector<float> out(V);
+    ggml_backend_tensor_get(prev, out.data(), 0, out.size() * sizeof(float));
+    check(all_of(out.begin(), out.end(), [](float v) { return isfinite(v); }), "nonfinite logits");
+    return out;
+}
+} // namespace glimmer

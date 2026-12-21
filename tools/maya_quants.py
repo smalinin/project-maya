@@ -22,7 +22,7 @@ import re
 import sys
 from pathlib import Path
 
-FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe", "nemochonk")
+FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe", "nemochonk", "glimmer")
 # ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `maya` engine's own Qwen path)
 # ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
 #  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
@@ -33,11 +33,11 @@ FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4mo
 QWEN4 = "qwen4moe"
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
          "qwen": "CYBER-FROST-3.8-PS", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini", "ling": "Ling-3.2-air", "step5": "Step-5-Preview", "ergo": "Ergo",
-         QWEN4: "Qwen4-35B-A3B", "nemochonk": "NemoChonk-Nano-95B-A7B-Preview"}   # (NemoChonk: maya-nemochonk)
+         QWEN4: "Qwen4-35B-A3B", "glimmer": "Muse-Glimmer-1.5-30B", "nemochonk": "NemoChonk-Nano-95B-A7B-Preview"}   # (NemoChonk: maya-nemochonk)
 SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1",
          "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "hy4": "Hy4-Flash",
          "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air", "step5": "Step-5-Preview", "ergo": "Ergo",
-         QWEN4: "Qwen4-35B-A3B", "nemochonk": "NemoChonk Nano 95B-A7B"}   # the model's name on screen (the chat header: serve/web/lib.js's
+         QWEN4: "Qwen4-35B-A3B", "glimmer": "Muse-Glimmer-1.5-30B", "nemochonk": "NemoChonk Nano 95B-A7B"}   # the model's name on screen (the chat header: serve/web/lib.js's
                                                          # modelName(id, true), "Qwen-3.8-Flash-Next"); its ids stay
 SEP = " · "
 
@@ -88,6 +88,7 @@ MODEL_DEFAULTS = {
     # high ("By default, Qwen4 operates in thinking mode reasoning_effort=high"; the page offers none / low / high /
     # max, max the template's xhigh - docs/QWEN4MOE_PLAN.md, section 3A)
     QWEN4: ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"),
+    "glimmer": ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "xhigh"),
     # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): mistralai/NemoChonk-Nano-95B-A7B-Preview card ("Recommended
     # sampling": temperature 1.0, top_p 1.0, min_p 0.005; reasoning_effort low / high / max, high default).
     "nemochonk": ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "high"),
@@ -198,7 +199,7 @@ THINK_BUDGET_MIN, THINK_BUDGET_MAX = 256, 262144
 def default_thinking_budget(cfg: dict) -> int:
     """The thinking budget a config without one runs with: its quant's (QUANT_THINK_BUDGET, by model_key), else
     32768. Inkling 2 and NemoChonk (Nano and Flash) have no separate budget unless one is set."""
-    if family_of(cfg) in ("ik2", "nemochonk"):
+    if family_of(cfg) in ("ik2", "nemochonk", "glimmer"):
         return 0
     return QUANT_THINK_BUDGET.get((model_key(cfg), tier_of(cfg)), OLD_THINK_BUDGET)
 
@@ -665,6 +666,8 @@ def family_of(cfg: dict) -> str:
     "glm"."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
+    if inst.get("family") == "glimmer" or exe.startswith("maya-glimmer"):
+        return "glimmer"
     if inst.get("family") == "nemochonk" or exe.startswith("maya-nemochonk"):
         return "nemochonk"
     if inst.get("family") == QWEN4 or exe.startswith("maya-qwen4moe"):   # (before "qwen": Qwen3.8's, the `maya` engine)
@@ -840,7 +843,7 @@ def config_label(cfg: dict) -> str | None:
     None for a config the setup did not write."""
     if not isinstance(cfg.get("installer"), dict):
         return None
-    if cfg["installer"].get("local_model") and family_of(cfg) in ("hy4", "ik2"):
+    if cfg["installer"].get("local_model") and family_of(cfg) in ("hy4", "ik2", "glimmer"):
         return cfg["installer"]["local_model"]
     if is_nemochonk_flash(cfg):
         quant = str(cfg["installer"].get("quant") or "").removeprefix("NemoChonk-Flash-422B-A24B-Preview-")

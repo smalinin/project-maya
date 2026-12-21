@@ -61,6 +61,11 @@ endif()
 
 option(MAYA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
 option(MAYA_ENABLE_HIP "Build the HIP targets for gfx1100 wave32 hardware" OFF)
+option(MAYA_GLIMMER_ONLY "Build the standalone CUDA Muse Glimmer engine" OFF)
+if(MAYA_GLIMMER_ONLY)
+  include(cmake/glimmer.cmake)
+  return()
+endif()
 # the Qwen4 MoE engine alone (docs/QWEN4MOE_PLAN.md, section 4): cmake/qwen4moe.cmake, then none of the other targets
 option(MAYA_QWEN4MOE_ONLY "Build only maya-qwen4moe (the Qwen4 MoE engine)" OFF)
 if(MAYA_QWEN4MOE_ONLY)
