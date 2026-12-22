@@ -45,7 +45,7 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias) {
+        const fattn_bias_indexed bias, const int32_t swa_prefix) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -277,12 +277,18 @@ static __global__ void flash_attn_ext_vec(
 
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
-    if constexpr (!use_kv_rows) {
-        K += blockIdx.y*nthreads * s11;
-        V += blockIdx.y*nthreads * s21;
+    // Preserve each block's original residue class after dropping masked rows.
+    int first_k = blockIdx.y*nthreads;
+    if (swa_prefix) {
+        const int stride = gridDim.y*nthreads;
+        first_k = (first_k + stride - swa_prefix % stride) % stride;
     }
-    maskh += blockIdx.y*nthreads;
-    for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
+    if constexpr (!use_kv_rows) {
+        K += first_k * s11;
+        V += first_k * s21;
+    }
+    maskh += first_k;
+    for (int k_VKQ_0 = first_k; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
 

@@ -80,7 +80,8 @@ def compare(engine, model, ids, count, extra):
             sw = sum(i % 4 != 3 for i in layers)
             rows = sw * ring + (len(layers) - sw) * width
             assert int(card["kv"]) == rows * 1024 * count
-            assert int(card["prompt"]) == (width * 1024 * count if sw and ring < width else 0)
+            scratch = min(width, int(info["swa_scratch"]))
+            assert int(card["prompt"]) == (scratch * 1024 * count if sw and ring < width else 0)
         assert covered == list(range(52))
         # Compare concurrent answers with isolated cold decodes in the very same process.
         reference = {}

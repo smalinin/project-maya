@@ -68,7 +68,7 @@ using fattn_kernel_t = void (*)(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias);
+        const fattn_bias_indexed bias, const int32_t swa_prefix);
 
 template <typename T_src, typename T_dst>
 using fattn_load_tile_t = void (*)(
@@ -916,7 +916,13 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    // Glimmer stores only a suffix of the original key range. Keep logical
+    // tile boundaries for split-K, including in the partial reduction.
+    const int32_t swa_prefix = ggml_get_op_params_i32(dst, 5);
+    GGML_ASSERT(!swa_prefix || (swa_prefix > 0 && swa_prefix % nbatch_fa == 0 &&
+        !bias_indexed && !use_sparse && !kv_rows && mask && mask->ne[0] == n_kv_cols &&
+        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && Q->ne[0] == 128));
+    const bool scan_mask = !swa_prefix && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -948,7 +954,7 @@ void launch_fattn(
     int parallel_blocks = max_blocks_per_sm;
 
     const int64_t n_kv = use_sparse ? n_kv_max : n_kv_cols;
-    const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
+    const int ntiles_KV = (n_kv + swa_prefix + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
     dim3 blocks_num;
     if (stream_k) {
@@ -1080,7 +1086,7 @@ void launch_fattn(
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
-                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
+                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0}, swa_prefix
     );
     CUDA_CHECK(cudaGetLastError());
 

@@ -57,10 +57,12 @@ Q8_0 and UD-Q4_K_XL. Tested draft formats are Q4_K_M, Q8_0 and BF16.
 * The engine always uses F16 KV. All 13 global layers keep the full prefix.
   The 39 sliding layers retain a 2048-token window plus space for one prompt
   chunk and speculative rollback. At the default 512-token chunk this uses
-  2816 slots per local layer. Each GPU with compact layers also shares a
-  full-length workspace between those layers to preserve the reduction
-  order. At 128K on one GPU this totals about 1.85 GiB for target KV and
-  workspace. Use `--swa-full` to compare with the 6.50 GiB full-cache path.
+  2816 slots per local layer. Each slot shares a 3328-row workspace across
+  the local layers on each GPU. The extra rows preserve tile alignment and
+  the reduction order when a whole block is masked. CUDA builds the attention
+  masks for the target, draft and vision encoder on the device. At 128K on
+  one GPU this totals about 1.73 GiB for target KV and SWA workspace.
+  Use `--swa-full` to compare with the 6.50 GiB full-cache path.
 * Exact repeats reuse prompt logits. Appending a turn replays the final
   partial text chunk and any new tokens. A slot compares visual inputs by
   position, dimensions, frame count and RGB bytes. It retains up to 64 MiB
@@ -89,7 +91,7 @@ saved in the profile. The allowed range is 1–8.
 
 The main GGUF, drafter and projector weights are loaded once. Every slot has
 its own CUDA streams, graphs, working buffers, full configured context and
-draft state. For example, two 128K slots on one GPU use about 3.71 GiB for
+draft state. For example, two 128K slots on one GPU use about 3.47 GiB for
 the target KV caches and their shared-per-layer scratch space combined.
 Other allocations, including the draft caches, are additional. Use `--plan`
 to check the selected GPUs first. Concurrent requests compete for GPU
@@ -125,6 +127,15 @@ groups can overlap on different GPUs. Bigger batches can reduce throughput
 if they leave fewer groups to fill the pipeline. Quantized matrix kernels
 can change with batch shape, so a fixed seed does not guarantee identical
 output when concurrency changes.
+
+The following CUDA test compares GPU masks and ring indices with a CPU
+reference and checks compact attention against full attention. It takes an
+optional GPU index and runs without model files.
+
+~~~sh
+cmake --build "$T/build" --target glimmer-swa-test --parallel 2
+"$T/build/glimmer-swa-test" 0
+~~~
 
 For a CUDA check of packed logits, private caches and DFlash proposals, use
 a Q8_0 target and a Q4_K_M DFlash-2 model on GPU 0. The test changes one

@@ -169,7 +169,7 @@ def review(api, src, found):
 def kv_gib(context, cards, chunk=512, parallel=1, full=False):
     context = (context + 255) // 256 * 256
     ring = context if full else min(context, (2048 + chunk + 16 + 255) // 256 * 256)
-    work = min(39, cards)*context if ring < context else 0
+    work = min(39, cards)*min(ring + 512, context) if ring < context else 0
     return parallel * (13*context + 39*ring + work)/2**20
 
 
@@ -209,7 +209,7 @@ def refresh(api, cfg):
     if exe.resolve().parent != (api.ROOT / "build-glimmer").resolve():
         return
     sources = [api.HERE / "cmake/glimmer.cmake", api.HERE / "CMakeLists.txt",
-               *api.HERE.glob("src/glimmer/*pp"), *api.HERE.glob("include/maya/artifact/*hpp"),
+               *api.HERE.glob("src/glimmer/*"), *api.HERE.glob("include/maya/artifact/*hpp"),
                *(api.HERE / "third_party/ggml-glimmer").rglob("*")]
     built = exe.stat().st_mtime if exe.is_file() else 0
     if not built or any(p.is_file() and p.stat().st_mtime > built for p in sources

@@ -4082,6 +4082,7 @@ class Service:
             # affected GPU separately. A reload can change the layer split.
             rng["glimmer"] = {k: info[k] for k in ("kv_row_bytes", "parallel", "layers", "swa_layers",
                                                    "swa_ring", "swa_stages")}
+            rng["glimmer"]["swa_scratch"] = info.get("swa_scratch", 0)
         return {"context": self.engine.max_context, **rng,
                 "kv_gb": info.get("kv_gb"), "kv_ctx": info.get("kv_ctx"),
                 "kv_resident": info.get("kv_resident") or 0,

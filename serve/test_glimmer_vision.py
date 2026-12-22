@@ -173,4 +173,4 @@ class GlimmerVision(unittest.TestCase):
             got = glimmer_link.review(api, self.root, found)
         self.assertEqual(got, {"model": self.root / "model", "drafter": self.root / "drafter",
                                "vision": None})
-        self.assertEqual(glimmer_link.kv_gib(131072, 1), (14*131072 + 39*2816)/2**20)
+        self.assertEqual(glimmer_link.kv_gib(131072, 1), (13*131072 + 40*2816 + 512)/2**20)

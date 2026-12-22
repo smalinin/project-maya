@@ -161,20 +161,14 @@ struct Draft : Network {
         for (auto &[step, off, len, width, rows, mask] : lanes) {
             int start = step->start;
             decode_row(target, "token_embd.weight", step->block.front(), tokens.data() + off * E);
-            vector<int64_t> r(len);
-            vector<uint16_t> bias(size_t(width) * len, 0xfc00);
             for (int i = 0; i < len; ++i) {
                 if (i && off + i != 1)
                     copy_n(tokens.data() + E, E, tokens.data() + (off + i) * E);
                 positions[off + i] = start + i;
                 // The first convolution tap of each sequence reads a padded zero row.
                 predecessors[off + i] = i ? off + i - 1 : n;
-                r[i] = (start + i) % capacity;
-                for (int j = max(0, start + i - W + 1); j < start + len; ++j)
-                    bias[i * width + j % capacity] = 0;
             }
-            put(rows, r);
-            put(mask, bias);
+            make_mask(gpu, mask, rows, nullptr, start, capacity, W, true);
         }
         put(in, tokens);
         put(pos, positions);

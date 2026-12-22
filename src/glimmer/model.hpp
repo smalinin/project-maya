@@ -13,6 +13,9 @@ struct Options {
     bool full = false;
     // Leave room to roll back a partial prefill chunk and one verification block.
     int ring() const { return (W + chunk + 16 + 255) / 256 * 256; }
+    // Allow one tile of end padding and one fully masked leading tile
+    // for CUDA blocks assigned entirely to keys preceding the window.
+    int scratch_width() const { return ring() + 512; }
     int nmax = 4, parallel = 1, batch_decode = 1;
     float pmin = 0;
 };

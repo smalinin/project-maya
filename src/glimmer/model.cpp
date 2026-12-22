@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "mask.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
@@ -147,12 +148,14 @@ vector<Part> Model::plan() const {
     }
 
     // Stage::build allocates one F16 mask per attention kind present, and
-    // Stage owns a full-width scratch pair only for compact SWA. A GPU with
+    // Stage owns a bounded scratch pair only for compact SWA. A GPU with
     // just the final global layer needs neither a second mask nor SWA scratch.
     const uint64_t width = slots(false);
     const int verify = opt.batch_decode * (draft ? opt.nmax + 1 : 1);
     const uint64_t rows = max(min(opt.chunk, opt.ctx), verify);
     const uint64_t mask = width * rows * sizeof(uint16_t);
+    const uint64_t local_width = opt.full ? width : min<uint64_t>(width, opt.scratch_width());
+    const uint64_t local_mask = local_width * rows * sizeof(uint16_t);
     const uint64_t reserve = uint64_t(opt.reserve) * MiB;
     vector<vector<Part>> ranges(N, vector<Part>(N + 1));
     for (int i = 0; i < N; ++i) {
@@ -165,10 +168,10 @@ vector<Part> Model::plan() const {
             cache += uint64_t(slots(local[j])) * D * KV * 4;
             if (j == N - 1)
                 weights += out;
-            uint64_t scratch = sw && slots(true) < slots(false) ? width * D * KV * 4 : 0;
+            uint64_t scratch = sw && slots(true) < slots(false) ? local_width * D * KV * 4 : 0;
             // Each slot owns its graph allocator, including prefill. Keep
             // headroom for CUDA temporaries even when only one slot decodes.
-            uint64_t workspace = 512 * MiB + rows * 512 * 1024 + (sw + global) * mask;
+            uint64_t workspace = 512 * MiB + rows * 512 * 1024 + sw * local_mask + global * mask;
             if (i == 0 && vision)
                 workspace += 1536 * MiB;
             if (j == N - 1 && draft)
@@ -260,7 +263,8 @@ static Tensor columns(ggml_context *c, Tensor x, int dim, int offset, int len) {
         return flat;
     return ggml_view_2d(c, flat, dim, len, flat->nb[1], offset * flat->nb[1]);
 }
-static Tensor attention(ggml_context *c, Tensor q, Tensor k, Tensor v, Tensor mask, int heads, int offset) {
+static Tensor attention(ggml_context *c, Tensor q, Tensor k, Tensor v, Tensor mask, int heads, int offset,
+                        int skipped = 0) {
     const int width = mask->ne[0], len = mask->ne[1];
     if (len != q->ne[2])
         q = ggml_view_3d(c, q, D, H, len, q->nb[1], q->nb[2], offset * q->nb[2]);
@@ -271,6 +275,9 @@ static Tensor attention(ggml_context *c, Tensor q, Tensor k, Tensor v, Tensor ma
     auto a =
         ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), view(k), view(v), mask, 1.f / sqrtf(D), 0, 0);
     ggml_prec_set_acc(a, GGML_PREC_F32);
+    // Glimmer's bundled CUDA backend retains absolute split-K boundaries
+    // while operating on the short, chronologically ordered suffix.
+    a->op_params[5] = skipped;
     return ggml_reshape_2d(c, a, D * H, len);
 }
 struct Stage {
@@ -329,12 +336,13 @@ struct Stage {
             keys[i] = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F16, D * KV, m.slots(m.local[i]));
             values[i] = ggml_dup_tensor(tensors.get(), keys[i]);
         }
-        // Recreate absolute row offsets in one shared pair of buffers. This keeps
-        // Flash Attention's tile/reduction order identical to the full KV path.
+        // Rotate the ring into chronological order for all SWA layers on this
+        // stage. The mask handles old rows and padding within this short span.
         if (m.slots(true) < m.slots(false) &&
             any_of(m.local + p.first, m.local + p.end, [](bool b) { return b; }))
             for (auto &t : scratch)
-                t = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F16, D * KV, m.slots(false));
+                t = ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F16, D * KV,
+                                       min(m.slots(false), m.opt.scratch_width()));
         cache.reset(ggml_backend_alloc_ctx_tensors(tensors.get(), backend.get()));
         check(bool(cache), "KV allocation failed");
         ggml_backend_buffer_clear(cache.get(), 0);
@@ -368,7 +376,8 @@ struct Stage {
                 int k = m.local[i];
                 if (!lane.rows[k]) {
                     lane.rows[k] = in(GGML_TYPE_I64, lane.len);
-                    lane.mask[k] = in(GGML_TYPE_F16, lane.width(), lane.len);
+                    int width = k && lane.scatter ? min(lane.width(), m.opt.scratch_width()) : lane.width();
+                    lane.mask[k] = in(GGML_TYPE_F16, width, lane.len);
                 }
             }
         }
@@ -418,7 +427,8 @@ struct Stage {
                 };
                 auto ck = store(lane.state->keys[i], k, 0);
                 auto cv = store(lane.state->values[i], v, 1);
-                auto part_out = attention(c, q, ck, cv, lane.mask[sw], KV, offset);
+                const int skipped = lane.width() - int(lane.mask[sw]->ne[0]);
+                auto part_out = attention(c, q, ck, cv, lane.mask[sw], KV, offset, skipped);
                 if (sw && lane.scatter)
                     ggml_build_forward_expand(graph, part_out);
                 attended = attended ? ggml_concat(c, attended, part_out, 1) : part_out;
@@ -481,29 +491,10 @@ struct Stage {
     }
     void set_mask(const Lane &lane) {
         const auto &[state, start, n, rows, mask, scatter] = lane;
-        const int end = start + n;
-        if (scatter) {
-            int cap = m.slots(true);
-            vector<int64_t> at(cap);
-            for (int i = end - cap; i < end; ++i)
-                at[i % cap] = i;
-            ggml_backend_tensor_set(scatter, at.data(), 0, cap * sizeof(int64_t));
-        }
         for (int k = 0; k < 2; ++k)
-            if (rows[k]) {
-                const int size = lane.width();
-                vector<int64_t> index(n);
-                vector<uint16_t> bias(size_t(n) * size, 0xfc00); // -infinity in fp16
-                for (int j = 0; j < n; ++j) {
-                    const int t = start + j;
-                    index[j] = t % m.slots(k);
-                    int first = k ? max(t - W + 1, 0) : 0;
-                    auto row = bias.begin() + size_t(j) * size;
-                    fill(row + first, row + t + 1, 0);
-                }
-                ggml_backend_tensor_set(rows[k], index.data(), 0, n * sizeof(int64_t));
-                ggml_backend_tensor_set(mask[k], bias.data(), 0, bias.size() * sizeof(uint16_t));
-            }
+            if (rows[k])
+                make_mask(backend.get(), mask[k], rows[k], k ? scatter : nullptr, start,
+                          m.slots(k), k ? W : 0, false);
     }
 };
 

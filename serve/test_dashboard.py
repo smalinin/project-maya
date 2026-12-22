@@ -1267,6 +1267,7 @@ const notes = nodes(tp.type(tp.props)).filter(v => v.props.class === "stat__note
 console.log(JSON.stringify({notes, layers: rows.map(r => mon.gpuLayers(r, engine)),
   memory: mon.glimmerMemoryNotes(engine, live, rows), facts: Object.fromEntries(about.facts()),
   estimate: sv.ctxEstimate(262144).gb, small: sv.ctxEstimate(2048).gb,
+  compact: (() => { st.S.ctxInfo.glimmer.swa_scratch = 3328; return sv.ctxEstimate(262144).gb; })(),
   live: sv.speculationView(st.S.metrics).short,
   reading: sv.speculationView({engine, live: {state: "reading"}, requests: [{drafts_offered: 4, drafts_accepted: 3}]}).state,
   unloaded: mon.glimmerMemoryNotes(engine, {state: "unloaded"}, rows)}));""")
@@ -1279,6 +1280,7 @@ console.log(JSON.stringify({notes, layers: rows.map(r => mon.gpuLayers(r, engine
         self.assertEqual(got["facts"]["Decode batch"], "2")
         self.assertEqual(got["estimate"], (18 * 262144 + 39 * 2816) * 6 / 2**20)
         self.assertEqual(got["small"], 52 * 2048 * 6 / 2**20)
+        self.assertEqual(got["compact"], (13 * 262144 + 44 * 2816 + 5 * 512) * 6 / 2**20)
         self.assertEqual((got["live"], got["reading"], got["unloaded"]), ("75%", "waiting", []))
 
     def test_qwen4_memory_notes_name_the_devices_and_the_cpu_only_parts(self):

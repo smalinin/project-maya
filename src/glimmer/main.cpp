@@ -683,6 +683,7 @@ struct Pool {
                  << (opt.vision.empty() ? "" : " vision=glimmer")
                  << " layers=" << N << " swa=" << W << " chunk=" << opt.chunk
                  << " swa_layers=" << count(model.local, model.local + N, true)
+                 << " swa_scratch=" << (opt.full ? 0 : opt.scratch_width())
                  << " swa_stages=" << swa_stages << " swa_ring=" << (opt.full ? 0 : opt.ring())
                  << " kv_row_bytes=" << D * KV * 4 << " slot=1 parallel=" << slots.size()
                  << " batch_decode=" << opt.batch_decode << "\nREADY " << opt.ctx << " stop";

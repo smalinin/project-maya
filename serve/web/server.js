@@ -202,7 +202,8 @@ export function ctxEstimate(n) {
     const cost = (tokens) => {
       const width = Math.ceil(tokens / 256) * 256;
       const ring = Math.min(width, g.swa_ring || width);
-      const rows = width * (g.layers - g.swa_layers) + ring * g.swa_layers + (ring < width ? width * g.swa_stages : 0);
+      const scratch = ring < width ? Math.min(width, g.swa_scratch || width) * g.swa_stages : 0;
+      const rows = width * (g.layers - g.swa_layers) + ring * g.swa_layers + scratch;
       return rows * g.kv_row_bytes * g.parallel / 2 ** 30;
     };
     return {gb: cost(n), delta: cost(n) - cost(c.context), slots: g.parallel};

@@ -75,10 +75,8 @@ struct Vision : Network {
                 planar[(i / area * 3 + j) * area + i % area] = (rgb[3 * i + j] / 255.f - .5f) * 2;
         put(pixels, planar);
         Tokens order, inv(n), xpos, ypos, ds;
-        vector<uint16_t> bias(size_t(n) * n, 0xfc00);
         for (int by = 0; by < ny; by += 32)
             for (int bx = 0; bx < nx; bx += 32) {
-                int first = order.size();
                 for (int y = by; y < min(ny, by + 32); ++y)
                     for (int j = bx; j < min(nx, bx + 32); ++j) {
                         inv[y * nx + j] = order.size();
@@ -86,20 +84,18 @@ struct Vision : Network {
                         xpos.push_back(j + 1);
                         ypos.push_back(y + 1);
                     }
-                for (size_t j = first; j < order.size(); ++j)
-                    fill_n(bias.data() + j * n + first, order.size() - first, 0);
             }
         for (int y = 0; y < py; y += 2)
             for (int j = 0; j < px; j += 2)
                 for (int a : {0, 1})
                     for (int b : {0, 1})
                         ds.push_back((y + a) * px + j + b);
-        put(mask, bias);
         put(perm, order);
         put(inverse, inv);
         put(cols, xpos);
         put(rows, ypos);
         put(shuffle, ds);
+        make_vision_mask(gpu, mask, cols, rows);
         compute();
         vector<float> result(E * out);
         ggml_backend_tensor_get(x, result.data(), 0, ggml_nbytes(x));
