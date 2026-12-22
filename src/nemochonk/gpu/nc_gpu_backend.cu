@@ -2182,7 +2182,7 @@ __global__ __launch_bounds__(256)
 void gemv_bf16_output_fused_cuda_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x,
                                         int n_out, int n_in,
                                         float * __restrict__ part_max, int32_t * __restrict__ part_id,
-                                        nc_sumexp_t * __restrict__ part_sum) {
+                                        nc_sumexp_t * __restrict__ part_sum, float * __restrict__ row = nullptr) {
     __shared__ float4  sx[1024];
     __shared__ float   s_val[8];
     __shared__ int32_t s_id[8];
@@ -2202,6 +2202,8 @@ void gemv_bf16_output_fused_cuda_kernel(const uint16_t * __restrict__ W, const f
     float   bs = 0.0f;
 
     auto upd = [&](float v, int32_t idx) {
+        // TP sampling reads this row after the fused top-token reduction.
+        if (row) { row[idx] = v; }
         if (!isfinite(v)) { return; }
         if (bi == 0x7fffffff) {
             bv = v; bi = idx; bs = 1.0f;
@@ -34946,7 +34948,7 @@ class cuda_backend final : public backend {
                 if (want_top && !w.integrated && out_m.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
                     gemv_bf16_output_fused_cuda_kernel<true><<<parts, 256, 0, d.stream>>>(
                         reinterpret_cast<const uint16_t *>(out_m.d), h_last, nv_loc, (int) E_,
-                        w.part_max, w.part_id, w.part_sum);
+                        w.part_max, w.part_id, w.part_sum, w.logits);
                     tp_online_local_kernel<<<1, 1, 0, d.stream>>>(
                         w.part_max, w.part_id, w.part_sum, parts, (int) d.sh.v0,
                         d.d_tp_v, d.d_tp_id, d.d_tp_sum, d.d_ar_f, w.d_seq, sync_off);
