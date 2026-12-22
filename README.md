@@ -51,8 +51,9 @@ Adds interactive setup for downloaded GGUF models, including directory/file brow
 - [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF -- UD-Q8_K_XL](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) 
 
 - [Xylolabs/NemoChonk-Flash-422B-A24B-Preview -- MXFP4](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-GGUF)
+- [Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Uncensored -- MXFP4](https://huggingface.co/Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Uncensored-GGUF)
 
-
+- [unsloth/Muse-Glimmer-1.5-30B-GGUF -- UD-Q4_K_XL/Q8_0/BF16](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
 
 > Run a few representative prompts to build a hot-expert profile. Maya uses
 > this profile to prioritize frequently used experts in VRAM on subsequent launches.
