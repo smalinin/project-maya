@@ -2040,7 +2040,11 @@ class StrataEngine:
         return " ablate=1" if sampling.get("ablate") is True else ""
 
     def _request_sampling_keys(self, sampling):
-        return self.sampling_keys(sampling or {}, full_vocab=getattr(self, "info", {}).get("engine_kind") in ("step5", "ergo", "glimmer"))
+        kind = getattr(self, "info", {}).get("engine_kind")
+        keys = self.sampling_keys(sampling or {}, full_vocab=kind in ("step5", "ergo", "glimmer"))
+        if kind == "glimmer" and (sampling or {}).get("_glimmer_turn"):
+            keys += f" turn={sampling['_glimmer_turn']}"
+        return keys
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -3632,7 +3636,7 @@ class Service:
         self.cors_origins: list[str] = []
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
-        self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
+        self.current_requests: set[RequestStat] = set()  # requests decoding now, excluding Glimmer continuation prefill
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -5331,8 +5335,9 @@ class Service:
             s = self.status
             s["generated"] = n
             now = time.time()
-            if stat.first_token is None:
-                stat.first_token = now
+            if stat not in self.current_requests:
+                if stat.first_token is None:
+                    stat.first_token = now
                 self.current_requests.add(stat)
             stat.note(now, n)                           # this request's window over the last RATE_WINDOW_S
             for ev in evs:
@@ -5803,6 +5808,14 @@ class Service:
             if produced and starts0:   # (a later call - a fair slice, a restart - goes on after the opening)
                 smp = {**(smp or {}), "_starts": openings_left(starts0, produced)}
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
+            if stat.first_token is not None and getattr(self.template, "glimmer", False):
+                # Another GEN in this request reads a suffix, or the full prompt if
+                # its slot was evicted. Report prefill until _note sees a new token.
+                with self.status_lock:
+                    self.current_requests.discard(stat)
+                    stat.clear()
+                    if self.latest_request is stat:
+                        self.status["phase"] = "reading the prompt"
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
@@ -6228,6 +6241,10 @@ class Service:
                 if reuse_check_on() and getattr(self.template, "deepseek", False) and ids:
                     sampling = {**(sampling or {}), "_turns": self.reuse_turns(ids)}
 
+                if getattr(self.template, "glimmer", False):
+                    # Only internal continuations may reuse this answer's decode rows.
+                    sampling = {**(sampling or {}), "_glimmer_turn": uuid.uuid4().hex}
+
                 def attempts(prompt, left):
                     """The engine's tokens.  When its numbers went non-finite (a NaN or an infinity in a route: the
                     engine's ERR says "non-finite") before the first token, the engine has dropped that conversation's
@@ -6421,6 +6438,23 @@ class Service:
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
                         if t in self.stop_ids and not quoted:
                             finish = "stop"
+                            if parser.glimmer is not None:
+                                # Glimmer ends the last ATEM call with EOT, consumed here
+                                # instead of by feed(). Complete it before checking for an
+                                # empty turn or a blocked call. flush() delivers it once.
+                                was = parser.state
+                                tail = parser.feed(held) if held else []
+                                held = ""
+                                tail.extend(parser.finish())
+                                if tail:
+                                    self._note(n, tail, stat)
+                                for ev in with_lp(tail, was):
+                                    if ev.kind == "tool_call":
+                                        called = True
+                                    elif ev.kind == "content":
+                                        said.append(ev.text)
+                                        answered = True
+                                    pending.append(ev)
                             key = blocked_call() if blocked else None
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
                                     (not answered or loop_guard.stops_short("".join(said), keep[2])):

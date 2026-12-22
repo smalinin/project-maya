@@ -41,6 +41,7 @@ template <class... Args> static void reply(const char *kind, int64_t rid, const 
 }
 struct Request {
     int slot = -1;
+    string turn;
     Tokens ids;
     string media;
     int limit = 0, top_k = 64;
@@ -69,7 +70,9 @@ struct Request {
                 if (index >= 8)
                     throw runtime_error("slot out of range");
                 slot = int(index);
-            } else if (k == "temperature")
+            } else if (k == "turn")
+                turn = v;
+            else if (k == "temperature")
                 temp = stof(v);
             else if (k == "seed")
                 gen.seed(stoul(v));
@@ -287,9 +290,11 @@ struct Session {
     Tokens history;
     ofstream trace, vision_trace;
     int high_water = 0, prompt_size = 0;
+    string turn;
     vector<float> prompt_logits;
     void reset() {
         history.clear();
+        turn.clear();
         prompt_logits.clear();
         prompt_size = high_water = 0;
     }
@@ -297,14 +302,19 @@ struct Session {
         if (!r.media.empty())
             return 0;
         int n = r.ids.size();
+        // A server continuation appends a suffix to this exact decode. Keep
+        // only committed tokens, never the unverified DFlash lookahead.
+        bool continuing = !turn.empty() && turn == r.turn && r.ids.size() > history.size();
+        int limit = continuing ? int(history.size()) : prompt_size;
         int reuse = 0;
-        while (reuse < n && reuse < prompt_size && reuse < int(history.size()) &&
+        while (reuse < n && reuse < limit && reuse < int(history.size()) &&
                history[reuse] == r.ids[reuse])
             ++reuse;
         // A shorter GEMM for a changed tail can alter quantized logits. Resume
         // only at a prefill boundary. For an exact repeat reuse the logits too.
-        if (reuse != n || n != prompt_size || prompt_logits.empty())
-            reuse = min(reuse, n - 1) / opt.chunk * opt.chunk;
+        if (!(continuing && reuse == int(history.size())) &&
+            (reuse != n || n != prompt_size || prompt_logits.empty()))
+            reuse = min({reuse, prompt_size, n - 1}) / opt.chunk * opt.chunk;
         if ((!opt.full || !opt.draft.empty()) && high_water - max(0, reuse - W + 1) > opt.ring())
             reuse = 0;
         return reuse;
@@ -315,6 +325,8 @@ struct Session {
             throw runtime_error("prompt exceeds context");
         Media media(r.media, r.ids);
         int reuse = reusable(r);
+        bool resumed = reuse > 0 && reuse == int(history.size()) && reuse < n && !turn.empty() && turn == r.turn;
+        turn.clear();
         if (!reuse)
             high_water = 0;
         history.resize(reuse);
@@ -356,7 +368,9 @@ struct Session {
             reply("PP", rid, i, n, m, 1000 * (i - reuse) / max(m, .001), reuse);
         }
         double pp = elapsed(t);
-        if (!cancel && r.media.empty()) {
+        // A continuation includes decode rows. Do not expose them as a
+        // canonical batched prefill to independent requests.
+        if (!cancel && r.media.empty() && !resumed) {
             prompt_size = n;
             prompt_logits = x;
         }
@@ -438,6 +452,8 @@ struct Session {
         high_water = max(high_water, int(history.size()));
         if (!r.media.empty())
             history.clear();
+        else if (!cancel)
+            turn = move(r.turn);
         return {produced, n, pp, elapsed(t), cancel ? "cancel" : why, kept, offered, reuse};
     }
 };

@@ -1,6 +1,8 @@
 """Model-independent stream tests plus optional checks against the tokenizer extracted by Setup."""
 import os
 from pathlib import Path
+import threading
+from types import SimpleNamespace
 import unittest
 
 from serve.frontend import ChatTemplate, OutputParser, effort_kwargs, openai_to_messages
@@ -23,6 +25,53 @@ def parse(*parts, single=False):
 
 
 class GlimmerProtocol(unittest.TestCase):
+    def run_turn(self, scripts, blocked):
+        from serve.server import ByteTokenizer, Service, StrataEngine
+
+        class Tok(ByteTokenizer):
+            SPECIALS = ByteTokenizer.SPECIALS + ["<|eot|>", "<|end_of_text|>"]
+
+        tok = Tok()
+        turns = []
+        states = []
+
+        class Engine:
+            max_context = 8192
+            info = {"engine_kind": "glimmer"}
+            sampling_keys = staticmethod(StrataEngine.sampling_keys)
+
+            def generate(self, ids, max_new, sampling, cancel):
+                keys = StrataEngine._request_sampling_keys(self, sampling)
+                turns.append(keys.split(" turn=")[1].split()[0])
+                states.append(svc.metrics()["live"]["state"])
+                yield from tok.encode(scripts[len(turns) - 1], parse_special=True)
+
+        svc = Service(Engine(), tok, SimpleNamespace(glimmer=True))
+        events = [ev for kind, ev in svc.run([1], False, [TOOL], 2000, {"_blocked": blocked}, threading.Event())
+                  if kind == "event"]
+        self.assertEqual(states, ["reading"] * len(scripts))
+        return turns, [ev.call.name for ev in events if ev.kind == "tool_call"], \
+            [ev.text for ev in events if ev.kind == "content"]
+
+    def test_last_tool_before_guard(self):
+        start = " to=self<|message|>test" + NEXT
+        for end in ("<|eot|>", "<|end_of_text|>"):
+            for blocked in ({}, {"_keep": ([2], False, set())}):
+                turns, calls, text = self.run_turn([start + CALL + end], blocked)
+                self.assertEqual((len(turns), calls, text), (1, ["lookup"], []))
+        turns, calls, text = self.run_turn([CALL + NEXT + CALL + "<|eot|>"], {})
+        self.assertEqual((len(turns), calls, text), (1, ["lookup", "lookup"], []))
+
+    def test_empty_and_blocked_turns_still_continue(self):
+        from serve import loop_guard
+        args = parse(CALL)[2][0].arguments
+        key = ("lookup", loop_guard.args_key(args))
+        for body, blocked in ((" to=user<|message|>", {"_keep": ([2], False, set())}),
+                              (CALL, {key: (loop_guard.ToolRepeat("lookup", 4), [2], False)})):
+            turns, calls, text = self.run_turn([body + "<|eot|>", " to=user<|message|>OK<|eot|>"], blocked)
+            self.assertEqual((len(turns), calls, "".join(text)), (2, [], "OK"))
+            self.assertEqual(turns[0], turns[1])
+
     def test_recipient_boundaries(self):
         text = (" to=self<|message|>private" + NEXT + " to=commentary<|message|>One. " +
                 NEXT + " to=user<|message|>Two. <tool_call>example</tool_call><|eot|>")

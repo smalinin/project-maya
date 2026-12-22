@@ -32,8 +32,10 @@ def compare(engine, model, ids, count, extra):
         send("RESET")
         assert recv() == ["OK"]
 
-    def submit(rid, prompt, slot=None, n=48):
+    def submit(rid, prompt, slot=None, n=48, turn=None):
         key = "" if slot is None else f" slot={slot}"
+        if turn is not None:
+            key += f" turn={turn}"
         send(f"GEN {n} temperature=0 rid={rid}{key} " + ",".join(prompt))
 
     def collect(rids, cancel=None, concurrent=False):
@@ -124,6 +126,27 @@ def compare(engine, model, ids, count, extra):
         data, stats, errors = collect([106, 107, 108])
         assert not errors and all(row[4] == "cancel" for row in stats.values()) and not data[108]
         print("reuse, queue, targeted/global STOP, invalid slot and isolation OK", flush=True)
+        # A guard continuation includes all generated tokens except the last
+        # (the stop token or unprocessed anchor), followed by a server suffix.
+        reset()
+        submit(110, prompts[0], 0, turn="a")
+        out, _, errors = collect([110])
+        assert not errors and len(out[110]) > 1
+        prompt = prompts[0] + list(map(str, out[110][:-1])) + seed[:3]
+        for rid in (111, 112):
+            submit(rid, prompt, turn="a")
+            out, stats, errors = collect([rid])
+            assert not errors and int(stats[rid][7]) == len(prompt) - 3, stats
+            prompt = prompt + list(map(str, out[rid][:-1])) + seed[:3]
+        submit(113, prompt, 0, turn="b")
+        out, stats, errors = collect([113])
+        assert not errors and int(stats[113][7]) == 0, stats
+        changed = prompt + list(map(str, out[113][:-1])) + seed[:3]
+        changed[len(prompt)] = str((int(changed[len(prompt)]) + 1) % 1000)
+        submit(114, changed, 0, turn="b")
+        _, stats, errors = collect([114])
+        assert not errors and int(stats[114][7]) <= len(prompt), stats
+        print("committed decode reuse, turn isolation and changed suffix OK", flush=True)
     finally:
         if p.poll() is None:
             send("QUIT")
