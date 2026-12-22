@@ -18,6 +18,7 @@ struct cuda_backend_options {
     std::vector<int>    layer_counts;  // exact layer count per device (empty: auto)
     int64_t             n_ctx     = 4096;
     bool                pack_sequences = false;
+    bool                distribute_kv_if_needed = false;
     int32_t             n_seq_max = 1;
     uint32_t            n_ubatch  = 512;
     std::string         kv        = "f16";  // auto, f16, q8, f32

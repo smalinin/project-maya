@@ -281,13 +281,16 @@ bool run_suite(const std::string & tag, nc::backend & be, int64_t prompt_len, bo
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        std::cerr << "usage: nc_test_state_io <tiny_model.gguf> [--device ID]\n";
+        std::cerr << "usage: nc_test_state_io <tiny_model.gguf> [--device ID] [--tp COUNT]\n";
         return 2;
     }
-    int dev_id = 0;
+    int dev_id = 0, tp = 1;
     for (int i = 2; i < argc; ++i) {
         if (std::string(argv[i]) == "--device" && i + 1 < argc) {
             dev_id = std::atoi(argv[++i]);
+        } else if (std::string(argv[i]) == "--tp" && i + 1 < argc) {
+            tp = std::atoi(argv[++i]);
+            if (tp < 2 || tp > 8) { return 2; }
         }
     }
     nc::model_load_options lopt;
@@ -332,6 +335,25 @@ int main(int argc, char ** argv) {
 #else
     setenv("MAYA_NC_KV_AUTO_THRESHOLD", "32", 1);
 #endif
+    if (tp > 1) {
+        for (const Case & c : cases) {
+            if (c.res != 0) { continue; }
+            nc::cuda_backend_options gopt;
+            for (int i = 0; i < tp; ++i) { gopt.devices.push_back(dev_id + i); }
+            gopt.n_ctx = 128;
+            gopt.n_seq_max = 1;
+            gopt.kv = c.kv;
+            gopt.kv_streaming = "off";
+            gopt.mtp = has_mtp;
+            auto be = nc::make_cuda_backend(*m, gopt);
+            if (be->info().tp_kv.empty()) {
+                std::cerr << "FAIL: expected tensor parallelism\n";
+                return 1;
+            }
+            if (!run_suite(be->info().tp_kv + ":" + c.name, *be, c.plen, has_mtp)) { return 1; }
+        }
+        return 0;
+    }
     for (const Case & c : cases) {
         nc::cuda_backend_options gopt;
         gopt.devices      = {dev_id};

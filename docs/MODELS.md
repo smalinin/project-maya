@@ -430,6 +430,13 @@ hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP d
   (`~/maya-models`) for full disk throughput.
 - **Drafting** uses the built-in or linked MTP head with `--drafting mtp`. The `auto` setting can also use
   prompt lookup. The main model verifies each proposal.
+- **Flash KV placement on CUDA** uses `MAYA_NC_TP_KV=auto` by default. When tensor parallelism (TP) is
+  eligible, Maya first tries replicated KV. If that exceeds the GPU budgets, it tries distributed KV
+  before falling back to a layer split. Each sparse attention layer runs on one GPU with its own KV
+  and index keys. The MTP attention layer has its own assignment. Experts and dense projections still
+  use TP. Set `MAYA_NC_TP_KV=distributed` to skip the replicated plan, or `replicated` to skip the
+  distributed plan. These settings only affect TP. Check `tp_kv` in the engine's INFO line and
+  `kv` in each VRAM line. Changing placement may affect rounding and generated tokens.
 - **Parallel generation on Nano and Flash** shares one copy of the weights across requests. For example,
   `--parallel 2 --batch-decode 2 --drafting mtp` groups two conversations on CUDA. In Models, set
   *Answers at once* and *Decode group* to 2 and select *MTP*. Both counts default to 1. Maya supports up to

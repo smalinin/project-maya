@@ -964,6 +964,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                          (unsigned long long) bi.experts_ram, opt.vision_proj ? "nemochonk" : "none",
                          spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
     l += strf(" batch_decode=%d", opt.batch_decode);
+    if (!bi.tp_kv.empty()) { l += " tp_kv=" + bi.tp_kv; }
     if (opt.vision_proj) {
         l += strf(" vision_patch=%d vision_merge=%d vision_max_size=%d", opt.vision_patch,
                   opt.vision_merge, opt.vision_max_size);

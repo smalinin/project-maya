@@ -74,6 +74,7 @@ const char * const USAGE =
     "  --kv-resident N          recent KV positions kept in VRAM when streaming (default: auto)\n"
     "  --backend cpu|cuda|hip|sycl the compute backend (default cpu)\n"
     "  --gpus LIST              GPU device ids, e.g. 0,1,2 (default: every visible device)\n"
+    "                           MAYA_NC_TP_KV=auto|replicated|distributed (Flash CUDA TP)\n"
     "  --discrete-only          skip integrated GPUs when --gpus is omitted\n"
     "  --gpu-arch NAME          select GPUs matching arch or device name (e.g. gfx1100)\n"
     "  --layer-split auto|LIST  layer split across GPUs (counts per GPU, e.g. 5,5,5,5,4,4,4,4)\n"
@@ -803,6 +804,7 @@ int run(int argc, char ** argv) {
             c.devices = a.gpus;
             c.fast_load = nc::flash_build;
             c.pack_sequences = a.batch_decode > 1;
+            c.distribute_kv_if_needed = nc::flash_build && a.backend == "cuda";
             c.layer_counts = a.layer_split;
             c.n_ctx = ctx;
             c.n_seq_max = std::max(1, a.parallel);
@@ -1150,6 +1152,7 @@ int run(int argc, char ** argv) {
                            hp.arch.c_str(), bi.kv_type.c_str());
         // Old image histories lack pixel identities. Do not mix projectors.
         so.keep_key += "|pictures-v1:" + a.mmproj_path;
+        if (bi.tp_kv == "distributed") { so.keep_key += "|tp-kv-distributed-v1"; }
         // Older files may hold states produced by a partial batch or by decode.
         if (so.align_prefill) {
             so.keep_key += "|prefill-grid-v1:" + std::to_string(so.prefill_chunk);

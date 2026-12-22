@@ -20240,7 +20240,18 @@ class cuda_backend final : public backend {
                                  (Fx_ == 0 || ((Fx_ % fx_align) == 0 && (Fx_ / fx_align) >= N_dev)) &&
                                  (Fdense_ == 0 || ((Fdense_ % fd_align) == 0 && (Fdense_ / fd_align) >= N_dev)) &&
                                  (hp.n_vocab % (uint32_t) v_align) == 0 && (hp.n_vocab / (uint32_t) v_align) >= (uint32_t) N_dev);
-        if (tp_env != 0 && tp_dims_ok) {
+        // Preserve the existing TP path when it fits. On Flash CUDA, retry
+        // with layer-owned attention before falling back to a pipeline.
+        const char * kv_layout = std::getenv("MAYA_NC_TP_KV");
+        const std::string layout = kv_layout && *kv_layout ? kv_layout : "auto";
+        if (layout != "auto" && layout != "replicated" && layout != "distributed") {
+            throw error("MAYA_NC_TP_KV expects auto, replicated or distributed");
+        }
+        const bool allow_dist = layout == "distributed" || (layout == "auto" && opt.distribute_kv_if_needed);
+        for (int pass = layout == "distributed" ? 1 : 0;
+             tp_env != 0 && tp_dims_ok && !tp_ && pass <= (allow_dist ? 1 : 0); ++pass) {
+            const bool distributed = pass == 1;
+            std::vector<uint64_t> attention_bytes;
             uint64_t tp_s_gdp = 0, tp_s_sparse = 0, tp_s_dense = 0, tp_s_exp = 0, tp_s_vocab = 0;
             uint64_t tp_replicated_bytes = 0;
             uint32_t trunk_gdp = 0, trunk_sparse = 0;
@@ -20260,10 +20271,16 @@ class cuda_backend final : public backend {
                     add_to(tp_s_gdp, lt.ssm_norm);
                 } else {
                     if (!is_mtp_l) { ++trunk_sparse; }
-                    add_to(tp_s_sparse, lt.wq); add_to(tp_s_sparse, lt.wo);
+                    const uint64_t before = tp_replicated_bytes;
+                    if (!distributed) { add_to(tp_s_sparse, lt.wq); add_to(tp_s_sparse, lt.wo); }
+                    else { add_r(lt.wq); add_r(lt.wo); }
                     add_r(lt.wk); add_r(lt.wv);
                     add_r(lt.idx_q_b); add_r(lt.idx_k); add_r(lt.idx_proj);
                     add_r(lt.idx_q_norm_w); add_r(lt.idx_q_norm_b); add_r(lt.idx_k_norm_w); add_r(lt.idx_k_norm_b);
+                    if (distributed) {
+                        attention_bytes.push_back(tp_replicated_bytes - before + kv_state_bytes);
+                        tp_replicated_bytes = before;
+                    }
                 }
                 if (lt.ffn != ffn_kind::none) {
                     add_r(lt.ffn_norm); add_r(lt.hc_ffn_read); add_r(lt.hc_ffn_write); add_r(lt.hc_ffn_mix);
@@ -20302,7 +20319,7 @@ class cuda_backend final : public backend {
                 if ((int) parsed.size() == N_dev) { tp_w = std::move(parsed); }
             }
             std::vector<uint64_t> fixed_d((size_t) N_dev, 0);
-            const uint64_t sparse_kv_tot = (uint64_t) (trunk_sparse + (mtp_ ? 1u : 0u)) * kv_state_bytes;
+            const uint64_t sparse_kv_tot = distributed ? 0 : (uint64_t) (trunk_sparse + (mtp_ ? 1u : 0u)) * kv_state_bytes;
             for (int d = 0; d < N_dev; ++d) {
                 const uint64_t ws_base = (d == 0) ? (128ull << 20) : (96ull << 20);
                 const uint64_t g0_x = (d == 0) ? (m.token_embd->nbytes + (32ull << 20) +
@@ -20311,6 +20328,26 @@ class cuda_backend final : public backend {
                                                : 0ull;
                 fixed_d[(size_t) d] = tp_replicated_bytes + sparse_kv_tot + ws_base + g0_x;
             }
+            // Balance by remaining VRAM after fixed weights, including
+            // embeddings on rank zero. Charge each layer exactly once before
+            // fitting the aligned GDP, expert, FFN and output shards.
+            std::vector<int> owners;
+            std::vector<uint64_t> assigned(N_dev);
+            for (const uint64_t bytes : attention_bytes) {
+                int best = -1;
+                double best_load = 0;
+                for (int d = 0; d < N_dev; ++d) {
+                    const uint64_t budget = devs_[d].budget;
+                    if (fixed_d[d] >= budget || assigned[d] + bytes > budget - fixed_d[d]) { continue; }
+                    const double load = (double) (assigned[d] + bytes) / (double) (budget - fixed_d[d]);
+                    if (best < 0 || load < best_load) { best = d; best_load = load; }
+                }
+                if (best < 0) { break; }
+                assigned[best] += bytes;
+                owners.push_back(best);
+            }
+            if (owners.size() != attention_bytes.size()) { continue; }
+            for (int d = 0; d < N_dev; ++d) { fixed_d[d] += assigned[d]; }
             bool tp_fits = false;
             std::vector<int64_t> g0v, gnv, h0v, hnv, fx0v, fxnv, fd0v, fdnv, v0v, vnv;
             // Rotate remainder tie-breaks across GPUs so GPU 0 (which already holds token_embd) is not overloaded.
@@ -20445,6 +20482,7 @@ class cuda_backend final : public backend {
             if (tp_fits) {
                 tp_ = true;
                 tp_n_ = N_dev;
+                tp_kv_owner_ = std::move(owners);
                 tp_w_ = tp_w;
                 for (int d = 0; d < N_dev; ++d) {
                     TpShard & sh = devs_[(size_t) d].sh;
@@ -21540,8 +21578,10 @@ class cuda_backend final : public backend {
                         l.ssm_dt = upload_vec_slice(t.ssm_dt, di, sh.g0, sh.g_n, uploaded_vram);
                         l.ssm_norm = upload_vec_slice(t.ssm_norm, di, sh.gdp_v0, sh.gdp_v, uploaded_vram);
                         l.wo = upload_col_slice(t.wo, di, sh.gdp_v0, sh.gdp_v, uploaded_vram);
-                    } else {
-                        l.wq = upload_row_slice(t.wq, di, sh.h0 * D_, sh.h_n * D_, uploaded_vram);
+                    } else if (owns_kv(s_idx, di)) {
+                        const int64_t h0 = tp_kv_owner_.empty() ? sh.h0 : 0;
+                        const int64_t hn = tp_kv_owner_.empty() ? sh.h_n : H_;
+                        l.wq = upload_row_slice(t.wq, di, h0 * D_, hn * D_, uploaded_vram);
                         l.wk = upload_mat_dev(t.wk, di, uploaded_vram);
                         l.wv = upload_mat_dev(t.wv, di, uploaded_vram);
                         l.idx_q_b = upload_mat_dev(t.idx_q_b, di, uploaded_vram);
@@ -21551,7 +21591,7 @@ class cuda_backend final : public backend {
                         l.idx_q_norm_b = upload_float_dev(*t.idx_q_norm_b, di, uploaded_vram);
                         l.idx_k_norm_w = upload_float_dev(*t.idx_k_norm_w, di, uploaded_vram);
                         l.idx_k_norm_b = upload_float_dev(*t.idx_k_norm_b, di, uploaded_vram);
-                        l.wo = upload_col_slice(t.wo, di, sh.h0 * Vd_, sh.h_n * Vd_, uploaded_vram);
+                        l.wo = upload_col_slice(t.wo, di, h0 * Vd_, hn * Vd_, uploaded_vram);
                     }
                     if (t.ffn != ffn_kind::none) {
                         l.ffn_norm = upload_float_dev(*t.ffn_norm, di, uploaded_vram);
@@ -22523,7 +22563,7 @@ class cuda_backend final : public backend {
             const int64_t g_w  = tp_ ? d.sh.g_n : G_;
             const int64_t gv_w = tp_ ? d.sh.gdp_v : GdpV_;
             const int64_t ch_w = tp_ ? (4 * d.sh.gdp_d + 3 * d.sh.gdp_v) : (int64_t) hp.gdp_channels();
-            const int64_t h_w  = tp_ ? d.sh.h_n : H_;
+            const int64_t h_w  = tp_ && tp_kv_owner_.empty() ? d.sh.h_n : H_;
             const int64_t fx_w = tp_ ? d.sh.fx_n : Fx_;
             const int64_t fd_w = tp_ ? d.sh.fd_n : (int64_t) Fdense_;
             const size_t qkv_sz     = (size_t) std::max<int64_t>({ch_w, h_w * D_, h_w * Vd_, 2 * E_, 1});
@@ -22612,8 +22652,7 @@ class cuda_backend final : public backend {
         for (uint32_t il = 0; il < n_layer_; ++il) {
             if (tp_) {
                 for (size_t d = 0; d < devs_.size(); ++d) {
-                    if (hp.head_count_kv[il] > 0) { ++sp_on_dev[d]; }
-                    else { ++gdp_on_dev[d]; }
+                    if (hp.head_count_kv[il] == 0) { ++gdp_on_dev[d]; }
                 }
             } else {
                 const size_t d = (size_t) layer_dev_[il];
@@ -22621,12 +22660,10 @@ class cuda_backend final : public backend {
                 else { ++gdp_on_dev[d]; }
             }
         }
-        if (mtp_) {
-            if (tp_) {
-                for (size_t d = 0; d < devs_.size(); ++d) { ++sp_on_dev[d]; }
-            } else {
-                ++sp_on_dev[0];
-            }
+        if (tp_) {
+            for (size_t d = 0; d < devs_.size(); ++d) { sp_on_dev[d] = kv_layers_on((int) d); }
+        } else if (mtp_) {
+            ++sp_on_dev[0];
         }
         const uint64_t safety = cpu_moe_ ? (384ull << 20) : (160ull << 20);
         std::vector<uint64_t> dev_avail(devs_.size(), 0);
@@ -22922,7 +22959,7 @@ class cuda_backend final : public backend {
             const int64_t g_w   = tp_ ? d.sh.g_n : G_;
             const int64_t gv_w  = tp_ ? d.sh.gdp_v : GdpV_;
             const int64_t ch_w  = tp_ ? (4 * d.sh.gdp_d + 3 * d.sh.gdp_v) : (int64_t) hp.gdp_channels();
-            const int64_t h_w   = tp_ ? d.sh.h_n : H_;
+            const int64_t h_w   = tp_ && tp_kv_owner_.empty() ? d.sh.h_n : H_;
             const int64_t fx_w  = tp_ ? d.sh.fx_n : Fx_;
             const int64_t fd_w  = tp_ ? d.sh.fd_n : (int64_t) Fdense_;
             const size_t qkv_sz = (size_t) std::max<int64_t>({ch_w, h_w * D_, h_w * Vd_, 2 * E_, 1});
@@ -24455,6 +24492,7 @@ class cuda_backend final : public backend {
         info_.verify_window = kVerifyWindow;
         info_.fast_greedy_argmax = true;
         if (tp_) {
+            info_.tp_kv = tp_kv_owner_.empty() ? "replicated" : "distributed";
             std::string desc = be_tag + ", " + std::to_string(devs_.size()) + " GPU(s) (" + name_ + "), tensor-parallel (TP=" +
                                std::to_string(tp_n_);
             if (Fx_ > 0) {
@@ -24467,6 +24505,11 @@ class cuda_backend final : public backend {
             desc += ar_p2p_ ? (ar_buf_.p2p_push ? ", P2P-push" : ", P2P") : ", host-AR";
             if (ar_p2p_vmm_) { desc += "-vmm"; }
             desc += ar_f16_ ? "-f16)" : "-f32)";
+            if (!tp_kv_owner_.empty()) {
+                desc += " [KV distributed, layer owners";
+                for (int di : tp_kv_owner_) { desc += " " + std::to_string(di); }
+                desc += "]";
+            }
             if (mtp_) { desc += " +MTP"; }
             if (kv_auto_ || kv_stream_on_) {
                 desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
@@ -24582,9 +24625,8 @@ class cuda_backend final : public backend {
             (n_ctx_ > 0) ? ((kv_full_k_b + kv_full_v_b + kv_full_i_b) + (uint64_t) n_ctx_ - 1ull) / (uint64_t) n_ctx_
                          : (uint64_t) (kv_row_bytes(kv_mode_, D_) + kv_row_bytes(kv_mode_, Vd_) +
                                        kv_row_bytes(idx_kv_mode(), Id_));
-        // TP replicates the MTP cache on every rank, just like the trunk's sparse KV.
-        const uint64_t kv_layers_per_rank = sparse_count_ + (mtp_ ? 1u : 0u);
-        mem_.kv_per_input = kv_layers_per_rank * (uint64_t) tp_n_ * eff_kv_per_layer_tok;
+        const uint64_t kv_layers = sparse_count_ + (mtp_ ? 1u : 0u);
+        mem_.kv_per_input = kv_layers * (uint64_t) kv_copies() * eff_kv_per_layer_tok;
         mem_.vram_used = weights_bytes_;
         mem_.ram_used = ram_bytes_;
         {
@@ -25006,9 +25048,9 @@ class cuda_backend final : public backend {
                 const uint64_t conv_b = (uint64_t) 3 * (uint64_t) (4 * d.sh.gdp_d + 3 * d.sh.gdp_v) * sizeof(float);
                 const uint64_t s_b = (uint64_t) d.sh.g_n * (uint64_t) Vh_ * (uint64_t) K_ * sizeof(float);
                 kv_b = (uint64_t) n_seq_max_ *
-                       ((uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_layer_b +
+                       ((uint64_t) kv_layers_on((int) di) * kv_layer_b +
                         (uint64_t) gdp_count_ * (conv_b + s_b));
-                kv_ram_b = (uint64_t) n_seq_max_ * (uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_ram_layer_b;
+                kv_ram_b = (uint64_t) n_seq_max_ * (uint64_t) kv_layers_on((int) di) * kv_ram_layer_b;
                 slots = (int64_t) info_.experts_total;
                 la = 0;
                 lb = (int) n_layer_;
@@ -25285,7 +25327,10 @@ class cuda_backend final : public backend {
             b.mtp_pend_from_pos0 = false;
             if (tp_) {
                 for (int di = 0; di < tp_n_; ++di) {
-                    copy_kv_st(a.mtp_kv_tp[(size_t) di], b.mtp_kv_tp[(size_t) di], mn);
+                    if (owns_kv(-1, di)) {
+                        const size_t idx = kv_slot(0, di);
+                        copy_kv_st(a.mtp_kv_tp[idx], b.mtp_kv_tp[idx], mn);
+                    }
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     NCCK(cudaMemcpy(b.last_h_tp[(size_t) di], a.last_h_tp[(size_t) di],
                                     (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -25541,7 +25586,7 @@ class cuda_backend final : public backend {
             if (mtp_ && tp_) {
                 NCCK(cudaMemcpyAsync(st.last_h_tp[di], vw_last_h_tp_[di] + row * (size_t) E_,
                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
-                truncate_kv_st(st.mtp_kv_tp[di], std::max<int64_t>(0, keep_len - 1), st.kv_mode, s);
+                truncate_mtp_rank(st, di, std::max<int64_t>(0, keep_len - 1), st.kv_mode, s);
             } else if (mtp_ && di == 0) {
                 NCCK(cudaMemcpyAsync(st.last_h, vw_last_h_ + row * (size_t) E_,
                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
@@ -25697,7 +25742,7 @@ class cuda_backend final : public backend {
                         for (int di = 0; di < tp_n_; ++di) {
                             DevCtx & d = devs_[(size_t) di];
                             cudaSetDevice(d.runtime);
-                            truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, d.stream);
+                            truncate_mtp_rank(st, di, kv_n0, st.kv_mode, d.stream);
                             NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
                                                  cudaMemcpyDeviceToDevice, d.stream));
                             if (k > 1) {
@@ -25717,7 +25762,7 @@ class cuda_backend final : public backend {
                             flush_mtp_tp(st);
                             for (int di = 0; di < tp_n_; ++di) {
                                 cudaSetDevice(devs_[(size_t) di].runtime);
-                                truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
+                                truncate_mtp_rank(st, di, n_keep, st.kv_mode, devs_[(size_t) di].stream);
                                 NCCK(cudaMemcpyAsync(st.draft_h_tp[(size_t) di], st.last_h_tp[(size_t) di],
                                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice,
                                                      devs_[(size_t) di].stream));
@@ -25734,13 +25779,13 @@ class cuda_backend final : public backend {
             } catch (...) {
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
+                    truncate_mtp_rank(st, di, n_keep, st.kv_mode, devs_[(size_t) di].stream);
                 }
                 throw;
             }
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
-                truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
+                truncate_mtp_rank(st, di, n_keep, st.kv_mode, devs_[(size_t) di].stream);
             }
             return (int32_t) out.size();
         }
@@ -25811,7 +25856,7 @@ class cuda_backend final : public backend {
                 const int64_t n_keep = std::max<int64_t>(0, st.len - 1);
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
+                    truncate_mtp_rank(st, di, n_keep, st.kv_mode, devs_[(size_t) di].stream);
                     NCCK(cudaMemcpyAsync(st.draft_h_tp[(size_t) di], st.last_h_tp[(size_t) di],
                                          (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice,
                                          devs_[(size_t) di].stream));
@@ -25874,7 +25919,7 @@ class cuda_backend final : public backend {
                 for (int di = 0; di < tp_n_; ++di) {
                     DevCtx & d = devs_[(size_t) di];
                     cudaSetDevice(d.runtime);
-                    truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, d.stream);
+                    truncate_mtp_rank(st, di, kv_n0, st.kv_mode, d.stream);
                     NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, d.stream));
                     if (k > 1) {
@@ -25895,7 +25940,7 @@ class cuda_backend final : public backend {
                     const int64_t n_keep = std::max<int64_t>(0, st.len - 1);
                     for (int di = 0; di < tp_n_; ++di) {
                         cudaSetDevice(devs_[(size_t) di].runtime);
-                        truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
+                        truncate_mtp_rank(st, di, n_keep, st.kv_mode, devs_[(size_t) di].stream);
                         NCCK(cudaMemcpyAsync(st.draft_h_tp[(size_t) di], st.last_h_tp[(size_t) di],
                                              (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice,
                                              devs_[(size_t) di].stream));
@@ -26161,6 +26206,20 @@ class cuda_backend final : public backend {
     }
 #endif
     int tp_n_ = 1;
+    // Empty in the original head-parallel layout. Otherwise each MQA layer
+    // has one owner for all query heads, KV and index keys. MTP is last.
+    std::vector<int> tp_kv_owner_;
+    int kv_copies() const { return tp_kv_owner_.empty() ? tp_n_ : 1; }
+    bool owns_kv(int si, int di) const {
+        return tp_kv_owner_.empty() || (si < 0 ? tp_kv_owner_.back() : tp_kv_owner_[(size_t) si]) == di;
+    }
+    size_t kv_slot(int si, int di) const {
+        return (size_t) si * kv_copies() + (tp_kv_owner_.empty() ? di : 0);
+    }
+    uint32_t kv_layers_on(int di) const {
+        return tp_kv_owner_.empty() ? sparse_count_ + (mtp_ ? 1u : 0u)
+                                    : (uint32_t) std::count(tp_kv_owner_.begin(), tp_kv_owner_.end(), di);
+    }
     // Mixed-GPU (discrete lead(s) + unified-memory helper) state
     bool mixed_helper_ = false;
     bool mixed_overlap_ = true;
@@ -27058,6 +27117,10 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
     }
 
+    void truncate_mtp_rank(SeqGpu & seq, int di, int64_t n, int mode, cudaStream_t stream) {
+        if (owns_kv(-1, di)) { truncate_kv_st(seq.mtp_kv_tp[kv_slot(0, di)], n, mode, stream); }
+    }
+
     void truncate_kv_st(SeqGpu::KvSt & kv, int64_t new_n, int mode, cudaStream_t stream = 0) {
         if (new_n < 0) { new_n = 0; }
         const int64_t old_n = kv.n;
@@ -27144,7 +27207,7 @@ class cuda_backend final : public backend {
     void alloc_seq(SeqGpu & s) {
         s.kv_mode = kv_auto_ ? 1 : kv_mode_;
         s.gdp.resize((size_t) gdp_count_ * (size_t) tp_n_);
-        s.kv.resize((size_t) sparse_count_ * (size_t) tp_n_);
+        s.kv.resize((size_t) sparse_count_ * kv_copies());
         const int64_t vram_rows = kv_stream_on_ ? kv_res_ : n_ctx_;
         const size_t kb = (size_t) kv_buf_bytes_for(vram_rows, D_);
         const size_t vb = (size_t) kv_buf_bytes_for(vram_rows, Vd_);
@@ -27198,8 +27261,8 @@ class cuda_backend final : public backend {
                         NCCK(cudaMemset(g.conv_hist, 0, conv_bytes));
                         NCCK(cudaMalloc(&g.s, s_bytes));
                         NCCK(cudaMemset(g.s, 0, s_bytes));
-                    } else {
-                        alloc_kv_one(s.kv[(size_t) l0.sparse_index * (size_t) tp_n_ + (size_t) di], di);
+                    } else if (owns_kv(l0.sparse_index, di)) {
+                        alloc_kv_one(s.kv[kv_slot(l0.sparse_index, di)], di);
                     }
                 }
             }
@@ -27228,12 +27291,12 @@ class cuda_backend final : public backend {
         if (mtp_) {
             const size_t hb = (size_t) E_ * sizeof(float);
             if (tp_) {
-                s.mtp_kv_tp.resize((size_t) tp_n_);
+                s.mtp_kv_tp.resize(kv_copies());
                 s.last_h_tp.assign((size_t) tp_n_, nullptr);
                 s.prev_h_tp.assign((size_t) tp_n_, nullptr);
                 s.draft_h_tp.assign((size_t) tp_n_, nullptr);
                 for (int di = 0; di < tp_n_; ++di) {
-                    alloc_kv_one(s.mtp_kv_tp[(size_t) di], di);
+                    if (owns_kv(-1, di)) { alloc_kv_one(s.mtp_kv_tp[kv_slot(0, di)], di); }
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     NCCK(cudaMalloc(&s.last_h_tp[(size_t) di], hb));
                     NCCK(cudaMalloc(&s.prev_h_tp[(size_t) di], hb));
@@ -27280,8 +27343,8 @@ class cuda_backend final : public backend {
         }
         for (auto & kv : s.kv) { free_kv_one(kv); }
         if (!s.mtp_kv_tp.empty()) {
-            for (int di = 0; di < (int) s.mtp_kv_tp.size(); ++di) {
-                free_kv_one(s.mtp_kv_tp[(size_t) di]);
+            for (auto & kv : s.mtp_kv_tp) { free_kv_one(kv); }
+            for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
                 if (di < (int) s.last_h_tp.size() && s.last_h_tp[(size_t) di]) { cudaFree(s.last_h_tp[(size_t) di]); }
                 if (di < (int) s.prev_h_tp.size() && s.prev_h_tp[(size_t) di]) { cudaFree(s.prev_h_tp[(size_t) di]); }
@@ -27638,7 +27701,7 @@ class cuda_backend final : public backend {
             append_gdp_bytes(st, out);
 
             for (uint32_t si = 0; si < sparse_count_; ++si) {
-                const SeqGpu::KvSt & kv = tp_ ? st.kv[(size_t) si * (size_t) tp_n_] : st.kv[(size_t) si];
+                const SeqGpu::KvSt & kv = st.kv[kv_slot(si, 0)];
                 if (kv.n != len) {
                     throw error("sequence state: internal K/V length mismatch");
                 }
@@ -27827,13 +27890,8 @@ class cuda_backend final : public backend {
             const uint8_t * sk = data + kv_offs[(size_t) si].k;
             const uint8_t * sv = data + kv_offs[(size_t) si].v;
             const uint8_t * si_ptr = data + kv_offs[(size_t) si].i;
-            if (tp_) {
-                for (int di = 0; di < tp_n_; ++di) {
-                    upload_kv_bytes(st.kv[(size_t) si * (size_t) tp_n_ + (size_t) di],
-                                    (int64_t) len, sk, sv, si_ptr, rb_k, rb_v, rb_i);
-                }
-            } else {
-                upload_kv_bytes(st.kv[(size_t) si], (int64_t) len, sk, sv, si_ptr, rb_k, rb_v, rb_i);
+            for (int copy = 0; copy < kv_copies(); ++copy) {
+                upload_kv_bytes(st.kv[kv_slot(si, copy)], (int64_t) len, sk, sv, si_ptr, rb_k, rb_v, rb_i);
             }
         }
         if (mtp_) {
@@ -27846,8 +27904,10 @@ class cuda_backend final : public backend {
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     NCCK(cudaMemcpy(st.last_h_tp[(size_t) di], lh_src,
                                     (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
-                    upload_kv_bytes(st.mtp_kv_tp[(size_t) di], (int64_t) want_mn,
-                                    mk, mv, mi, rb_k, rb_v, rb_i);
+                    if (owns_kv(-1, di)) {
+                        upload_kv_bytes(st.mtp_kv_tp[kv_slot(0, di)], (int64_t) want_mn,
+                                        mk, mv, mi, rb_k, rb_v, rb_i);
+                    }
                 }
             } else {
                 cudaSetDevice(devs_[0].runtime);
@@ -34212,8 +34272,16 @@ class cuda_backend final : public backend {
     void run_sparse_kv_tp_dev(int di, LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T,
                               bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
         const TpShard & sh = devs_[(size_t) di].sh;
-        const int qdim_loc = (int) (sh.h_n * D_);
-        const int adim_loc = (int) (sh.h_n * Vd_);
+        // All ranks already have the same residual stream. Only the owner
+        // computes sparse attention. The existing mixer all-reduce delivers
+        // its result to every rank without transferring KV history.
+        if (!owns_kv(l.sparse_index, di)) {
+            NCCK(cudaMemsetAsync(w.mixer, 0, (size_t) T * E_ * sizeof(float), st));
+            return;
+        }
+        const int heads = (int) (tp_kv_owner_.empty() ? sh.h_n : H_);
+        const int qdim_loc = (int) (heads * D_);
+        const int adim_loc = (int) (heads * Vd_);
         const int iqdim = (int) (Ih_ * Id_);
         const DevMat * smats[5] = {&l.wq, &l.wk, &l.wv, &l.idx_k, &l.idx_proj};
         float *        sys[5]   = {w.qkv, w.k, w.v, w.idx_k_raw, w.idx_w};
@@ -34289,13 +34357,13 @@ class cuda_backend final : public backend {
             kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
         NCCK(cudaGetLastError());
 
-        run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st, mode);
+        run_sparse_attn_core(kv, w, heads, pos0, T, use_sel, use_d_pos0, st, mode);
         launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, st);
     }
 
     void run_sparse_tp_dev(int di, LayerGpu & l, SeqGpu & seq, Workspace & w, int64_t pos0, int T,
                            bool use_sel, bool use_d_pos0, cudaStream_t st) {
-        run_sparse_kv_tp_dev(di, l, seq.kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di],
+        run_sparse_kv_tp_dev(di, l, seq.kv[kv_slot(l.sparse_index, di)],
                              w, pos0, T, use_sel, use_d_pos0, st, seq.kv_mode);
     }
 
@@ -34747,7 +34815,7 @@ class cuda_backend final : public backend {
             if (l.ffn == ffn_kind::moe && l.ffn_pre_exp_norm) {
                 launch_rmsnorm(w.final_mixed, l.ffn_pre_exp_norm, w.shortcut, (int) E_, T, d.stream);
             }
-            run_sparse_kv_tp_dev(di, l, st.mtp_kv_tp[(size_t) di], w, pos0, T, use_sel, use_d_pos0, d.stream, st.kv_mode);
+            run_sparse_kv_tp_dev(di, l, st.mtp_kv_tp[kv_slot(0, di)], w, pos0, T, use_sel, use_d_pos0, d.stream, st.kv_mode);
             if (ov_p2p_mtp_moe) {
                 // Stage 1: Mixer AR on high-priority ar_stream || Routed MoE on d.stream (uses w.shortcut)
                 NCCK(cudaEventRecord(d.ev_ar_start, d.stream));
@@ -35847,7 +35915,7 @@ class cuda_backend final : public backend {
         const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
         for (int di = 0; di < tp_n_; ++di) {
             cudaSetDevice(devs_[(size_t) di].runtime);
-            truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, devs_[(size_t) di].stream);
+            truncate_mtp_rank(st, di, kv_n0, st.kv_mode, devs_[(size_t) di].stream);
         }
         if (st.mtp_pend_from_pos0) {
             if (k > 1) {
@@ -36006,7 +36074,7 @@ class cuda_backend final : public backend {
             const int64_t mn = std::max<int64_t>(0, pos0 - 1);
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
-                truncate_kv_st(st.mtp_kv_tp[(size_t) di], mn, st.kv_mode, devs_[(size_t) di].stream);
+                truncate_mtp_rank(st, di, mn, st.kv_mode, devs_[(size_t) di].stream);
                 if (pos0 > 0) {
                     NCCK(cudaMemcpyAsync(st.prev_h_tp[(size_t) di], st.last_h_tp[(size_t) di],
                                          (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice,
