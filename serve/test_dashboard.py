@@ -521,6 +521,14 @@ class GpuMap(unittest.TestCase):
         self.assertIsNone(self.gm.parse("INFO context=32768"))
         self.assertEqual(self.gm.pci_key("00000000:0A:00.0"), "0000:0a:00")
 
+    def test_glimmer_before_first_nvml_sample_uses_physical_indices(self):
+        from types import SimpleNamespace
+        env = {"CUDA_VISIBLE_DEVICES": "0,1,2,3,5,4"}
+        engine = SimpleNamespace(info={"engine_kind": "glimmer"}, spawn=("maya-glimmer", [], None, None, env),
+                                 vram=[{"dev": 5, "drafter": 100}, {"dev": 4, "kv": 200}])
+        rows = Service._gpu_map(SimpleNamespace(engine=engine, vision=None), [])
+        self.assertEqual([(r["dev"], r["index"]) for r in rows], [(4, 5), (5, 4)])
+
     def test_qwen4_separates_lookup_verification_from_mtp_and_host_kv(self):
         baseline = (f"VRAM dev=0 pci=0000:61:00.0 layers=0-3 ctx=2048 total={24 * GB} free={10 * GB} "
                     f"weights={GB} pool={5 * GB} slots=48 kv={GB} kv_ram={2 * GB} act={GB} prompt=1024 verify={GB} ")
@@ -1239,6 +1247,39 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["reading"], "waiting")
         self.assertEqual(got["resident"], "10,240 / 10,240")
         self.assertTrue(got["fileHit"])
+
+    def test_glimmer_memory_and_drafting_use_physical_gpus_and_inclusive_layers(self):
+        got = self.node("""
+const mon = await import(web + "/monitor.js"), about = await import(web + "/settings.js");
+const engine = {engine_kind: "glimmer", max_context: 524288, parallel: 6, batch_decode: 2, swa: 2048,
+                dflash: 1, spec: 4, speculation: ["DFlash2"], drafter_name: "head.gguf", drafter_gpu: 1,
+                images: true, vision: "glimmer", vision_name: "vision.gguf", kv: "f16", maya_version: "test"};
+const rows = [{dev: 0, index: 5, layers: [0, 50], parts: {kv: 2 ** 30, prompt: 2 ** 30, vision: 2 ** 30}},
+              {dev: 1, index: 4, layers: [51, 51], parts: {kv: 2 ** 30, drafter: 2 ** 30}}];
+const live = {state: "generating", active: 2, elapsed_s: 4};
+const tiers = {now: {draft_acc: 3, draft_off: 4, draft_active: 2, time: Date.now() / 1000}};
+st.S.metrics = {engine, live, tiers, gpu_map: rows};
+st.S.ctxInfo = {context: 524288, kv_ctx: 524288, kv_gb: 39.62841796875,
+  glimmer: {kv_row_bytes: 1024, parallel: 6, layers: 52, swa_layers: 39, swa_ring: 2816, swa_stages: 5}};
+const nodes = (v) => Array.isArray(v) ? v.flatMap(nodes) : v?.props ? [v, ...nodes(v.props.children)] : [];
+const tp = nodes(mon.MonitorPage()).find(v => v.type?.name === "Throughput");
+const notes = nodes(tp.type(tp.props)).filter(v => v.props.class === "stat__note").map(v => v.props.children).flat().join("");
+console.log(JSON.stringify({notes, layers: rows.map(r => mon.gpuLayers(r, engine)),
+  memory: mon.glimmerMemoryNotes(engine, live, rows), facts: Object.fromEntries(about.facts()),
+  estimate: sv.ctxEstimate(262144).gb, small: sv.ctxEstimate(2048).gb,
+  live: sv.speculationView(st.S.metrics).short,
+  reading: sv.speculationView({engine, live: {state: "reading"}, requests: [{drafts_offered: 4, drafts_accepted: 3}]}).state,
+  unloaded: mon.glimmerMemoryNotes(engine, {state: "unloaded"}, rows)}));""")
+        self.assertIn("DFlash2 · GPU 4", got["notes"])
+        self.assertNotIn("DSpark", got["notes"])
+        self.assertEqual(got["layers"], ["layers 0–50", "layer 51"])
+        for value in ("KV cache (F16)", "6 × 512K", "SWA buffers", "GPU 4", "vision.gguf"):
+            self.assertIn(value, " ".join(got["memory"]))
+        self.assertIn("head.gguf", got["facts"]["Speculation"])
+        self.assertEqual(got["facts"]["Decode batch"], "2")
+        self.assertEqual(got["estimate"], (18 * 262144 + 39 * 2816) * 6 / 2**20)
+        self.assertEqual(got["small"], 52 * 2048 * 6 / 2**20)
+        self.assertEqual((got["live"], got["reading"], got["unloaded"]), ("75%", "waiting", []))
 
     def test_qwen4_memory_notes_name_the_devices_and_the_cpu_only_parts(self):
         got = self.node("""

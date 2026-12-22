@@ -77,6 +77,25 @@ class Boxes(unittest.TestCase):
         self.assertIn("live · 19,456 routed experts", D.tiers_sub(METRICS).plain)
         self.assertIn("while it writes", text(D.tiers({"engine": {}}, 56)))    # (the mock engine: no tiers)
 
+    def test_glimmer_shows_memory_instead_of_experts_and_tracks_live_drafts(self):
+        m = {**METRICS,
+             "engine": {"engine_kind": "glimmer", "kv": "f16", "max_context": 524288, "parallel": 6,
+                        "batch_decode": 2, "speculation": ["DFlash2"], "drafter_name": "draft.gguf",
+                        "vision_name": "vision.gguf", "layers": 52},
+             "gpu_map": [{"index": 5, "dev": 0, "layers": [0, 50], "parts": {"vision": 2**30, "prompt": 2**30}},
+                         {"index": 4, "dev": 1, "layers": [51, 51], "parts": {"drafter": 2**30, "kv": 3 * 2**30}}],
+             "tiers": {"now": {"time": time.time(), "draft_acc": 3, "draft_off": 4}}}
+        out = text(D.tiers(m, 55), 55) + text(D.speed(m, 55), 55)
+        for expected in ("6 × 512K", "SWA buffers", "DFlash2", "GPU 4", "GPU 5", "0–50", "draft.gguf",
+                         "vision.gguf", "Decode batch", "Active slots", "3 / 4 (75.0%)"):
+            self.assertIn(expected, out)
+        self.assertNotIn("VRAM hit", out)
+        self.assertNotIn("experts", D.tiers_sub(m).plain)
+        m["requests"] = [dict(METRICS["requests"][0], drafts_accepted=4, drafts_offered=10)]
+        m["live"] = {"state": "idle"}
+        self.assertIn("40.0%", text(D.requests(m, 110)))
+        self.assertIn("4 / 10", text(D.speed(m, 55)))
+
     def test_ergo_shows_resident_prefill_and_decode_and_the_loaded_drafter(self):
         m = {**METRICS,
              "engine": {"engine_kind": "ergo", "experts": 16128, "vram_slots": 13250, "prefill_slots": 16,

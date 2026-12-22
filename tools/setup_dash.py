@@ -205,7 +205,10 @@ def speed(m: dict, width: int):
     gen, reading = state == "generating", state == "reading"
     q4 = eng.get("engine_kind") == "qwen4moe"
     rate = live.get("tok_s") if gen else last and last.get("decode_tok_s")
-    if q4 and (reading or state == "unloaded"):
+    glimmer = eng.get("engine_kind") == "glimmer"
+    writing = live.get("writing") or 0
+    per_answer = rate / writing if glimmer and gen and writing > 1 and rate else None
+    if (q4 or glimmer) and (reading or state == "unloaded"):
         rate = None  # The previous answer's decode rate does not describe this prefill.
     prefill = live.get("prefill_tok_s_mean") if state != "idle" else last and prefill_rate(last)
     side = [Text("tok/s", f"bold {MUTED}"),
@@ -214,6 +217,8 @@ def speed(m: dict, width: int):
             Text.assemble(("prefill ", MUTED), (fmt(prefill), f"bold {INK}"), (" tok/s", MUTED)), Text("")]
     digits = big(fmt(rate, 1).replace(",", "") if rate is not None else "-")
     lines = [Text.assemble(gradient(row, "bold"), "   ", s) for row, s in zip(digits, side)]
+    if per_answer:
+        lines.append(label("Per answer", f"{fmt(per_answer, 1)} tok/s · {writing} writing"))
     lines.append(spark(h.get("tok_s"), width))
     if state == "reading":
         what = (f"{fmt(live.get('prompt_read'))} / {fmt(live.get('prompt_total'))} prompt tokens"
@@ -232,7 +237,7 @@ def speed(m: dict, width: int):
         badge += f" · {live['queued']} queued"
     lines.append(Text.assemble(("● ", tone), (badge, f"bold {tone}"), ("  " + what, MUTED)))
     lines.append(bar(frac, width))
-    mtp_status = q4 or eng.get("engine_kind") == "nemochonk"
+    mtp_status = q4 or eng.get("engine_kind") in ("nemochonk", "glimmer")
     if mtp_status and state != "unloaded":
         lines.extend(qwen4_drafting(eng, live, tn or {}, last, width))
     elif not mtp_status and (draft := eng.get("drafter_name")):
@@ -248,7 +253,9 @@ def speed(m: dict, width: int):
             lines.append(label("Drafts kept", f"{fmt(kept)} / {fmt(offered)}"))
     ms = ((tn or {}).get("ms_tok") if gen and not q4 else None) or (1000 / rate if rate else None)
     fresh = tn and tn.get("time") and time.time() - tn["time"] <= 30
-    if q4:
+    if glimmer:
+        cache = label("Active slots", f"{live.get('active', 0)} / {eng.get('parallel', 1)}")
+    elif q4:
         # Qwen4's DONE hit rate counts only file-tier experts already in the staging ring, not VRAM residency.
         slots, total = eng.get("expert_slots"), eng.get("experts")
         cache = label("VRAM experts", f"{fmt(slots)} / {fmt(total)}"
@@ -259,10 +266,10 @@ def speed(m: dict, width: int):
     used = (live.get("prompt_tokens") or 0) + (live.get("generated") or 0) if state != "idle" else \
         (last.get("prompt_tokens") or 0) + (last.get("output_tokens") or 0) if last else 0
     grid = Table.grid(expand=True, padding=(0, 2))
-    latency = label("Time per token", fmt(ms, 1), "ms")
+    latency = label("Time per token", fmt(1000 / per_answer if per_answer else ms, 1), "ms")
     context = label("Context", f"{kfmt(used)} / {ctxfmt(eng.get('max_context'))}")
     served = label("Requests", totals.get("requests"))
-    if q4 and max(latency.cell_len, context.cell_len) + max(cache.cell_len, served.cell_len) + 2 > width:
+    if (q4 or glimmer) and max(latency.cell_len, context.cell_len) + max(cache.cell_len, served.cell_len) + 2 > width:
         for item in (latency, cache, context, served):
             grid.add_row(item)
     else:
@@ -317,11 +324,49 @@ def qwen4_placement(eng: dict, n: dict, live: dict) -> bool:
         eng.get("expert_slots") is not None and eng.get("ram_slots") is not None and live.get("state") != "unloaded"
 
 
+def glimmer_memory(m: dict, width: int):
+    eng = m.get("engine") or {}
+    cards = m.get("gpu_map") or []
+    if (m.get("live") or {}).get("state") == "unloaded":
+        return Text("Model unloaded", MUTED)
+    if not cards:
+        return Text("Waiting for GPU memory statistics", MUTED)
+
+    def index(g):
+        return g["dev"] if g.get("index") is None else g["index"]
+
+    def total(key):
+        return sum(g["parts"].get(key, 0) for g in cards)
+
+    slots = eng.get("parallel", 1)
+    lines = [label("KV " + str(eng.get("kv", "")).upper(),
+                   f"{gb(total('kv'), 2)} GiB · {slots} × {ctxfmt(eng.get('max_context'))}"),
+             label("Decode batch", eng.get("batch_decode", 1))]
+    if total("prompt"):
+        lines.append(label("SWA buffers", gb(total("prompt"), 2), "GiB"))
+    for key, name, file in (("drafter", "DFlash2", "drafter_name"), ("vision", "Vision", "vision_name")):
+        for g in cards:
+            if g["parts"].get(key):
+                lines.append(label(name, f"GPU {index(g)} · {gb(g['parts'][key], 2)} GiB"))
+                if eng.get(file):
+                    lines.append(Text(eng[file], MUTED, overflow="fold"))
+    table = Table(box=None, expand=True, padding=(0, 1), pad_edge=False, header_style=f"bold {MUTED}")
+    for col in ("GPU", "Layers", "Weights" if width >= 40 else "Wts", "KV", "SWA"):
+        table.add_column(col, justify="right", no_wrap=True)
+    for g in cards:
+        layers, parts = g.get("layers"), g["parts"]
+        where = "–" if not layers else str(layers[0]) if layers[0] == layers[1] else f"{layers[0]}–{layers[1]}"
+        table.add_row(str(index(g)), where, *(gb(parts.get(k, 0), 2) for k in ("weights", "kv", "prompt")))
+    return Group(*lines, table)
+
+
 def tiers(m: dict, width: int):
     """Where the experts live (the GLM engine's STAT lines): the bar, how many each tier holds, what a token takes
     from RAM and the SSD - and the Monitor's advice when the numbers call for it."""
     t, eng = m.get("tiers") or {}, m.get("engine") or {}
     n, h = t.get("now"), t.get("history") or {}
+    if eng.get("engine_kind") == "glimmer":
+        return glimmer_memory(m, width)
     if eng.get("engine_kind") == "ergo":
         return ergo_tiers(m, width)
     step5 = eng.get("engine_kind") == "step5"
@@ -402,6 +447,8 @@ def tiers(m: dict, width: int):
 
 def tiers_sub(m: dict) -> Text:
     n, eng = (m.get("tiers") or {}).get("now"), m.get("engine") or {}
+    if eng.get("engine_kind") == "glimmer":
+        return Text(f"{eng.get('layers', 52)} dense layers · GiB", f"italic {FAINT}")
     if qwen4_placement(eng, n or {}, m.get("live") or {}):
         return Text(f"placement at load · {fmt(eng['experts'])} routed experts", f"italic {FAINT}")
     if eng.get("engine_kind") == "ergo":
@@ -495,7 +542,8 @@ def requests(m: dict, width: int, rows: int = 8):
     table = Table(box=None, expand=True, padding=(0, 1), header_style=f"bold {MUTED}", pad_edge=False)
     wide = width >= 90
     q4 = (m.get("engine") or {}).get("engine_kind") == "qwen4moe"
-    metrics = ("Drafts kept", "File-cache hit") if q4 and wide else ("Drafts",) if q4 else ("VRAM hit",)
+    glimmer = (m.get("engine") or {}).get("engine_kind") == "glimmer"
+    metrics = ("Drafts kept", "File-cache hit") if q4 and wide else ("Drafts",) if q4 or glimmer else ("VRAM hit",)
     for col in ("Time", "Status", *(("API",) if wide else ()), "Prompt", *(("Reused",) if wide else ()), "Prefill",
                 "Output", "Decode", *metrics, "Duration"):
         table.add_column(col, justify="left" if col in ("Time", "Status", "API") else "right", no_wrap=True)
@@ -505,9 +553,9 @@ def requests(m: dict, width: int, rows: int = 8):
         hit = r.get("hit_rate")
         hit = "–" if hit is None else f"{100 * hit:.1f}%"
         results = [hit]
-        if q4:
+        if q4 or glimmer:
             results = ["Off" if r.get("spec_off") else draft_acceptance(r.get("drafts_accepted"), r.get("drafts_offered"))]
-            if wide:
+            if q4 and wide:
                 results.append(hit)
         table.add_row(Text(datetime.fromtimestamp(r.get("time") or 0).strftime("%H:%M:%S"), MUTED), Text(status, tone),
                       *((Text(API.get(r.get("api"), r.get("api") or ""), MUTED),) if wide else ()),
@@ -679,7 +727,10 @@ class Dashboard(VerticalScroll):
             self.query_one("#dash-banner").display = bool(note.plain)
         self.put("#dash-speed", speed(m, half))
         self.put("#dash-tiers", tiers(m, half))
-        self.query_one("#dash-tiers").border_subtitle = tiers_sub(m)
+        placement = self.query_one("#dash-tiers")
+        glimmer = (m.get("engine") or {}).get("engine_kind") == "glimmer"
+        placement.border_title = title("Model memory" if glimmer else "Where the experts live")
+        placement.border_subtitle = tiers_sub(m)
         gpu_count = len((m.get("hardware") or {}).get("gpus") or [])
         self.query_one("#dash-gpus").border_subtitle = Text(f"{gpu_count} cards" if gpu_count > 1 else "",
                                                             f"italic {FAINT}")

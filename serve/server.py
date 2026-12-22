@@ -1358,7 +1358,7 @@ class StrataEngine:
                  env: dict | None = None):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--draft", "--dspark", "--mtp",
-                                                               "--drafting")}
+                                                               "--drafting", "--dflash", "--mmproj")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
@@ -1417,6 +1417,15 @@ class StrataEngine:
             # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
             self.ended = True
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
+        if self.info.get("engine_kind") == "glimmer":
+            # Use logical CUDA ordinals here. The GPU map resolves PCI IDs to physical GPU numbers.
+            for flag, enabled, role, part in (("--dflash", "dflash", "drafter", "drafter"),
+                                              ("--mmproj", "vision", "vision", "vision_own")):
+                if self.info.get(enabled) and (file := paths.get(flag)):
+                    self.info[role + "_name"] = Path(file).name
+                    self.info[role + "_gpu"] = next((r["dev"] for r in self.vram if r.get(part)), None)
+            if self.vram:
+                self.info.update(kv_ctx=self.max_context, kv_gb=sum(r.get("kv", 0) for r in self.vram) / 2**30)
         if self.info.get("engine_kind") == "ik2":
             # The engine confirms it retained the drafter after calibration. Older builds report the active DSpark flag.
             fmt = self.info.get("drafter_format")
@@ -4064,6 +4073,11 @@ class Service:
                 ram = {"ram_gb": round(vm.total / 2**30, 1), "ram_free_gb": round(vm.available / 2**30, 1)}
             except Exception:  # noqa: BLE001 - psutil is optional: no RAM figures, no RAM warning
                 pass
+        if info.get("engine_kind") == "glimmer" and info.get("kv_row_bytes"):
+            # Scale the global layers, bounded rings and one SWA scratch pair per
+            # affected GPU separately. A reload can change the layer split.
+            rng["glimmer"] = {k: info[k] for k in ("kv_row_bytes", "parallel", "layers", "swa_layers",
+                                                   "swa_ring", "swa_stages")}
         return {"context": self.engine.max_context, **rng,
                 "kv_gb": info.get("kv_gb"), "kv_ctx": info.get("kv_ctx"),
                 "kv_resident": info.get("kv_resident") or 0,
@@ -4739,8 +4753,18 @@ class Service:
         vproc = getattr(v, "proc", None) if v is not None else None
         lent = v is not None and getattr(v, "lend", None) is not None and (vproc is not None or getattr(v, "owed", False))
         listed = {pid for c in cards or [] for pid in c.get("procs") or {}}
-        return gpu_map.view(report, cards, nvml_pids(proc.pid if proc is not None else None, listed),
+        rows = gpu_map.view(report, cards, nvml_pids(proc.pid if proc is not None else None, listed),
                             nvml_pids(vproc.pid if vproc is not None else None, listed), lent)
+        if (getattr(self.engine, "info", {}) or {}).get("engine_kind") == "glimmer":
+            # Before the first NVML sample, CUDA ordinals can differ from
+            # physical indices, e.g. for CUDA_VISIBLE_DEVICES=0,1,2,3,5,4.
+            spawn = getattr(self.engine, "spawn", None)
+            visible = ((spawn[4] if spawn else None) or {}).get("CUDA_VISIBLE_DEVICES", "").split(",")
+            for row in rows:
+                dev = row["dev"]
+                if row["index"] is None and 0 <= dev < len(visible) and visible[dev].isdigit():
+                    row["index"] = int(visible[dev])
+        return rows
 
     # the GLM engine's live STAT values (StrataEngine._parse_stat) exported as gauges: key -> help
     PROM_STAT = {"tok_s": "Decode rate over the running request, tokens/s",

@@ -9,6 +9,7 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <random>
@@ -181,6 +182,32 @@ class DecodeQueue {
     array<uint64_t, 9> histogram{};
 
   public:
+    // One snapshot for all currently decoding requests. DONE still carries
+    // individual totals. Never mix finished requests with the next batch.
+    struct DraftCounts {
+        int kept, offered, rounds;
+    };
+    void report(const void *slot, DraftCounts counts) {
+        lock_guard guard(stats_lock);
+        bool changed = counts.rounds <= 0;
+        if (counts.rounds < 0)
+            active_drafts.erase(slot);
+        else
+            active_drafts[slot] = counts;
+        if (active_drafts.empty() || (!changed && counts.rounds != 1 && elapsed(last_report) < 250))
+            return;
+        last_report = Clock::now();
+        DraftCounts sum{};
+        for (auto &[key, c] : active_drafts) {
+            sum.kept += c.kept;
+            sum.offered += c.offered;
+            sum.rounds += c.rounds;
+        }
+        lock_guard output(output_lock);
+        cout << "STAT draft_acc=" << sum.kept << " draft_off=" << sum.offered
+             << " draft_rounds=" << sum.rounds << " draft_active=" << active_drafts.size() << endl;
+    }
+
     struct Participant {
         DecodeQueue *queue;
         explicit Participant(DecodeQueue *q) : queue(q) {
@@ -242,6 +269,12 @@ class DecodeQueue {
         if (work.error)
             rethrow_exception(work.error);
     }
+  private:
+    mutex stats_lock;
+    map<const void *, DraftCounts> active_drafts;
+    Clock::time_point last_report{};
+
+  public:
     ~DecodeQueue() {
         for (size_t n = 1; n < histogram.size(); ++n)
             if (histogram[n])
@@ -335,7 +368,10 @@ struct Session {
         int produced = 0;
         string why = "length";
         int max_new = min(r.limit ? r.limit : opt.ctx - n, opt.ctx - n);
-        int kept = 0, offered = 0;
+        int kept = 0, offered = 0, rounds = 0;
+        const bool report = queue && !opt.draft.empty();
+        if (report)
+            queue->report(this, {});
         auto emit = [&](int token) {
             reply("T", rid, token);
             ++produced;
@@ -382,6 +418,8 @@ struct Session {
                 }
                 ++confirmed;
             }
+            if (report)
+                queue->report(this, {kept, offered, ++rounds});
             if (step.features.empty())
                 engine.commit(start, confirmed);
             else {
@@ -471,6 +509,8 @@ struct Pool {
                 reply("ERR", job->rid, e.what());
                 reply("DONE", job->rid, "0 0 0 0 error 0 0 0 0 0");
             }
+            if (!slot.session.opt.draft.empty())
+                decode_queue.report(&slot.session, {0, 0, -1});
             slot.job.reset();
             assign();
         }
@@ -532,7 +572,11 @@ struct Pool {
             }
         }
     }
-    void serve(const Options &opt) {
+    void serve(const Model &model, const vector<Part> &plan) {
+        const auto &opt = model.opt;
+        int swa_stages = count_if(plan.begin(), plan.end(), [&](const Part &p) {
+            return any_of(model.local + p.first, model.local + p.end, [](bool sw) { return sw; });
+        });
         cin.tie(nullptr);
         vector<jthread> workers;
         auto shutdown = [&] {
@@ -547,7 +591,10 @@ struct Pool {
             cout << "INFO engine_kind=glimmer kv=f16 dflash=" << (!opt.draft.empty())
                  << " spec=" << (opt.draft.empty() ? 0 : opt.nmax)
                  << (opt.vision.empty() ? "" : " vision=glimmer")
-                 << " layers=52 swa=2048 slot=1 parallel=" << slots.size()
+                 << " layers=" << N << " swa=" << W << " chunk=" << opt.chunk
+                 << " swa_layers=" << count(model.local, model.local + N, true)
+                 << " swa_stages=" << swa_stages << " swa_ring=" << (opt.full ? 0 : opt.ring())
+                 << " kv_row_bytes=" << D * KV * 4 << " slot=1 parallel=" << slots.size()
                  << " batch_decode=" << opt.batch_decode << "\nREADY " << opt.ctx << " stop";
             if (multi)
                 cout << " multi=" << slots.size();
@@ -648,6 +695,7 @@ int main(int argc, char **argv) {
                 cout << "VRAM dev=" << p.gpu << " weights=" << p.weights
                      << " drafter=" << (p.end == N ? m.draft_bytes : 0)
                      << " vision_own=" << (p.first == 0 ? m.vision_bytes : 0) << " kv=" << p.cache
+                     << " prompt=" << p.scratch << " workspace_est=" << p.workspace
                      << " layers=" << p.first << "-" << p.end - 1 << endl;
             return 0;
         }
@@ -675,7 +723,7 @@ int main(int argc, char **argv) {
             atomic<bool> cancel{false};
             session.generate(Request("GEN " + to_string(max_new) + " temperature=0 " + ids), cancel).send(-1);
         } else {
-            pool.serve(opt);
+            pool.serve(m, plan);
         }
         return 0;
     } catch (const exception &e) {

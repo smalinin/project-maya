@@ -14,8 +14,16 @@ def compare(engine, model, ids, count, extra):
     def send(line):
         print(line, file=p.stdin, flush=True)
 
+    live_drafts = []
+
     def recv():
         line = p.stdout.readline()
+        while line.startswith("STAT "):
+            metrics = dict(x.split("=") for x in line.split()[1:])
+            live_drafts.append(metrics)
+            assert 0 < int(metrics["draft_active"]) <= count
+            assert 0 <= int(metrics["draft_acc"]) <= int(metrics["draft_off"])
+            line = p.stdout.readline()
         if not line:
             raise RuntimeError(f"engine exited ({p.poll()})")
         return line.split()
@@ -51,9 +59,27 @@ def compare(engine, model, ids, count, extra):
         return tokens, stats, errors
 
     try:
+        cards, info = [], {}
         while (line := recv())[0] != "READY":
             print(*line, flush=True)
+            if line[0] == "VRAM":
+                cards.append(dict(x.split("=") for x in line[1:]))
+            if line[0] == "INFO":
+                info.update(x.split("=") for x in line[1:])
         assert f"multi={count}" in line and "stop" in line
+        width = (int(line[1]) + 255) // 256 * 256
+        ring = min(width, int(info["swa_ring"]) or width)
+        covered = []
+        for card in cards:
+            lo, hi = map(int, card["layers"].split("-"))
+            layers = range(lo, hi + 1)
+            covered.extend(layers)
+            # Glimmer has three sliding layers then one global layer.
+            sw = sum(i % 4 != 3 for i in layers)
+            rows = sw * ring + (len(layers) - sw) * width
+            assert int(card["kv"]) == rows * 1024 * count
+            assert int(card["prompt"]) == (width * 1024 * count if sw and ring < width else 0)
+        assert covered == list(range(52))
         # Compare concurrent answers with isolated cold decodes in the very same process.
         reference = {}
         for i in range(min(count, 2)):
@@ -68,6 +94,10 @@ def compare(engine, model, ids, count, extra):
         assert not errors and all(answers.values())
         assert all(answers[i] == reference[i] for i in reference)
         assert all(int(s[7]) == 0 for s in stats.values())
+        if int(info["dflash"]):
+            assert any(int(sample["draft_rounds"]) for sample in live_drafts)
+        else:
+            assert not live_drafts
         print("simultaneous cold decodes OK", count, flush=True)
         # Auto placement should find the matching slot even in reverse order.
         for i in reversed(range(count)):

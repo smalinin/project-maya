@@ -70,9 +70,12 @@ function prefillPeak(m) {
 function Throughput({m}) {
   const live = m.live || {}, h = m.history || {}, last = (m.requests || [])[0], eng = m.engine || {}, tn = m.tiers && m.tiers.now;
   const q4 = eng.engine_kind === "qwen4moe";
+  const glimmer = eng.engine_kind === "glimmer";
   const gen = live.state === "generating";
   const many = live.active > 1;                  // several answers at once (--parallel): their total, the graph's newest point
-  const speed = many ? (h.tok_s || []).at(-1) : gen ? live.tok_s : last ? last.decode_tok_s : null;
+  const speed = glimmer && gen ? live.tok_s : glimmer && !many && live.state !== "idle" ? null
+    : many ? (h.tok_s || []).at(-1) : gen ? live.tok_s : last ? last.decode_tok_s : null;
+  const perAnswer = glimmer && many && live.writing > 0 && speed > 0 ? speed / live.writing : null;
   // prefill: the engine's rate over the tokens it read (not the reused prefix): the peak of the reading this page saw
   // (prefillPeak), else live while a request runs, else the last request's final rate
   const pk = prefillPeak(m);
@@ -84,7 +87,7 @@ function Throughput({m}) {
   const fresh = tn && tn.time && Date.now() / 1000 - tn.time <= 30;
   // (the time a token takes at the Decode figure beside it - one answer: its own rate's; several at once, the engine's
   //  step time: their total rate is not one answer's pace)
-  const ms = many && tn && tn.ms_tok ? tn.ms_tok : speed ? 1000 / speed : null;
+  const ms = perAnswer ? 1000 / perAnswer : many && tn && tn.ms_tok ? tn.ms_tok : speed ? 1000 / speed : null;
   const hit = fresh && tn.vram_hit != null ? 100 * tn.vram_hit : last && last.hit_rate != null ? 100 * last.hit_rate : null;
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s_mean);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
@@ -95,7 +98,9 @@ function Throughput({m}) {
   const resident = live.state !== "unloaded" && eng.expert_slots != null && +eng.experts > 0
     ? `${fmt(eng.expert_slots)} / ${fmt(eng.experts)}` : null;
   const mtpStatus = q4 || eng.engine_kind === "nemochonk";
-  const draftLabel = mtpStatus ? qwen4DraftLabel(eng, live) : draft ? eng.engine_kind === "step5" ? `MTP · GPU ${eng.drafter_gpu}`
+  const draftLabel = glimmer ? (eng.dflash && live.state !== "unloaded"
+    ? ["DFlash2", draftGpu != null ? `GPU ${draftGpu}` : null, eng.spec ? `up to ${eng.spec} tokens` : null].filter(Boolean).join(" · ") : "")
+    : mtpStatus ? qwen4DraftLabel(eng, live) : draft ? eng.engine_kind === "step5" ? `MTP · GPU ${eng.drafter_gpu}`
     : ["DSpark", eng.drafter_format, eng.engine_kind === "ergo" && draftGpu != null ? `GPU ${draftGpu}` : null].filter(Boolean).join(" · ")
     : spec.state === "none" || spec.state === "off" ? "" : drafterName(spec.name);
   // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
@@ -124,17 +129,23 @@ function Throughput({m}) {
       <span class="spark-wrap__empty">No activity in the last minute</span>
     </div>
     <div class="stats">
-      <div class="stat"><span class="stat__label">Time per token</span><${Num} v=${ms == null ? null : fmt(ms, 1)} unit="ms"/></div>
-      ${q4 ? html`<div class="stat" title="Experts resident in VRAM at startup"><span class="stat__label">VRAM experts</span><${Num} v=${resident}/></div>`
+      <div class="stat"><span class="stat__label">${perAnswer ? "Per answer" : "Time per token"}</span><${Num} v=${ms == null ? null : fmt(ms, 1)} unit="ms"/>
+        ${perAnswer ? html`<span class="stat__note">${fmt(perAnswer, 1)} tok/s on average</span>` : null}</div>
+      ${glimmer ? html`<div class="stat"><span class="stat__label">Active slots</span>
+        <span class="stat__value num">${live.active || 0} / ${eng.parallel || 1}</span>
+        <span class="stat__note">Decode batch ${eng.batch_decode || 1}</span></div>`
+        : q4 ? html`<div class="stat" title="Experts resident in VRAM at startup"><span class="stat__label">VRAM experts</span><${Num} v=${resident}/></div>`
         : html`<div class="stat"><span class="stat__label">VRAM hit</span><${Num} v=${hit == null ? null : fmt(hit, 1)} unit="%"/></div>`}
       <div class="stat" title="Answers finished since the server started: the one being written counts when it ends"><span class="stat__label">Requests served</span><${Num} v=${m.totals && m.totals.requests != null ? fmt(m.totals.requests) : null}/></div>
       <div class="stat stat--spec" title=${spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
-          : "Drafting proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's."}>
-        <span class="stat__label">${mtpStatus ? "Drafter" : "Speculation"}</span>
+          : "The percentage of proposed tokens the model kept across active answers, or for the last completed answer."}>
+        <span class="stat__label">${mtpStatus || glimmer ? "Drafter" : "Speculation"}</span>
         ${/* the share kept is the figure; the drafter (DSpark / MTP / DFlash2 - the prompt lookup beside it is not named) the note */ ""}
         <span class="stat__value num">${spec.state === "kept" ? spec.short : spec.state === "off" ? "off" : "–"}</span>
         ${draftLabel ? html`<span class="stat__note">${draftLabel}${spec.state === "kept" ? " · drafts kept" : ""}</span>` : null}
         ${draft ? html`<span class="stat__note stat__file" title=${draft}>${draft}</span>` : null}
+        ${glimmer && gen && spec.state === "kept" && tn?.draft_active > 1
+          ? html`<span class="stat__note">Across ${tn.draft_active} active answers</span>` : null}
         ${spec.detail ? html`<span class="stat__note num">${spec.detail}</span>` : null}</div>
     </div>
   </section>`;
@@ -565,9 +576,9 @@ const gpuList = (gs) => gs.length === 1 ? gpuLabel(gs[0])
 // the layers a GPU holds: the GLM engine's VRAM lines say [first, end), DeepSeek's and MiniMax's (maya-ds4, maya-mm3)
 // and Ergo's [first, last]
 const dsparkEngine = (eng) => ["ds4", "mm3", "ergo"].includes(eng.engine_kind);
-function gpuLayers(g, eng) {
+export function gpuLayers(g, eng) {
   if (!g.layers) return "";
-  const [a, b] = g.layers, last = dsparkEngine(eng) ? b : b - 1;
+  const [a, b] = g.layers, last = dsparkEngine(eng) || eng.engine_kind === "glimmer" ? b : b - 1;
   return a < 0 || last < a ? "" : last > a ? `layers ${a}–${last}` : `layer ${a}`;
 }
 // the KV cache streams from RAM only beyond its VRAM window (DeepSeek's engine: a window as long as the context)
@@ -576,8 +587,9 @@ function gpuSegs(g, eng, restLabel = "CUDA and the rest") {
   const p = g.parts || {}, draft = eng.dflash ? "DFlash2" : +eng.mtp ? "MTP"
     : dsparkEngine(eng) || eng.engine_kind === "ik2" ? "DSpark" : "";
   const q4 = eng.engine_kind === "qwen4moe";
-  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
+  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || (d.key === "pool" && eng.engine_kind !== "glimmer") || d.key === "kv")
     .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})`
+      : eng.engine_kind === "glimmer" && d.key === "prompt" ? "SWA buffers"
       : q4 && d.key === "prompt" ? "Pipeline buffers" : d.key === "rest" ? restLabel : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
 }
@@ -603,23 +615,23 @@ function gpuDetail(g, segs, m) {
   const inUse = live.state !== "idle" ? (live.prompt_tokens || 0) + (live.generated || 0)
               : last ? (last.prompt_tokens || 0) + (last.output_tokens || 0) : 0;
   const sub = {
-    weights: "attention, shared experts and the other dense tensors",
-    kv: (q4 ? `pages and index buffers · ${ctxfmt(ctx)} positions`
+    weights: eng.engine_kind === "glimmer" ? "dense model weights" : "attention, shared experts and the other dense tensors",
+    kv: eng.engine_kind === "glimmer" ? `${String(eng.kv).toUpperCase()} · ${eng.parallel || 1} × ${ctxfmt(ctx)} tokens` : (q4 ? `pages and index buffers · ${ctxfmt(ctx)} positions`
         : kvWindow(eng, ctx) ? `${ctxfmt(kvWindow(eng, ctx))} of ${ctxfmt(ctx)} positions here, the rest in RAM` : `${ctxfmt(ctx)} positions`) +
         (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : ""),
     act: q4 ? "recurrent state and working buffers" : eng.engine_kind === "mm3" ? "working buffers for intermediate calculations" : "one token's working buffers",
-    prompt: q4 ? "step records and transfers between GPUs" : eng.engine_kind === "ergo" ? "workspace for prompt attention and batched projections"
+    prompt: eng.engine_kind === "glimmer" ? "shared across sliding-window layers within each slot" : q4 ? "step records and transfers between GPUs" : eng.engine_kind === "ergo" ? "workspace for prompt attention and batched projections"
       : "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",
     drafter: (q4 || eng.engine_kind === "nemochonk") ? [eng.drafter_name || "built-in MTP", "weights and private scratch; KV counted separately"].join(" · ")
-      : ["ik2", "ergo"].includes(eng.engine_kind) ? eng.drafter_name
+      : ["ik2", "ergo", "glimmer"].includes(eng.engine_kind) ? eng.drafter_name
       : [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
     verify: "model state snapshots used to verify drafts",
     pool: [g.slots ? `${fmt(g.slots)} expert slots` : "", g.cache_slots != null ? `${fmt(g.cache_slots)} dynamic` : "",
            eng.engine_kind === "mm3" ? "resident expert weights and upload buffers" : "",
            g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : ""].filter(Boolean).join(" · "),
     helper: "separate helper expert pool; CPU backing available for fallback",
-    vision: g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process",
+    vision: eng.vision_name || (g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process"),
     rest: "the driver's reserve and context, conversation snapshots and small buffers",
     other: "processes that are not Maya's",
     free: (g.free || 0) < 1.5 * GIB ? "kept free for the driver and the sampler" : "unused",
@@ -628,6 +640,21 @@ function gpuDetail(g, segs, m) {
   return html`<div class="gpulegend">${segs.map((s) => html`<div class="gpulegend__item" data-k=${s.key}>
     <i class=${`sw${s.key === "free" ? " sw--free" : ""}`} style=${`--gm-c:var(--gm-${s.key})`}></i><span>${s.label}</span>
     <b class="num">${gpuGb(s.bytes)}</b><span class="gpulegend__sub">${sub[s.key] || ""}</span></div>`)}</div>`;
+}
+export function glimmerMemoryNotes(eng, live, map) {
+  if (live.state === "unloaded" || !map.length) return [];
+  const placement = (key) => {
+    const cards = map.filter((g) => g.parts?.[key] > 0);
+    if (!cards.length) return "";
+    const bytes = cards.reduce((n, g) => n + g.parts[key], 0);
+    return `${gpuGb(bytes)} on ${gpuList(cards)}`;
+  };
+  return [
+    `KV cache (${String(eng.kv).toUpperCase()}) · ${eng.parallel || 1} × ${ctxfmt(eng.max_context)} · ${placement("kv")}`,
+    placement("prompt") && `SWA buffers · ${placement("prompt")} · window ${fmt(eng.swa)} tokens`,
+    eng.dflash ? `DFlash2 · ${placement("drafter")}` : "Drafter off",
+    eng.vision && ["Vision", placement("vision"), eng.vision_name].filter(Boolean).join(" · "),
+  ].filter(Boolean);
 }
 // Qwen4's lookup has no model weights, and mapped KV pages are not part of a card's VRAM total.
 export function qwen4MemoryNotes(eng, live, map) {
@@ -674,7 +701,7 @@ function GpuMap({m}) {
   const card = useRef(null);
   let map = m.gpu_map;
   const eng = m.engine || {}, live = m.live || {};
-  const placement = qwen4MemoryNotes(eng, live, map || []);
+  const placement = (eng.engine_kind === "glimmer" ? glimmerMemoryNotes : qwen4MemoryNotes)(eng, live, map || []);
   const reads = (m.hardware || {}).gpus || [];
   const plain = !map || !map.length;   // (no VRAM lines: NVML's memory in use, from five GPUs)
   if (plain && reads.length >= GPU_PLAIN_FROM) {
@@ -859,7 +886,7 @@ function totalsLine(t, lg = {}) {
 function Requests({m}) {
   const requests = m.requests || [], kept = m.requests_kept == null ? requests.length : m.requests_kept;
   const rows = requests.slice(0, reqAll.on ? requests.length : 12);
-  const q4 = m.engine?.engine_kind === "qwen4moe";
+  const q4 = m.engine?.engine_kind === "qwen4moe", glimmer = m.engine?.engine_kind === "glimmer";
   return html`<section class="card" aria-label="Recent requests">
     <div class="card__head"><span class="card__title">Recent requests</span>
       ${kept > 12 ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => { reqAll.on = !reqAll.on; emit(); }}>
@@ -868,7 +895,7 @@ function Requests({m}) {
       <thead><tr><th class="l">Time</th><th class="l">Status</th><th>Prompt</th><th title="Prompt tokens the conversation cache already held">Reused</th>
         <th title="Prompt tokens read per second (the reused ones not counted)">Prefill</th><th>Output</th>
         <th title="Answer tokens written per second">Decode</th>
-        <th title=${q4 ? "Share of file-tier expert lookups already in the staging cache" : "Share of routed experts already in VRAM"}>${q4 ? "File-cache hit" : "VRAM hit"}</th>
+        ${glimmer ? html`<th>Drafts kept</th>` : html`<th title=${q4 ? "Share of file-tier expert lookups already in the staging cache" : "Share of routed experts already in VRAM"}>${q4 ? "File-cache hit" : "VRAM hit"}</th>`}
         <th>Took</th></tr></thead>
       <tbody>${rows.length ? rows.map((r) => {
         const [tone, text] = FINISH[r.finish] || ["muted", r.finish || "–"];
@@ -880,7 +907,8 @@ function Requests({m}) {
             ${r.loop_guard && r.loop_guard.length   /* (what the loop guard did in this answer: on hover) */
               ? html` <span class="badge badge--warn" title=${r.loop_guard.join("\n")}>Loop guard</span>` : null}</td>
           <td>${fmt(r.prompt_tokens)}</td><td>${fmt(r.reused)}</td><td>${fmt(pre)}</td><td>${fmt(r.output_tokens)}</td>
-          <td class="strong">${fmt(r.decode_tok_s, 1)}</td><td>${r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
+          <td class="strong">${fmt(r.decode_tok_s, 1)}</td><td>${glimmer ? (r.drafts_offered && r.drafts_accepted != null ? `${fmt(100 * r.drafts_accepted / r.drafts_offered, 1)}%` : "–")
+            : r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
           <td>${fmt(r.duration_s, 1)} s</td></tr>`;
       }) : html`<tr><td colspan="9" class="l muted">${m.live && (m.live.state === "reading" || m.live.state === "generating")
         ? "None finished yet: the answer being written is listed when it ends" : "No requests yet"}</td></tr>`}</tbody>
@@ -911,7 +939,7 @@ export function MonitorPage() {
         <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
     <div class="mon__scroll"><div class="mon__page">
       <div class="mon__head">
-        <div><h1>Monitor</h1><p>The model, its experts and this machine, live.</p></div>
+        <div><h1>Monitor</h1><p>${m?.engine?.engine_kind === "glimmer" ? "Model, memory and live requests." : "The model, its experts and this machine, live."}</p></div>
         <div class="mon__acts"><span class=${`pill pill--${st.tone}`} role="status"><i class="status__dot"></i>${st.text}</span>
           <button type="button" class="btn btn--secondary btn--sm" onClick=${copy}><${Icon} name="report" sm/>Copy report</button></div>
       </div>

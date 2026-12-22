@@ -131,72 +131,124 @@ vector<Part> Model::plan() const {
     int n = opt.devices.size();
     check(n >= 1 && n <= N && set<int>(opt.devices.begin(), opt.devices.end()).size() == size_t(n),
           "invalid GPU list");
-    vector<uint64_t> room(n), cost(N);
-    for (int i = 0; i < N; ++i)
-        cost[i] = bytes[i] + uint64_t(slots(local[i])) * KV * D * 4 * opt.parallel;
+    vector<uint64_t> available(n);
     for (int i = 0; i < n; ++i) {
         int id = opt.devices[i];
         check(id >= 0 && id < ggml_backend_cuda_get_device_count(), "GPU not visible: " + to_string(id));
         size_t free, total;
         ggml_backend_cuda_get_device_memory(id, &free, &total);
-        uint64_t workspace = 512 * MiB + uint64_t(opt.chunk) * (4 * padded(opt.ctx) + 512 * 1024);
-        if (slots(true) < slots(false))
-            workspace += uint64_t(slots(false)) * D * KV * 4;
-        uint64_t overhead = uint64_t(opt.reserve) * MiB + workspace * opt.parallel;
-        if (i == n - 1 && draft)
-            overhead += draft_bytes + 512 * MiB * opt.parallel;
-        if (i == 0 && vision)
-            overhead += vision_bytes + 1536 * MiB * opt.parallel;
-        uint64_t fixed = overhead + (i == 0 ? emb : 0) + (i == n - 1 ? out : 0);
-        check(free > fixed, "GPU " + to_string(id) + " lacks room for fixed weights and workspace");
-        room[i] = free - fixed;
-        cerr << "GPU " << id << " free_MiB=" << free / MiB << " layer_budget_MiB=" << room[i] / MiB << "\n";
+        available[i] = free;
     }
-    // Minimise peak memory utilisation among contiguous layer partitions.
-    vector<vector<int>> parent(n + 1, vector<int>(N + 1, -1));
-    vector<double> dp(N + 1, 2);
-    dp[0] = 0;
     Tokens counts;
     if (opt.split != "auto") {
         counts = parse_numbers(opt.split);
         check(int(counts.size()) == n && accumulate(counts.begin(), counts.end(), 0LL) == N,
               "expected layer counts summing to 52");
     }
-    for (int d = 0; d < n; ++d) {
-        vector<double> next(N + 1, 2);
-        for (int i = 0; i < N; ++i) {
-            if (dp[i] > 1)
-                continue;
-            uint64_t used = 0;
-            for (int j = i; j < N; ++j) {
-                used += cost[j];
-                if (used > room[d])
-                    break;
-                if (!counts.empty() && counts[d] != j - i + 1)
+
+    // Stage::build allocates one F16 mask per attention kind present, and
+    // Stage owns a full-width scratch pair only for compact SWA. A GPU with
+    // just the final global layer needs neither a second mask nor SWA scratch.
+    const uint64_t width = slots(false);
+    const int verify = opt.batch_decode * (draft ? opt.nmax + 1 : 1);
+    const uint64_t rows = max(min(opt.chunk, opt.ctx), verify);
+    const uint64_t mask = width * rows * sizeof(uint16_t);
+    const uint64_t reserve = uint64_t(opt.reserve) * MiB;
+    vector<vector<Part>> ranges(N, vector<Part>(N + 1));
+    for (int i = 0; i < N; ++i) {
+        bool sw = false, global = false;
+        uint64_t weights = i == 0 ? emb : 0, cache = 0;
+        for (int j = i; j < N; ++j) {
+            sw |= local[j];
+            global |= !local[j];
+            weights += bytes[j];
+            cache += uint64_t(slots(local[j])) * D * KV * 4;
+            if (j == N - 1)
+                weights += out;
+            uint64_t scratch = sw && slots(true) < slots(false) ? width * D * KV * 4 : 0;
+            // Each slot owns its graph allocator, including prefill. Keep
+            // headroom for CUDA temporaries even when only one slot decodes.
+            uint64_t workspace = 512 * MiB + rows * 512 * 1024 + (sw + global) * mask;
+            if (i == 0 && vision)
+                workspace += 1536 * MiB;
+            if (j == N - 1 && draft)
+                workspace += 512 * MiB;
+            ranges[i][j + 1] = {-1, i, j + 1, weights, cache * opt.parallel,
+                                scratch * opt.parallel, workspace * opt.parallel};
+        }
+    }
+    auto required = [&](const Part &p) {
+        return p.weights + p.cache + p.scratch + p.workspace + reserve +
+               (p.first == 0 ? vision_bytes : 0) + (p.end == N ? draft_bytes : 0);
+    };
+    // Balance layer bytes against the room left after each stage's fixed
+    // costs. A small end card must not force a lopsided split on the others.
+    vector<Part> parts;
+    using Score = pair<double, double>; // maximum load, then sum of squared loads
+    const Score invalid{2, 0};
+    Score best = invalid;
+    auto try_order = [&](const Tokens &order) {
+        vector<vector<int>> parent(n + 1, vector<int>(N + 1, -1));
+        vector<Score> dp(N + 1, invalid);
+        dp[0] = {0, 0};
+        for (int d = 0; d < n; ++d) {
+            vector<Score> next(N + 1, invalid);
+            uint64_t room = available[order[d]];
+            for (int i = d; i < N; ++i) {
+                if (dp[i] == invalid)
                     continue;
-                double ratio = max(dp[i], double(used) / room[d]);
-                if (ratio < next[j + 1]) {
-                    next[j + 1] = ratio;
-                    parent[d + 1][j + 1] = i;
+                for (int j = i + 1; j <= N - (n - d - 1); ++j) {
+                    const auto &p = ranges[i][j];
+                    auto used = required(p);
+                    if (used > room)
+                        break;
+                    if (!counts.empty() && counts[d] != j - i)
+                        continue;
+                    auto layers = p.weights + p.cache - (i == 0 ? emb : 0) - (j == N ? out : 0);
+                    double load = double(layers) / (room - used + layers);
+                    Score score{max(dp[i].first, load), dp[i].second + load * load};
+                    if (score < next[j]) {
+                        next[j] = score;
+                        parent[d + 1][j] = i;
+                    }
                 }
             }
+            dp.swap(next);
         }
-        dp.swap(next);
+        if (dp[N] >= best)
+            return;
+        best = dp[N];
+        parts.resize(n);
+        for (int d = n - 1, j = N; d >= 0; --d) {
+            int i = parent[d + 1][j];
+            parts[d] = ranges[i][j];
+            parts[d].gpu = opt.devices[order[d]];
+            j = i;
+        }
+    };
+    Tokens order(n);
+    iota(order.begin(), order.end(), 0);
+    try_order(order);
+    if (parts.empty() && counts.empty()) {
+        // Vision and DFlash are tied to the first and last stages. Retry
+        // alternative endpoints within the user's selected devices only.
+        for (int a = 0; a < n; ++a) {
+            swap(order.front(), order[a]);
+            for (int b = 1; b < n; ++b) {
+                swap(order.back(), order[b]);
+                try_order(order);
+                swap(order.back(), order[b]);
+            }
+            swap(order.front(), order[a]);
+        }
     }
-    check(dp[N] <= 1, "no contiguous split fits weights + KV + workspace. Add GPUs or reduce context");
-    vector<Part> parts(n);
-    for (int d = n - 1, j = N; d >= 0; --d) {
-        int i = parent[d + 1][j];
-        auto &part = parts[d];
-        part = {opt.devices[d], i, j, (d == 0 ? emb : 0) + (d == n - 1 ? out : 0), 0};
-        for (int k = i; k < j; ++k) {
-            part.weights += bytes[k];
-            part.cache += uint64_t(slots(local[k])) * D * KV * 4;
-        }
-        if (slots(true) < slots(false) && any_of(local + i, local + j, [](bool b) { return b; }))
-            part.cache += uint64_t(slots(false)) * D * KV * 4;
-        part.cache *= opt.parallel;
-        j = i;
+    check(!parts.empty(), "no contiguous split fits weights + KV + workspace. Reduce context, parallel or chunk");
+    for (auto &p : parts) {
+        auto slot = find(opt.devices.begin(), opt.devices.end(), p.gpu) - opt.devices.begin();
+        cerr << "GPU " << p.gpu << " layers=" << p.first << "-" << p.end - 1
+             << " free_MiB=" << available[slot] / MiB << " kv_MiB=" << p.cache / MiB
+             << " swa_scratch_MiB=" << p.scratch / MiB << " workspace_MiB=" << p.workspace / MiB
+             << " planned_MiB=" << required(p) / MiB << " reserve_MiB=" << opt.reserve << "\n";
     }
     return parts;
 }
@@ -480,6 +532,7 @@ void Engine::report() const {
              << " total=" << props.memory_total << " free=" << props.memory_free << " weights=" << p.weights
              << " drafter=" << (p.end == N ? m.draft_bytes : 0)
              << " vision_own=" << (p.first == 0 ? m.vision_bytes : 0) << " kv=" << p.cache
+             << " prompt=" << p.scratch << " ctx=" << m.opt.ctx
              << " layers=" << p.first << "-" << p.end - 1 << endl;
     }
 }

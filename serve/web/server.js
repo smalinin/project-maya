@@ -77,8 +77,8 @@ export function speculationView(m, now = Date.now() / 1000) {
   const modes = Array.isArray(eng.speculation) ? eng.speculation : null;
   if (modes == null) return {state: "none", name: null, text: ""};                  // (a server that does not say)
   const running = live.state === "generating";
-  const q4Prefill = eng.engine_kind === "qwen4moe" && live.state === "reading";
-  const reqOff = running ? !!live.spec_off : !q4Prefill && !!(last && last.spec_off);
+  const prefill = ["qwen4moe", "glimmer"].includes(eng.engine_kind) && live.state === "reading";
+  const reqOff = running ? !!live.spec_off : !prefill && !!(last && last.spec_off);
   const off = modes.length === 0 || (running && !!live.spec_off);
   if (off) return {state: "off", name: "off", text: "off", pct: null};
   // the figures: this answer's while it is written (a reading from before it began is the last answer's: not this one's),
@@ -91,7 +91,7 @@ export function speculationView(m, now = Date.now() / 1000) {
       if (tn.draft_off != null) { offered = +tn.draft_off; acc = +tn.draft_acc || 0; }
       else if (tn.drafts != null) pct = 100 * tn.drafts;                              // (an engine that gives the share only)
     }
-  } else if (!q4Prefill && last && !reqOff && last.drafts_offered != null) {
+  } else if (!prefill && last && !reqOff && last.drafts_offered != null) {
     offered = +last.drafts_offered; acc = +last.drafts_accepted || 0;
   }
   const name = modes.join(" + ");
@@ -197,6 +197,16 @@ export function ctxEstimate(n) {
   }
   // (... without its RAM count, scaling its fixed VRAM window by the context would mislead)
   if (!c || !c.kv_gb || !c.kv_ctx || c.kv_resident) return null;
+  if (c.glimmer) {
+    const g = c.glimmer;
+    const cost = (tokens) => {
+      const width = Math.ceil(tokens / 256) * 256;
+      const ring = Math.min(width, g.swa_ring || width);
+      const rows = width * (g.layers - g.swa_layers) + ring * g.swa_layers + (ring < width ? width * g.swa_stages : 0);
+      return rows * g.kv_row_bytes * g.parallel / 2 ** 30;
+    };
+    return {gb: cost(n), delta: cost(n) - cost(c.context), slots: g.parallel};
+  }
   const perTok = c.kv_gb / c.kv_ctx;
   const est = perTok * n, now = perTok * c.context;
   const expertGb = c.vram_gb && c.vram_slots ? +c.vram_gb / c.vram_slots : null;
@@ -215,6 +225,7 @@ export function ctxHint(n, {live = false, now = null, win = 0, whole = false, ra
     const g = e && !e.ram ? e.gb : (host * n) / 2 ** 30, d = e && !e.ram ? e.delta : (host * (n - (now || 0))) / 2 ** 30;
     return `≈ ${fmt(g, 1)} GB of RAM for the context, computed on the CPU` + more(d);
   }
+  if (e?.slots) return `≈ ${fmt(e.gb, 1)} GB for KV and SWA buffers across ${e.slots} slot${e.slots === 1 ? "" : "s"} at the current split` + more(e.delta);
   if (e && e.ram) return `≈ ${fmt(e.gb, 1)} GB of RAM for the context (kept pinned; ${W} positions of it also in VRAM)` + more(e.delta);
   if (e) return `≈ ${fmt(e.gb, 1)} GB of GPU memory for the context` + (same ? "." : e.experts
     ? ` · about ${fmt(Math.abs(e.experts))} ${e.experts > 0 ? "fewer" : "more"} experts held in VRAM than now${e.experts > 0 ? " (answers a little slower)" : ""}.` : ".");

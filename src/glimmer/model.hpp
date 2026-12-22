@@ -18,7 +18,7 @@ struct Options {
 };
 struct Part {
     int gpu, first, end;
-    uint64_t weights, cache;
+    uint64_t weights, cache, scratch, workspace;
 };
 struct Companion;
 struct Model {
