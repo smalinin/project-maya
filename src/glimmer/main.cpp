@@ -39,11 +39,79 @@ template <class... Args> static void reply(const char *kind, int64_t rid, const 
     ((cout << " " << values), ...);
     cout << endl;
 }
+// A placeholder token identifies a position, not the pixels at that position.
+// Compare the actual GVI records, including geometry, across temporary files.
+// Bound retained RGB per slot. Stream the rest of long videos one pair at a time.
+struct Picture {
+    int start, width, height, frames;
+    streamoff offset;
+    vector<uint8_t> rgb;
+    int count() const {
+        int patch = frames == 1 ? 28 : 56;
+        return width / patch * (height / patch);
+    }
+    int bytes() const { return width * height * frames * 3; }
+    bool matches(const Picture &other) const {
+        return !rgb.empty() && start == other.start && width == other.width && height == other.height &&
+               frames == other.frames && rgb == other.rgb;
+    }
+};
+struct Media {
+    ifstream file;
+    vector<Picture> pictures;
+    void open(const string &path, const Tokens &ids) {
+        if (path.empty())
+            return;
+        file.open(path, ios::binary);
+        uint32_t magic = 0;
+        int32_t records = 0;
+        file.read(reinterpret_cast<char *>(&magic), 4);
+        file.read(reinterpret_cast<char *>(&records), 4);
+        if (!file || magic != 0x31495647 || records < 1 || records > int(ids.size()))
+            throw runtime_error("invalid Glimmer media header");
+        int at = 0, budget = 64 * 1024 * 1024;
+        for (int i = 0; i < records; ++i) {
+            int32_t a[4]{};
+            file.read(reinterpret_cast<char *>(a), sizeof(a));
+            auto [start, width, height, frames] = a;
+            int patch = frames == 1 ? 28 : 56;
+            if (!file || start < at || (frames != 1 && frames != 2) || width <= 0 || height <= 0 ||
+                width % patch || height % patch || int64_t(width) * height > 4096 * 28 * 28)
+                throw runtime_error("invalid Glimmer media geometry");
+            Picture pic{start, width, height, frames, file.tellg(), {}};
+            if (size_t(start) + pic.count() > ids.size() ||
+                !all_of(ids.begin() + start, ids.begin() + start + pic.count(), [](int t) { return t == 200092; }))
+                throw runtime_error("media does not match placeholder span");
+            at = start + pic.count();
+            if (pic.bytes() <= budget) {
+                budget -= pic.bytes();
+                pic.rgb = read(pic);
+            } else {
+                budget = 0;
+                file.seekg(pic.bytes(), ios::cur);
+            }
+            pictures.push_back(move(pic));
+        }
+    }
+    vector<uint8_t> read(const Picture &pic) {
+        vector<uint8_t> rgb(pic.bytes());
+        if (!file.read(reinterpret_cast<char *>(rgb.data()), rgb.size()))
+            throw runtime_error("truncated Glimmer RGB stream");
+        return rgb;
+    }
+    vector<float> encode(Engine &engine, const Picture &pic) {
+        if (!pic.rgb.empty())
+            return engine.encode(pic.width, pic.height, pic.frames, pic.rgb);
+        file.seekg(pic.offset);
+        return engine.encode(pic.width, pic.height, pic.frames, read(pic));
+    }
+};
+
 struct Request {
     int slot = -1;
     string turn;
     Tokens ids;
-    string media;
+    Media media;
     int limit = 0, top_k = 64;
     float temp = 1.f, top_p = .95f, min_p = 0;
     mt19937 gen{random_device{}()};
@@ -52,10 +120,11 @@ struct Request {
         string s;
         if (!(in >> s >> limit) || (s != "GEN" && s != "GENI") || limit < 0)
             throw runtime_error("expected GEN length [options] token_ids");
+        string media_path;
         bool path = s == "GENI";
         while (in >> s) {
             if (path && s.find('=') == string::npos) {
-                media = s;
+                media_path = s;
                 path = false;
                 continue;
             }
@@ -87,6 +156,7 @@ struct Request {
             !(temp >= 0 && isfinite(temp) && top_k >= 0 && top_p > 0 && top_p <= 1 && min_p >= 0 &&
               min_p <= 1))
             throw runtime_error("invalid prompt or sampling parameters");
+        media.open(media_path, ids);
     }
     int sample(span<const float> x) {
         if (temp == 0 || top_k == 1)
@@ -112,51 +182,6 @@ struct Request {
                 break;
             }
         return order[discrete_distribution<int>(prob.begin(), prob.end())(gen)];
-    }
-};
-
-// One record per still image or sampled pair. Decode lazily, so long videos
-// only need a single pair of embeddings in host memory.
-struct Media {
-    ifstream file;
-    int start = INT_MAX, width = 0, height = 0, frames = 0, count = 0, remaining = 0;
-    explicit Media(const string &path, const Tokens &ids) {
-        if (path.empty())
-            return;
-        file.open(path, ios::binary);
-        uint32_t magic = 0;
-        file.read(reinterpret_cast<char *>(&magic), 4);
-        file.read(reinterpret_cast<char *>(&remaining), 4);
-        if (!file || magic != 0x31495647 || remaining < 1 || remaining > int(ids.size()))
-            throw runtime_error("invalid Glimmer media header");
-        next(0, ids);
-    }
-    void next(int at, const Tokens &ids) {
-        if (!remaining) {
-            start = INT_MAX;
-            return;
-        }
-        --remaining;
-        int32_t a[4]{};
-        file.read(reinterpret_cast<char *>(a), sizeof(a));
-        start = a[0];
-        width = a[1];
-        height = a[2];
-        frames = a[3];
-        int patch = frames == 1 ? 28 : 56;
-        if (!file || start < at || (frames != 1 && frames != 2) || width <= 0 || height <= 0 ||
-            width % patch || height % patch || int64_t(width) * height > 4096 * 28 * 28)
-            throw runtime_error("invalid Glimmer media geometry");
-        count = width / patch * (height / patch);
-        if (size_t(start) + count > ids.size() ||
-            !all_of(ids.begin() + start, ids.begin() + start + count, [](int t) { return t == 200092; }))
-            throw runtime_error("media does not match placeholder span");
-    }
-    vector<float> encode(Engine &engine) {
-        vector<uint8_t> rgb(width * height * frames * 3);
-        if (!file.read(reinterpret_cast<char *>(rgb.data()), rgb.size()))
-            throw runtime_error("truncated Glimmer RGB stream");
-        return engine.encode(width, height, frames, rgb);
     }
 };
 
@@ -288,60 +313,108 @@ struct Session {
     Engine &engine;
     const Options &opt;
     Tokens history;
+    vector<Picture> pictures;
+    vector<uint8_t> backup;
+    int backup_high = 0;
     ofstream trace, vision_trace;
     int high_water = 0, prompt_size = 0;
     string turn;
     vector<float> prompt_logits;
     void reset() {
         history.clear();
+        pictures.clear();
+        backup.clear();
         turn.clear();
         prompt_logits.clear();
         prompt_size = high_water = 0;
     }
+    bool window_valid(int high, int reuse) const {
+        return (opt.full && opt.draft.empty()) || high - max(0, reuse - W + 1) <= opt.ring();
+    }
+    void protect_prompt(int next_high) {
+        // Snapshot once, just before a decode or continuation would evict
+        // the rows needed to replay the final partial prompt chunk.
+        if (prompt_size && backup.empty() && !window_valid(next_high, max(0, prompt_size - opt.chunk))) {
+            engine.transfer_window(backup, false);
+            backup_high = high_water;
+        }
+    }
     int reusable(const Request &r) const {
-        if (!r.media.empty())
-            return 0;
+        const auto &next = r.media.pictures;
         int n = r.ids.size();
-        // A server continuation appends a suffix to this exact decode. Keep
-        // only committed tokens, never the unverified DFlash lookahead.
         bool continuing = !turn.empty() && turn == r.turn && r.ids.size() > history.size();
-        int limit = continuing ? int(history.size()) : prompt_size;
-        int reuse = 0;
-        while (reuse < n && reuse < limit && reuse < int(history.size()) &&
-               history[reuse] == r.ids[reuse])
-            ++reuse;
-        // A shorter GEMM for a changed tail can alter quantized logits. Resume
-        // only at a prefill boundary. For an exact repeat reuse the logits too.
-        if (!(continuing && reuse == int(history.size())) &&
-            (reuse != n || n != prompt_size || prompt_logits.empty()))
-            reuse = min({reuse, prompt_size, n - 1}) / opt.chunk * opt.chunk;
-        if ((!opt.full || !opt.draft.empty()) && high_water - max(0, reuse - W + 1) > opt.ring())
-            reuse = 0;
+        int limit = min({n, int(history.size()), continuing ? int(history.size()) : prompt_size});
+        int common = 0;
+        while (common < limit && history[common] == r.ids[common])
+            ++common;
+        // A visual span is indivisible. A new picture, a changed pixel or an
+        // omitted record ends the shared prefix, even with identical patch IDs.
+        int base = 0, end = min(prompt_size, n - 1);
+        for (size_t j = 0; j < pictures.size() || j < next.size(); ++j) {
+            int start = min(j < pictures.size() ? pictures[j].start : INT_MAX,
+                            j < next.size() ? next[j].start : INT_MAX);
+            if (start >= common)
+                break;
+            if (j >= pictures.size() || j >= next.size() || !pictures[j].matches(next[j]) ||
+                start + next[j].count() > common) {
+                common = start;
+                break;
+            }
+            // Text chunking starts over after each visual span.
+            if (start + next[j].count() <= end)
+                base = start + next[j].count();
+            else
+                end = min(end, start);
+        }
+        int reuse = common;
+        if (!(continuing && common == int(history.size())) &&
+            (common != n || n != prompt_size || prompt_logits.empty())) {
+            // Only reuse canonical prefill rows across independent turns.
+            reuse = base + (min(common, end) - base) / opt.chunk * opt.chunk;
+        }
+        if (!window_valid(high_water, reuse) &&
+            (reuse > prompt_size || backup.empty() || !window_valid(backup_high, reuse)))
+            return 0;
         return reuse;
     }
     Completion generate(Request r, atomic<bool> &cancel, int64_t rid = -1, DecodeQueue *queue = nullptr) {
         int n = r.ids.size();
         if (n >= opt.ctx)
             throw runtime_error("prompt exceeds context");
-        Media media(r.media, r.ids);
+        auto &media = r.media;
+        auto t = Clock::now();
         int reuse = reusable(r);
         bool resumed = reuse > 0 && reuse == int(history.size()) && reuse < n && !turn.empty() && turn == r.turn;
         turn.clear();
         if (!reuse)
             high_water = 0;
+        else if (!window_valid(high_water, reuse)) {
+            engine.transfer_window(backup, true);
+            high_water = backup_high;
+        }
+        if (resumed)
+            protect_prompt(n);
+        else
+            backup.clear();
+        pictures = move(media.pictures);
+        size_t frame = 0;
+        while (frame < pictures.size() && pictures[frame].start < reuse)
+            ++frame;
         history.resize(reuse);
-        auto t = Clock::now();
         vector<float> x;
         if (reuse == n) {
             x = prompt_logits;
-            reply("PP", rid, n, n, 0, 0, n);
+            reply("PP", rid, n, n, elapsed(t), 0, n);
         }
-        prompt_logits.clear();
-        prompt_size = 0;
+        if (!resumed) {
+            prompt_logits.clear();
+            prompt_size = 0;
+        }
         vector<float> embeddings;
         for (int i = reuse; i < n && !cancel;) {
-            if (i == media.start) {
-                embeddings = media.encode(engine);
+            int start = frame < pictures.size() ? pictures[frame].start : INT_MAX;
+            if (i == start) {
+                embeddings = media.encode(engine, pictures[frame]);
                 if (vision_trace.is_open()) {
                     vision_trace.write(reinterpret_cast<const char *>(embeddings.data()),
                                        embeddings.size() * sizeof(float));
@@ -351,16 +424,16 @@ struct Session {
             if (cancel)
                 break;
             bool visual = !embeddings.empty();
-            int end = visual ? media.start + media.count : min(n, media.start);
+            int end = visual ? start + pictures[frame].count() : min(n, start);
             int count = min(end - i, opt.chunk);
             auto input = span(r.ids).subspan(i, count);
             auto data = span<const float>(embeddings);
             if (visual)
-                data = data.subspan(size_t(i - media.start) * E, count * E);
+                data = data.subspan(size_t(i - start) * E, count * E);
             x = engine.run(input, i, i + count == n, false, data);
             if (visual && i + count == end) {
                 embeddings.clear();
-                media.next(end, r.ids);
+                ++frame;
             }
             history.insert(history.end(), input.begin(), input.end());
             i += count;
@@ -370,7 +443,7 @@ struct Session {
         double pp = elapsed(t);
         // A continuation includes decode rows. Do not expose them as a
         // canonical batched prefill to independent requests.
-        if (!cancel && r.media.empty() && !resumed) {
+        if (!cancel && !resumed) {
             prompt_size = n;
             prompt_logits = x;
         }
@@ -378,6 +451,7 @@ struct Session {
             trace.write(reinterpret_cast<char *>(x.data()), x.size() * sizeof(float));
             trace.flush();
         }
+        high_water = max(high_water, int(history.size()));
         t = Clock::now();
         int produced = 0;
         string why = "length";
@@ -400,7 +474,9 @@ struct Session {
             int start = history.size();
             int count = opt.draft.empty() ? 0 : min(opt.nmax, max_new - produced);
             // Even a low-confidence draft writes its entire noise block.
-            high_water = max(high_water, start + count + 1);
+            int next_high = max(high_water, start + count + 1);
+            protect_prompt(next_high);
+            high_water = next_high;
             Decode step{&engine, start, count, {token}, {}, move(pending)};
             pending.clear();
             if (queue && opt.batch_decode > 1)
@@ -450,9 +526,7 @@ struct Session {
             engine.commit(int(history.size()) - n, n, pending);
         }
         high_water = max(high_water, int(history.size()));
-        if (!r.media.empty())
-            history.clear();
-        else if (!cancel)
+        if (!cancel)
             turn = move(r.turn);
         return {produced, n, pp, elapsed(t), cancel ? "cancel" : why, kept, offered, reuse};
     }

@@ -61,9 +61,17 @@ Q8_0 and UD-Q4_K_XL. Tested draft formats are Q4_K_M, Q8_0 and BF16.
   full-length workspace between those layers to preserve the reduction
   order. At 128K on one GPU this totals about 1.85 GiB for target KV and
   workspace. Use `--swa-full` to compare with the 6.50 GiB full-cache path.
-* Exact text repeats reuse cached prompt logits while the window is valid.
-  Edits resume at a complete prompt chunk or rebuild from the start when
-  necessary. A new media request always re-encodes its inputs.
+* Exact repeats reuse prompt logits. Appending a turn replays the final
+  partial text chunk and any new tokens. A slot compares visual inputs by
+  position, dimensions, frame count and RGB bytes. It retains up to 64 MiB
+  of RGB in RAM and streams larger inputs. Reuse stops before a changed
+  or uncached picture. An edit outside the available window requires a
+  fresh prefill.
+* Before a long answer overwrites the prompt window, Glimmer saves its
+  sliding and DFlash caches in host RAM. With 512-token chunks and DFlash
+  this costs about 162 MiB per slot that needs a snapshot. Global KV
+  stays on the GPU. Only continuations of the same request can reuse
+  generated rows.
 
 ## Concurrent requests
 
@@ -134,6 +142,8 @@ the engine.
 ~~~sh
 python tests/glimmer/parallel.py "$T/build/maya-glimmer" "$M" "$T/vector.ids" \
     --parallel 2 --dflash "$D" --mmproj "$P"
+python tests/glimmer/prompt_cache.py "$T/build/maya-glimmer" "$M" "$P" "$T/vector.ids" \
+    --dflash "$D"
 ~~~
 
 ## Optional reference comparison

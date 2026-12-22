@@ -140,7 +140,10 @@ def compare(engine, model, ids, count, extra):
             prompt = prompt + list(map(str, out[rid][:-1])) + seed[:3]
         submit(113, prompt, 0, turn="b")
         out, stats, errors = collect([113])
-        assert not errors and int(stats[113][7]) == 0, stats
+        # A new request may reuse the original prompt's whole chunks, but
+        # never the preceding turn's decode rows or internal guard suffixes.
+        chunk = int(info["chunk"])
+        assert not errors and int(stats[113][7]) == len(prompts[0]) // chunk * chunk, stats
         changed = prompt + list(map(str, out[113][:-1])) + seed[:3]
         changed[len(prompt)] = str((int(changed[len(prompt)]) + 1) % 1000)
         submit(114, changed, 0, turn="b")

@@ -64,6 +64,8 @@ class Engine {
     std::vector<float> encode(int width, int height, int frames, std::span<const uint8_t> rgb);
     static void decode(std::span<Decode *> group);
     void commit(int pos, int n, std::span<const float> features = {});
+    // Only the circular caches need a backup. Global attention rows stay in place.
+    void transfer_window(std::vector<uint8_t> &data, bool restore);
 
   private:
     std::vector<float> capture(int n);

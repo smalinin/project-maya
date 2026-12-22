@@ -537,6 +537,38 @@ void Engine::report() const {
     }
 }
 Engine::~Engine() = default;
+void Engine::transfer_window(vector<uint8_t> &data, bool restore) {
+    vector<Tensor> tensors;
+    for (auto &s : stages) {
+        if (s->m.slots(true) == s->m.slots(false))
+            continue;
+        for (int i = s->part.first; i < s->part.end; ++i)
+            if (s->m.local[i]) {
+                tensors.push_back(s->keys[i]);
+                tensors.push_back(s->values[i]);
+            }
+    }
+    if (draft)
+        for (int i = 0; i < Draft::F; ++i) {
+            tensors.push_back(draft->key[i]);
+            tensors.push_back(draft->val[i]);
+        }
+    size_t bytes = 0;
+    for (auto t : tensors)
+        bytes += ggml_nbytes(t);
+    if (restore)
+        check(data.size() == bytes, "invalid Glimmer window checkpoint");
+    else
+        data.resize(bytes);
+    size_t offset = 0;
+    for (auto t : tensors) {
+        if (restore)
+            ggml_backend_tensor_set(t, data.data() + offset, 0, ggml_nbytes(t));
+        else
+            ggml_backend_tensor_get(t, data.data() + offset, 0, ggml_nbytes(t));
+        offset += ggml_nbytes(t);
+    }
+}
 vector<float> Engine::run(span<const int32_t> ids, int start, bool logits, bool verify,
                           span<const float> media) {
     check(media.empty() || media.size() == ids.size() * E, "bad media batch");
