@@ -768,6 +768,14 @@ def ergo_drafter_file(cfg: dict) -> Path | None:
     return path if path and path.is_file() else None
 
 
+def glimmer_parallel_args(args: list, parallel: int) -> list:
+    """Group Glimmer decode steps in pairs when multiple requests can run."""
+    args = set_flag(drop_flag(args, "--batch-decode"), "--parallel", parallel)
+    if parallel > 1:
+        args.extend(["--batch-decode", "2"])
+    return args
+
+
 def glimmer_companion(cfg: dict, flag_name: str) -> Path | None:
     args = cfg.get("args") or []
     active = flag(args, flag_name)
@@ -1241,7 +1249,8 @@ def apply(cfg: dict, settings: dict) -> dict:
             out.pop("env", None)
     elif fam == "glimmer":
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
-        args = set_flag(args, "--parallel", par)
+        if "parallel" in settings:
+            args = glimmer_parallel_args(args, par)
         if s["draft"] not in can["draft"] or s["kv"] != "f16" or not isinstance(s["images"], bool):
             raise ValueError("Glimmer needs F16 KV and a linked DFlash-2 file for drafting")
         for opt, key, enable in (("--dflash", "local_drafter", s["draft"] == "dflash2"),

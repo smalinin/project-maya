@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def link(model, engine, directory, gpus, context, port, *, models_dir=None, setup_api=None, options=None,
          drafter=None, vision=None, parallel=None):
+    from serve.models import flag as arg_value, glimmer_parallel_args
     from tools import strata_tokenizer
 
     model, engine, directory = Path(model).absolute(), Path(engine).resolve(), Path(directory).resolve()
@@ -79,11 +80,9 @@ def link(model, engine, directory, gpus, context, port, *, models_dir=None, setu
             args[args.index(flag) + 1] = str(value)
         cfg.update(saved, exe=str(engine), gpu=gpus, port=port, installer=cfg["installer"],
                    tokenizer=str(tokenizer), chat_template=str(template))
-    args = cfg["args"]
-    if "--parallel" not in args:
-        args.extend(["--parallel", str(parallel or 1)])
-    elif parallel is not None:
-        args[args.index("--parallel") + 1] = str(parallel)
+    if parallel is None:
+        parallel = int(arg_value(cfg["args"], "--parallel", 1))
+    args = cfg["args"] = glimmer_parallel_args(cfg["args"], parallel)
     for flag, key in (("--dflash", "local_drafter"), ("--mmproj", "local_vision")):
         while flag in args:
             i = args.index(flag)

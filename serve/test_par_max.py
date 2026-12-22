@@ -37,6 +37,12 @@ class ParMax(unittest.TestCase):
     def test_caps_from_the_environment(self):
         self.assertEqual(self.args(os_env={"MAYA_PAR_MAX": "1"}), ["--pack", "/p", "--parallel", "1"])
 
+    def test_glimmer_single_slot_cap(self):
+        cfg = {"exe": "/build/maya-glimmer", "args": ["--parallel", "6", "--batch-decode", "2"],
+               "env": {"MAYA_PAR_MAX": "1"}}
+        self.assertEqual(engine_args(cfg), ["--parallel", "1", "--batch-decode", "1"])
+        self.assertEqual(cfg["args"], ["--parallel", "6", "--batch-decode", "2"])
+
     def test_unchanged_when_not_lower_unset_zero_or_bad(self):
         for env in ({}, {"MAYA_PAR_MAX": "4"}, {"MAYA_PAR_MAX": "0"}, {"MAYA_PAR_MAX": "two"}):
             self.assertEqual(self.args(env), ARGS, env)

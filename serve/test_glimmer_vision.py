@@ -1,5 +1,6 @@
 """Small host-side Glimmer tests. No GGUF or GPU needed."""
 import io
+import json
 from pathlib import Path
 import struct
 import tempfile
@@ -127,12 +128,37 @@ class GlimmerVision(unittest.TestCase):
             cfg = models.apply(cfg, {"parallel": count})
             self.assertEqual(cfg["args"].count("--parallel"), 1)
             self.assertEqual(models.settings_of(cfg)["parallel"], count)
+            self.assertEqual(models.flag(cfg["args"], "--batch-decode"), "2" if count > 1 else None)
             self.assertEqual(models.settings_of(cfg)["context"], 131072)
         for count in (0, 9, True, None, 2.5):
             with self.assertRaises(ValueError):
                 models.apply(cfg, {"parallel": count})
         self.assertEqual(glimmer_link.kv_gib(131072, 1, parallel=2), 2*glimmer_link.kv_gib(131072, 1))
         self.assertEqual(glimmer_link.kv_gib(131072, 1, parallel=2, full=True), 13.)
+
+    def test_setup_parallel_decode(self):
+        model = self.root / "glimmer.gguf"
+        model.touch()
+        api = Mock()
+        api.parse_env.return_value = {}
+        options = Mock(host=None, api_key=None, env=[])
+        def extract(_, pack):
+            tok = pack / "tokenizer"
+            tok.mkdir(parents=True, exist_ok=True)
+            (tok / "chat_template.jinja").write_text("assistant to=self")
+
+        with patch("tools.strata_tokenizer.extract", side_effect=extract), \
+                patch.object(glimmer_link.subprocess, "run", return_value=Mock(returncode=0)) as run:
+            for requested, count in ((6, 6), (None, 6), (2, 2), (1, 1), (8, 8)):
+                profile, _ = glimmer_link.link(model, self.root / "engine", self.root, [0], 8192, 8080,
+                                               setup_api=api, options=options, parallel=requested)
+                args = json.loads(profile.read_text())["args"]
+                plan = run.call_args.args[0]
+                self.assertIn("--plan", plan)
+                for flags in (args, plan):
+                    self.assertEqual(models.flag(flags, "--parallel"), str(count))
+                    self.assertEqual(flags.count("--batch-decode"), int(count > 1))
+                    self.assertEqual(models.flag(flags, "--batch-decode"), "2" if count > 1 else None)
 
     def test_setup_selection(self):
         api = Mock()

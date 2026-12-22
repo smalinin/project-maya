@@ -2964,7 +2964,7 @@ def engine_args(cfg: dict) -> list[str]:
                 print("[maya] --parallel %s capped to %d (MAYA_PAR_MAX): the requests beyond it wait in the "
                       "queue instead of starving the others" % (args[i + 1], cap), flush=True)
                 args[i + 1] = str(cap)
-                if models.family(cfg) == "nemochonk" and "--batch-decode" in args[:-1]:
+                if models.family(cfg) in ("nemochonk", "glimmer") and "--batch-decode" in args[:-1]:
                     j = args.index("--batch-decode") + 1
                     if args[j].isdigit() and int(args[j]) > cap:
                         args[j] = str(cap)

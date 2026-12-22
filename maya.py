@@ -9944,6 +9944,9 @@ def server_command(cfg_path: Path, a) -> tuple:
         args = cfg.setdefault("args", [])
         if config_family(cfg) == "nemochonk":
             nemochonk_parallel_args(a, args, args, cfg.get("backend", "cuda"))
+        elif config_family(cfg) == "glimmer":
+            from serve.models import glimmer_parallel_args
+            cfg["args"] = glimmer_parallel_args(args, a.parallel)
         else:
             set_arg(args, "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
