@@ -75,6 +75,8 @@ const char * const USAGE =
     "  --backend cpu|cuda|hip|sycl the compute backend (default cpu)\n"
     "  --gpus LIST              GPU device ids, e.g. 0,1,2 (default: every visible device)\n"
     "                           MAYA_NC_TP_KV=auto|replicated|distributed (Nano and Flash CUDA TP)\n"
+    "                           MAYA_NC_TP_PREFILL_ATTN=1: assist distributed sparse prefill on another GPU\n"
+    "                           MAYA_NC_MQA_Q8_H32=0 / MAYA_NC_INDEXER_H8=0: disable Flash prefill kernels\n"
     "  --discrete-only          skip integrated GPUs when --gpus is omitted\n"
     "  --gpu-arch NAME          select GPUs matching arch or device name (e.g. gfx1100)\n"
     "  --layer-split auto|LIST  layer split across GPUs (counts per GPU, e.g. 5,5,5,5,4,4,4,4)\n"
@@ -1156,6 +1158,11 @@ int run(int argc, char ** argv) {
         // Older files may hold states produced by a partial batch or by decode.
         if (so.align_prefill) {
             so.keep_key += "|prefill-grid-v1:" + std::to_string(so.prefill_chunk);
+            // Old sparse prefill and the Tensor Core variants round differently.
+            for (const char * name : {"MAYA_NC_MQA_Q8_H32", "MAYA_NC_INDEXER_H8"}) {
+                const char * flag = std::getenv(name);
+                so.keep_key += std::string("|") + name + "=" + (flag ? flag : "1");
+            }
         }
     }
     so.no_reuse = no_reuse;

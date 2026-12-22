@@ -11589,10 +11589,10 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
 #endif
 }
 
-// Wider m_t = 32 Tensor Core WMMA DSA indexer score kernel (64 keys x 128 query rows = 32 tokens x 4 heads).
-// Halves idx_k HBM2 reads vs m_t = 16 while executing bit-identical 16x16x16 WMMA chains.
-template <int MODE>
-__global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
+// One CTA scores 64 keys against 128 query rows. The same tile holds
+// 32 Nano tokens (4 heads) or 16 Flash tokens (8 heads).
+template <int MODE, int IH = 4>
+__global__ void indexer_scores_wmma_128_wide_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                                    int score_stride, int T, int n_vis_base) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
@@ -11606,11 +11606,13 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
         } ab;
         float C[8 * 256];
     } sm;
-    __shared__ float s_w[32 * 4];
+    static_assert(IH == 4 || IH == 8);
+    constexpr int tokens = 128 / IH;
+    __shared__ float s_w[128];
 
     const int n0   = (int) blockIdx.x * 64;
-    const int t0   = (int) blockIdx.y * 32;
-    const int m_t  = (T - t0 < 32) ? (T - t0) : 32;
+    const int t0   = (int) blockIdx.y * tokens;
+    const int m_t  = (T - t0 < tokens) ? (T - t0) : tokens;
     const int n_mx = n_vis_base + t0 + m_t - 1;
     if (n0 >= n_mx) { return; }
 
@@ -11618,12 +11620,10 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
     const int w_row = warp & 3;   // 0..3 -> 4x16 = 64 keys
-    const int w_col = warp >> 2;  // 0..1 -> 2x64 = 128 query rows (32 tokens x 4 heads)
+    const int w_col = warp >> 2;  // 0..1 -> 2x64 = 128 query rows
 
     if (tid < 128) {
-        const int dt = tid >> 2;
-        const int h  = tid & 3;
-        s_w[tid] = (dt < m_t) ? idx_w[(size_t) (t0 + dt) * 4u + (size_t) h] : 0.0f;
+        s_w[tid] = tid < m_t * IH ? idx_w[(size_t) t0 * IH + tid] : 0.0f;
     }
 
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
@@ -11634,7 +11634,7 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
     wmma::fill_fragment(fc2, 0.0f);
     wmma::fill_fragment(fc3, 0.0f);
 
-    const int q_rows = m_t * 4;
+    const int q_rows = m_t * IH;
     for (int b = 0; b < 4; ++b) {
         // 256 threads load 64 keys x 32 half (1 uint4 each)
         {
@@ -11658,7 +11658,7 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
             const int c8 = (tid & 3) * 8;
             uint4 * dst4 = reinterpret_cast<uint4 *>(sm.ab.Q + qr * 40 + c8);
             if (qr < q_rows) {
-                const float * qp = idx_q + (size_t) (t0 * 4 + qr) * 128u + (size_t) (b * 32 + c8);
+                const float * qp = idx_q + (size_t) (t0 * IH + qr) * 128u + (size_t) (b * 32 + c8);
                 const float4 f0 = __ldg(reinterpret_cast<const float4 *>(qp));
                 const float4 f1 = __ldg(reinterpret_cast<const float4 *>(qp + 4));
                 __half2 h[4];
@@ -11695,19 +11695,19 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
         else if (sub == 2) { wmma::store_matrix_sync(warp_C, fc2, 16, wmma::mem_row_major); }
         else               { wmma::store_matrix_sync(warp_C, fc3, 16, wmma::mem_row_major); }
         __syncwarp();
-        for (int e = lane; e < 64; e += 32) {
-            const int kr  = e >> 2;
-            const int dt  = w_col * 16 + sub * 4 + (e & 3);
+        constexpr int per_tile = 16 / IH;
+        for (int e = lane; e < 16 * per_tile; e += 32) {
+            const int kr  = e / per_tile;
+            const int dt  = (w_col * 4 + sub) * per_tile + e % per_tile;
             const int gn  = n0 + w_row * 16 + kr;
             const int tok = t0 + dt;
             if (dt < m_t && gn < n_vis_base + tok) {
-                const float * d4 = warp_C + kr * 16 + (e & 3) * 4;
-                const float * w4 = s_w + dt * 4;
+                const float * dots = warp_C + kr * 16 + (e % per_tile) * IH;
                 float sc = 0.0f;
-                if (d4[0] > 0.0f) { sc += w4[0] * d4[0]; }
-                if (d4[1] > 0.0f) { sc += w4[1] * d4[1]; }
-                if (d4[2] > 0.0f) { sc += w4[2] * d4[2]; }
-                if (d4[3] > 0.0f) { sc += w4[3] * d4[3]; }
+                #pragma unroll
+                for (int h = 0; h < IH; ++h) {
+                    if (dots[h] > 0.0f) { sc += s_w[dt * IH + h] * dots[h]; }
+                }
                 scores[(size_t) tok * (size_t) score_stride + (size_t) gn] = sc;
             }
         }
@@ -12772,9 +12772,9 @@ __global__ __launch_bounds__(256, 2) void mqa_flash_prefill_256_wmma_kernel(
 #endif
 }
 
-// Volta+ FP16 Tensor Core sparse top-K split-K MQA FlashAttention (D == 256, Vd == 256, H <= 16, MODE=1 F16 / MODE=2 Q8_0).
-// Grid = (kMqaSplits, tb, 1), block = 128 (4 warps, 24.6 KiB smem -> 4 CTAs/SM).
-// Shares each gathered K/V tile across all H query heads of token t, running Q*K^T & P*V on WMMA Tensor Cores,
+// Volta+ FP16 Tensor Core sparse top-K split-K MQA FlashAttention (D == 256, Vd == 256, 16 heads per CTA, MODE=1 F16 / MODE=2 Q8_0).
+// Grid = (kMqaSplits, tb, ceil(H/16)), block = 128 (4 warps, 24.6 KiB smem -> 4 CTAs/SM).
+// Shares each gathered K/V tile across a tile of query heads of token t, running Q*K^T & P*V on WMMA Tensor Cores,
 // and writes partial (o, m, l) for mqa_merge_256_kernel — scales cleanly across 1, 2, 3, 4, and 8 GPUs.
 template <int MODE>
 __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
@@ -12804,12 +12804,14 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
     const int j_beg = (s_id * topk) / kMqaSplits;
     const int j_end = ((s_id + 1) * topk) / kMqaSplits;
 
-    // 1. Load & per-head scale H <= 16 query rows [256] into sh_Q (each warp handles 4 rows)
+    const int h0 = 16 * (int) blockIdx.z;
+    const int heads = min(16, H - h0);
+    // 1. Load & per-head scale up to 16 query rows [256] into sh_Q (each warp handles 4 rows)
     #pragma unroll
     for (int u = 0; u < 4; ++u) {
         const int r = warp * 4 + u;
-        if (r < H) {
-            const float4 * qp = reinterpret_cast<const float4 *>(q + (size_t) (t * H + r) * 256u);
+        if (r < heads) {
+            const float4 * qp = reinterpret_cast<const float4 *>(q + (size_t) (t * H + h0 + r) * 256u);
             const float4 a = __ldg(&qp[lane * 2]);
             const float4 b = __ldg(&qp[lane * 2 + 1]);
             float mx = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
@@ -12904,7 +12906,7 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const int r = warp * 4 + u;
-            if (r < H) {
+            if (r < heads) {
                 const float qsc = s_qsc[r];
                 const float v0  = m0 ? (sh_S[r * 64 + lane]      * qsc) : -3.402823466e+38f;
                 const float v1  = m1 ? (sh_S[r * 64 + 32 + lane] * qsc) : -3.402823466e+38f;
@@ -12989,14 +12991,14 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
             const int e  = lane + k * 32;
             const int r  = e >> 4;
             const int lc = e & 15;
-            if (r < H) {
-                const size_t base = (size_t) (t * H + r) * (size_t) kMqaSplits + (size_t) s_id;
+            if (r < heads) {
+                const size_t base = (size_t) (t * H + h0 + r) * (size_t) kMqaSplits + (size_t) s_id;
                 part_o[base * 256u + (size_t) (d_base + lc)] = o_acc[db][k];
             }
         }
     }
-    if (tid < H) {
-        const size_t base = (size_t) (t * H + tid) * (size_t) kMqaSplits + (size_t) s_id;
+    if (tid < heads) {
+        const size_t base = (size_t) (t * H + h0 + tid) * (size_t) kMqaSplits + (size_t) s_id;
         part_ml[base * 2u + 0u] = s_m[tid];
         part_ml[base * 2u + 1u] = s_l[tid];
     }
@@ -18870,6 +18872,7 @@ struct DevCtx {
     std::string  name;
     cudaStream_t stream = nullptr;
     cudaStream_t ar_stream = nullptr;
+    cudaEvent_t  ev_attn = nullptr;
     cudaEvent_t  ev_ar_start = nullptr;
     cudaEvent_t  ev_ar_rt_start = nullptr;
     cudaEvent_t  ev_ar_ffn_start = nullptr;
@@ -19561,6 +19564,7 @@ class cuda_backend final : public backend {
                     NCCK(cudaStreamCreateWithFlags(&devs_[i].ar_stream, cudaStreamNonBlocking));
                 }
             }
+            NCCK(cudaEventCreateWithFlags(&devs_[i].ev_attn, cudaEventDisableTiming));
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_ar_start, cudaEventDisableTiming));
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_ar_rt_start, cudaEventDisableTiming));
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_ar_ffn_start, cudaEventDisableTiming));
@@ -24891,6 +24895,7 @@ class cuda_backend final : public backend {
             }
             if (d.stream) { cudaStreamDestroy(d.stream); d.stream = nullptr; }
             if (d.ar_stream) { cudaStreamDestroy(d.ar_stream); d.ar_stream = nullptr; }
+            if (d.ev_attn) { cudaEventDestroy(d.ev_attn); d.ev_attn = nullptr; }
             if (d.ev_ar_start) { cudaEventDestroy(d.ev_ar_start); d.ev_ar_start = nullptr; }
             if (d.ev_ar_rt_start) { cudaEventDestroy(d.ev_ar_rt_start); d.ev_ar_rt_start = nullptr; }
             if (d.ev_ar_ffn_start) { cudaEventDestroy(d.ev_ar_ffn_start); d.ev_ar_ffn_start = nullptr; }
@@ -26154,6 +26159,7 @@ class cuda_backend final : public backend {
     LayerGpu mtp_layer_;
     bool mtp_ = false;
     bool tp_ = false;
+    bool prefill_assist_reported_ = false;
     bool mtp_output_shared_ = false;
     bool ar_p2p_ = false;
     bool ar_p2p_vmm_ = false;
@@ -32895,7 +32901,7 @@ class cuda_backend final : public backend {
     }
 
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
-                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
+                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode, int first_row = 0) {
         const int       mode     = kv_mode;
         const int       idx_mode = idx_kv_mode();
         const int64_t * d_p      = use_d_pos0 ? w.d_pos0 : nullptr;
@@ -32908,7 +32914,12 @@ class cuda_backend final : public backend {
         const bool      fast_idx = (Id_ == 128u) && (Ih_ <= 8u);
         const bool      fast_mqa = (D_ == 256u) && (Vd_ == 256u);
 
-        for (int t0 = 0; t0 < T; ) {
+#if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
+        static const bool idx8 = env_flag("MAYA_NC_INDEXER_H8") != 0;
+        const bool wmma_idx_ok = w.has_wmma && fast_idx && (Ih_ == 4u || (idx8 && Ih_ == 8u)) &&
+                                 (idx_mode == 1 || idx_mode == 2);
+#endif
+        for (int t0 = first_row; t0 < T; ) {
             bool do_sel = false;
             int  tb     = 0;
             if (use_d_pos0) {
@@ -32921,17 +32932,17 @@ class cuda_backend final : public backend {
                 const int64_t n_vis0 = pos0 + t0 + 1;
                 do_sel               = (n_vis0 > (int64_t) topk_);
                 const int mqa_cap    = fast_mqa ? w.mqa_batch_cap : kVerifyWindow;
-#if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
-                const bool wmma_idx_ok = w.has_wmma && fast_idx && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2);
-#elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+#if defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
                 const bool wmma_idx_ok = w.has_wmma && fast_idx && Ih_ == 4u && idx_mode == 1;
-#else
+#elif defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
                 const bool wmma_idx_ok = false;
 #endif
                 const int fast_idx_cap =
                     std::min(w.idx_batch_cap,
                              std::max(1, (int) (36864u / (((size_t) Ih_ * 128u + (size_t) Ih_) * sizeof(float)))));
-                const int idx_cap    = wmma_idx_ok ? w.idx_batch_cap : std::min(fast_idx_cap, 16);
+                // Short tails use the FP32 kernel with dynamic shared memory.
+                const int idx_cap = wmma_idx_ok && T - t0 >= 16 && w.idx_batch_cap >= 16
+                    ? w.idx_batch_cap : std::min(fast_idx_cap, 16);
                 int max_tb           = std::min(T - t0, do_sel ? idx_cap : mqa_cap);
                 if (!do_sel && pos0 + t0 + max_tb > (int64_t) topk_) {
                     max_tb = (int) ((int64_t) topk_ - (pos0 + t0));
@@ -32944,15 +32955,26 @@ class cuda_backend final : public backend {
                     const int  topk_p   = pick_topk_splits(w, tb, n_vis_mx, use_d_pos0);
                     bool       fuse_p0  = false;
 #if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
-                    if (w.has_wmma && !use_d_pos0 && tb >= 16 && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2)) {
-                        if (tb >= 24) {
+                    if (wmma_idx_ok && !use_d_pos0 && tb >= 16) {
+                        if (Ih_ == 8u) {
+                            const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 16), 1u);
+                            if (idx_mode == 1) {
+                                indexer_scores_wmma_128_wide_kernel<1, 8><<<igrid, 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_,
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            } else {
+                                indexer_scores_wmma_128_wide_kernel<2, 8><<<igrid, 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_,
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            }
+                        } else if (tb >= 24) {
                             const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 32), 1u);
                             if (idx_mode == 1) {
-                                indexer_scores_wmma_128_m32_kernel<1><<<igrid, 256, 0, st>>>(
+                                indexer_scores_wmma_128_wide_kernel<1><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
                                     kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
                             } else {
-                                indexer_scores_wmma_128_m32_kernel<2><<<igrid, 256, 0, st>>>(
+                                indexer_scores_wmma_128_wide_kernel<2><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
                                     kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
                             }
@@ -33022,6 +33044,7 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const bool no_mqa_wmma    = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
                 static const bool sparse_splitk  = (env_flag("MAYA_NC_SPARSE_MQA_SPLITK") != 0);
+                static const bool q8_h32 = env_flag("MAYA_NC_MQA_Q8_H32") != 0;
                 const bool kv_in_vram = (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_);
                 if (!no_mqa_wmma && w.has_wmma && !do_sel && !use_d_pos0 && T > kVerifyWindow &&
                     tb * H_loc >= 32 && (mode == 1 || mode == 2) && kv_in_vram) {
@@ -33039,9 +33062,10 @@ class cuda_backend final : public backend {
                     }
                     NCCK(cudaGetLastError());
                 } else if (!no_mqa_wmma && sparse_splitk && w.has_wmma && do_sel && !use_d_pos0 &&
-                           T > kVerifyWindow && H_loc <= 16 && tb >= 4 && tb <= w.mqa_batch_cap &&
+                           T > kVerifyWindow && (H_loc <= 16 || (q8_h32 && mode == 2 && H_loc == 32)) &&
+                           tb >= 4 && tb <= w.mqa_batch_cap &&
                            (mode == 1 || mode == 2) && kv_in_vram) {
-                    const dim3 sgrid((unsigned) kMqaSplits, (unsigned) tb, 1u);
+                    const dim3 sgrid((unsigned) kMqaSplits, (unsigned) tb, (unsigned) grid_for(H_loc, 16));
                     if (mode == 1) {
                         mqa_sparse_prefill_256_wmma_kernel<1><<<sgrid, 128, 0, st>>>(
                             w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v, sel_d,
@@ -34388,12 +34412,74 @@ class cuda_backend final : public backend {
                     has_prepped_bf16(w, w.onorm, T, (int) sh.gdp_v), st);
     }
 
+#if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
+    // Only the layer owner keeps KV and runs the projections. During DMA-AR
+    // prefill another rank can score the first query tiles while the owner
+    // scores the rest. No peer can already be waiting in a spin-based AR.
+    bool split_sparse_prefill(int di, SeqGpu::KvSt & kv, int64_t pos0, int T, int mode) {
+        static const bool assist = env_flag("MAYA_NC_TP_PREFILL_ATTN") == 1;
+        if (!assist || tp_n_ < 2 || tp_kv_owner_.empty() || kv_stream_on_ ||
+            T < 512 || pos0 < (int64_t) topk_ || D_ != 256 || Vd_ != 256 ||
+            Id_ != 128 || (Ih_ != 4 && Ih_ != 8) || (mode != 1 && mode != 2)) {
+            return false;
+        }
+        DevCtx & owner = devs_[di];
+        int other = di == 0 ? 1 : 0;
+        for (int i = 0; i < tp_n_; ++i) {
+            if (i != di && devs_[i].ws.sm_count > devs_[other].ws.sm_count) { other = i; }
+        }
+        DevCtx & peer = devs_[other];
+        Workspace & a = owner.ws;
+        Workspace & b = peer.ws;
+        const int tile = a.idx_batch_cap;
+        if (tile < 16 || b.idx_batch_cap != tile || !a.has_wmma || !b.has_wmma) { return false; }
+        // Keep the original indexer tile boundaries. The helper needs only
+        // the causal prefix for its rows. K and the index keys fit behind
+        // those Q rows, V behind the corresponding attention output rows.
+        const int rows = (T * 3 / 8 / tile) * tile;
+        const size_t n = (size_t) pos0 + rows;
+        const size_t kb = n * kv_row_bytes(mode, D_);
+        const size_t vb = n * kv_row_bytes(mode, Vd_);
+        const size_t ib = n * kv_row_bytes(idx_kv_mode(), Id_);
+        const size_t qbytes = (size_t) H_ * D_ * sizeof(float);
+        const size_t obytes = (size_t) H_ * Vd_ * sizeof(float);
+        if (rows <= 0 || kb + ib > (batch_max_ - rows) * qbytes ||
+            vb > (batch_max_ - rows) * obytes) { return false; }
+        SeqGpu::KvSt tmp;
+        tmp.k = reinterpret_cast<uint8_t *>(b.qkv) + rows * qbytes;
+        tmp.idx_k = tmp.k + kb;
+        tmp.v = reinterpret_cast<uint8_t *>(b.attn_out) + rows * obytes;
+        if (!prefill_assist_reported_) {
+            std::fprintf(stderr, "nemochonk: sparse prefill assist, GPU %d handles %d of %d rows for GPU %d\n",
+                         peer.runtime, rows, T, owner.runtime);
+            prefill_assist_reported_ = true;
+        }
+        NCCK(cudaEventRecord(owner.ev_attn, owner.stream));
+        run_sparse_attn_core(kv, a, (int) H_, pos0, T, true, false, owner.stream, mode, rows);
+        NCCK(cudaSetDevice(peer.runtime));
+        NCCK(cudaStreamWaitEvent(peer.stream, owner.ev_attn, 0));
+        auto send = [&](void * dst, const void * src, size_t bytes) {
+            NCCK(cudaMemcpyPeerAsync(dst, peer.runtime, src, owner.runtime, bytes, peer.stream));
+        };
+        send(tmp.k, kv.k, kb);
+        send(tmp.v, kv.v, vb);
+        send(tmp.idx_k, kv.idx_k, ib);
+        send(b.qkv, a.qkv, rows * qbytes);
+        send(b.idx_q, a.idx_q, (size_t) rows * Ih_ * Id_ * sizeof(float));
+        send(b.idx_w, a.idx_w, (size_t) rows * Ih_ * sizeof(float));
+        run_sparse_attn_core(tmp, b, (int) H_, pos0, rows, true, false, peer.stream, mode);
+        NCCK(cudaMemcpyPeerAsync(a.attn_out, owner.runtime, b.attn_out, peer.runtime, rows * obytes, peer.stream));
+        NCCK(cudaEventRecord(peer.ev_attn, peer.stream));
+        NCCK(cudaSetDevice(owner.runtime));
+        NCCK(cudaStreamWaitEvent(owner.stream, peer.ev_attn, 0));
+        return true;
+    }
+#endif
+
     void run_sparse_kv_tp_dev(int di, LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T,
-                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
+                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode, bool allow_assist = false) {
         const TpShard & sh = devs_[(size_t) di].sh;
-        // All ranks already have the same residual stream. Only the owner
-        // computes sparse attention. The existing mixer all-reduce delivers
-        // its result to every rank without transferring KV history.
+        // The owner projects the attention result and distributes it via mixer AR.
         if (!owns_kv(l.sparse_index, di)) {
             NCCK(cudaMemsetAsync(w.mixer, 0, (size_t) T * E_ * sizeof(float), st));
             return;
@@ -34476,14 +34562,19 @@ class cuda_backend final : public backend {
             kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
         NCCK(cudaGetLastError());
 
-        run_sparse_attn_core(kv, w, heads, pos0, T, use_sel, use_d_pos0, st, mode);
+#if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
+        if (!allow_assist || use_d_pos0 || !split_sparse_prefill(di, kv, pos0, T, mode))
+#endif
+        {
+            run_sparse_attn_core(kv, w, heads, pos0, T, use_sel, use_d_pos0, st, mode);
+        }
         launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, st);
     }
 
     void run_sparse_tp_dev(int di, LayerGpu & l, SeqGpu & seq, Workspace & w, int64_t pos0, int T,
-                           bool use_sel, bool use_d_pos0, cudaStream_t st) {
+                           bool use_sel, bool use_d_pos0, cudaStream_t st, bool allow_assist) {
         run_sparse_kv_tp_dev(di, l, seq.kv[kv_slot(l.sparse_index, di)],
-                             w, pos0, T, use_sel, use_d_pos0, st, seq.kv_mode);
+                             w, pos0, T, use_sel, use_d_pos0, st, seq.kv_mode, allow_assist);
     }
 
     void run_moe_routed_tp_dev(int di, LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
@@ -35563,7 +35654,7 @@ class cuda_backend final : public backend {
                 } else if (l.mixer == mixer_kind::gdp) {
                     run_gdp_tp_dev(di, l, st, w, T, save_vw, d.stream);
                 } else {
-                    run_sparse_tp_dev(di, l, st, w, pos0, T, use_sel, use_d_pos0, d.stream);
+                    run_sparse_tp_dev(di, l, st, w, pos0, T, use_sel, use_d_pos0, d.stream, use_dma_ar && !capturing);
                 }
                 if (ov_p2p_moe) {
                     // 3-stage hyper-connection P2P AllReduce overlap inside CUDA Graph capture (100% bit-exact):
