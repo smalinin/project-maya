@@ -18258,7 +18258,7 @@ def set_up_nemochonk(a, prev: dict, *, flash: bool = False) -> Path | None:
     if a.parallel > 1 and pc.get("backend") == "cuda" and getattr(a, "batch_decode", None) is None and not a.yes:
         previous = min(a.parallel, int(flag_value(prev_args, "--batch-decode") or 1))
         a.batch_decode = 1 + choose("Requests per decode group?",
-            ["Group MTP and target rows on a CUDA layer split. 1 keeps the original GPU placement."],
+            ["Group MTP and target rows on CUDA with tensor parallelism or a layer split. 1 runs requests separately."],
             [(str(n), None, f"Up to {n} conversations per pass.") for n in range(1, a.parallel + 1)],
             previous - 1, False)
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)

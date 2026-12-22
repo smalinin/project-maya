@@ -12,6 +12,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools' / 'nemochonk'))
 import make_tiny_gguf as tiny
+from test_engine import check_parallel_mtp
 
 
 def fixture(model, head):
@@ -108,6 +109,9 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         model, head = Path(td) / 'tiny.gguf', Path(td) / 'draft.gguf'
         fixture(model, head)
+        for layout, kv in [('replicated', 'f16'), ('distributed', 'q8')]:
+            check_parallel_mtp(a.engine, model, 'cuda', 2, gpus=a.gpus, head=head, layout=layout, kv=kv)
+            print('packed TP', layout, kv, 'OK', flush=True)
         before = logits(a.engine, a.gpus, model, 'replicated')
         after = logits(a.engine, a.gpus, model, 'distributed')
         cosine = before @ after / (np.linalg.norm(before) * np.linalg.norm(after))

@@ -817,7 +817,7 @@ function nemochonkFields(m, d, s, ch, gpus) {
           on=${(v) => setDraft({parallel: v, batch_decode: Math.min(v, d.batch_decode || 1)})}/><//>`,
       ...(backend === "CUDA" && d.parallel > 1 ? [
         html`<${Row} label="Decode group" flag="--batch-decode" changed=${ch("batch_decode")}
-          hint="Group up to this many requests for MTP and target decoding. Groups above 1 use a layer split.">
+          hint="Group up to this many requests for MTP and target decoding. CUDA supports tensor parallelism and layer splits.">
           <${Stepper} label="Decode group" value=${d.batch_decode || 1} min=${1} max=${d.parallel}
             on=${(v) => setDraft({batch_decode: v})}/><//>`] : [])]},
     {label: "GPUs and memory", rows: [gpus,

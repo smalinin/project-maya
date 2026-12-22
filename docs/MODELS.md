@@ -430,7 +430,7 @@ hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP d
   (`~/maya-models`) for full disk throughput.
 - **Drafting** uses the built-in or linked MTP head with `--drafting mtp`. The `auto` setting can also use
   prompt lookup. The main model verifies each proposal.
-- **Flash KV placement on CUDA** uses `MAYA_NC_TP_KV=auto` by default. When tensor parallelism (TP) is
+- **Nano and Flash KV placement on CUDA** uses `MAYA_NC_TP_KV=auto` by default. When tensor parallelism (TP) is
   eligible, Maya first tries replicated KV. If that exceeds the GPU budgets, it tries distributed KV
   before falling back to a layer split. Each sparse attention layer runs on one GPU with its own KV
   and index keys. The MTP attention layer has its own assignment. Experts and dense projections still
@@ -442,9 +442,11 @@ hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP d
   *Answers at once* and *Decode group* to 2 and select *MTP*. Both counts default to 1. Maya supports up to
   eight requests. Each gets the full configured context and its own KV cache, recurrent state and draft history.
   Allow memory for each slot. A decode group cannot exceed the number of slots.
-  Groups larger than one use a layer split and share MTP and target projections. Verification splits groups
-  as needed to fit eight token rows. With forced tensor parallelism or a mixed helper, the engine steps
-  each sequence independently and reports `batch_decode=1`. MTP still works per request.
+  CUDA groups share MTP and target projections on both tensor-parallel and layer-split layouts.
+  With `--parallel 4 --batch-decode 2`, a single ready request runs on the original single-request path.
+  Two ready requests share a pass, three run as a pair and a single, and four run as two pairs.
+  The GPU layout stays fixed. Verification splits groups as needed to fit eight token rows.
+  Mixed helpers step sequences independently and report `batch_decode=1`.
   Prompt chunks run in turn. Different batch shapes can change rounding near a tie.
 - **Text and pictures:** `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (`3.34 GB`) runs on demand on CUDA, HIP, SYCL, or CPU with zero persistent VRAM held between pictures; one request at a time.
 - **Thinking length and budget:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens at the default level): leave `max_tokens` unset or at `8,192` or more, pick a lower thinking level, or set `thinking_budget` / `reasoning_budget` with `answer_reserve` (or Anthropic `thinking.budget_tokens`) to cap thinking and reserve tokens for the final answer.

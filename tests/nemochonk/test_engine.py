@@ -62,14 +62,23 @@ def run_serve_gen(engine: str, gguf: pathlib.Path, backend: str, mtp_arg: pathli
     return toks, dp_line
 
 
-def check_parallel_mtp(engine: str, gguf: pathlib.Path, backend: str, group: int):
+def check_parallel_mtp(engine: str, gguf: pathlib.Path, backend: str, group: int, *,
+                       gpus="0", head=None, layout=None, kv="f32"):
     """Two distinct prompts, unequal verify windows, then mixed MTP on/off in the same process."""
-    cmd = [engine, "--serve", "--model", str(gguf), "--backend", backend, "--kv", "f32",
+    cmd = [engine, "--serve", "--model", str(gguf), "--backend", backend, "--kv", kv,
            "--max-context", "64", "--drafting", "mtp", "--parallel", "2", "--batch-decode", str(group)]
     if backend != "cpu":
-        cmd += ["--gpus", "0"]
+        cmd += ["--gpus", gpus]
+    if head:
+        cmd += ["--mtp", str(head)]
     prompts = {12: "1,2,3,4,5", 47: "4,1,6,9,3,2,7"}
     env = dict(os.environ, MAYA_NC_DRAFT_POLICY="0")
+    if layout:
+        env["MAYA_NC_TP_KV"] = layout
+        if layout == "distributed":
+            env.pop("MAYA_NC_TP", None)  # A decode group must not disable automatic TP.
+        else:
+            env["MAYA_NC_TP"] = "1"
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
         def read():
             line = proc.stdout.readline()
@@ -83,6 +92,8 @@ def check_parallel_mtp(engine: str, gguf: pathlib.Path, backend: str, group: int
             dp = set()
             for rid, window in windows.items():
                 extra = "logprobs=2 " if rid == 47 else ""
+                if layout:
+                    extra += "logit_bias=2:-inf "  # The TP fixture can emit EOS on the third step.
                 print(f"GEN 12 rid={rid} cold=1 temperature=0 {extra}spec={window} spec_n_min={window - 1} "
                       f"spec_min_p=0 {prompts[rid]}", file=proc.stdin)
             proc.stdin.flush()
@@ -99,7 +110,7 @@ def check_parallel_mtp(engine: str, gguf: pathlib.Path, backend: str, group: int
                     lp.append(int(parts[2]))
                 elif parts[0] == "DP":
                     dp.add(rid)
-                    if group > 1 and min(windows.values()) > 1:
+                    if group > 1 and len(windows) > 1 and min(windows.values()) > 1:
                         stats = dict(kv.split("=", 1) for kv in parts[2:])
                         assert int(stats["packed_mtp"]) > 0 and int(stats["packed_target"]) > 0, stats
                 else:
@@ -111,14 +122,23 @@ def check_parallel_mtp(engine: str, gguf: pathlib.Path, backend: str, group: int
             return tokens
 
         try:
+            info = {}
             while True:
                 fields = read()
+                if fields[0] == "INFO":
+                    info.update(x.split("=", 1) for x in fields[1:] if "=" in x)
                 if fields[0] == "READY":
+                    if layout:
+                        assert info.get("tp_kv") == layout and info.get("batch_decode") == str(group), info
                     assert "multi=2" in fields
                     break
             ref = {rid: run({rid: 1})[rid] for rid in prompts}
+            if layout:
+                assert run({12: 1, 47: 1}) == ref
             assert run({12: 4, 47: 3}) == ref
             assert run({12: 1, 47: 4}) == ref
+            if layout:
+                assert run({47: 3})[47] == ref[47]
         finally:
             if proc.poll() is None:
                 print("QUIT", file=proc.stdin, flush=True)

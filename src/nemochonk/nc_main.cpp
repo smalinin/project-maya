@@ -74,7 +74,7 @@ const char * const USAGE =
     "  --kv-resident N          recent KV positions kept in VRAM when streaming (default: auto)\n"
     "  --backend cpu|cuda|hip|sycl the compute backend (default cpu)\n"
     "  --gpus LIST              GPU device ids, e.g. 0,1,2 (default: every visible device)\n"
-    "                           MAYA_NC_TP_KV=auto|replicated|distributed (Flash CUDA TP)\n"
+    "                           MAYA_NC_TP_KV=auto|replicated|distributed (Nano and Flash CUDA TP)\n"
     "  --discrete-only          skip integrated GPUs when --gpus is omitted\n"
     "  --gpu-arch NAME          select GPUs matching arch or device name (e.g. gfx1100)\n"
     "  --layer-split auto|LIST  layer split across GPUs (counts per GPU, e.g. 5,5,5,5,4,4,4,4)\n"
@@ -804,7 +804,7 @@ int run(int argc, char ** argv) {
             c.devices = a.gpus;
             c.fast_load = nc::flash_build;
             c.pack_sequences = a.batch_decode > 1;
-            c.distribute_kv_if_needed = nc::flash_build && a.backend == "cuda";
+            c.distribute_kv_if_needed = a.backend == "cuda";
             c.layer_counts = a.layer_split;
             c.n_ctx = ctx;
             c.n_seq_max = std::max(1, a.parallel);
@@ -1118,7 +1118,7 @@ int run(int argc, char ** argv) {
     so.arch = hp.arch;
     so.batch_decode = be->packs_sequences() ? a.batch_decode : 1;
     if (a.batch_decode > so.batch_decode) {
-        say(NC_PROGRAM ": packed decoding needs the CUDA layer split; using independent sequence steps");
+        say(NC_PROGRAM ": packed decoding unavailable with this backend or device layout; using independent sequence steps");
     }
     so.kv = a.kv;
     so.mtp = bi.mtp;
