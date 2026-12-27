@@ -818,6 +818,34 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_lane_quant_test tests/ds4_lane_quant_test.cpp)
   add_test(NAME ds4_lane_quant_test COMMAND ds4_lane_quant_test)
   # maya-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
+  add_executable(hy4_attn_flash_guard_test tests/hy4_attn_flash_guard_test.cpp)
+  add_test(NAME hy4_attn_flash_guard_test COMMAND hy4_attn_flash_guard_test)
+
+  add_executable(hy4_attn_fp8_guard_test tests/hy4_attn_fp8_guard_test.cpp)
+  add_test(NAME hy4_attn_fp8_guard_test COMMAND hy4_attn_fp8_guard_test)
+
+  add_executable(hy4_engram_io_test tests/hy4_engram_io_test.cpp)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(hy4_engram_io_test PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME hy4_engram_io_test COMMAND hy4_engram_io_test)
+
+  add_executable(hy4_ix_p2p_guard_test tests/hy4_ix_p2p_guard_test.cpp)
+  add_test(NAME hy4_ix_p2p_guard_test COMMAND hy4_ix_p2p_guard_test)
+
+  add_executable(hy4_kv_quant_test tests/hy4_kv_quant_test.cpp)
+  add_test(NAME hy4_kv_quant_test COMMAND hy4_kv_quant_test)
+
+  add_executable(hy4_lend_test tests/hy4_lend_test.cpp)
+  add_test(NAME hy4_lend_test COMMAND hy4_lend_test)
+
+  add_executable(hy4_route_guard_test tests/hy4_route_guard_test.cpp)
+  target_include_directories(hy4_route_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME hy4_route_guard_test COMMAND hy4_route_guard_test)
+
+  add_executable(hy4_tp_sffe_test tests/hy4_tp_sffe_test.cpp)
+  add_test(NAME hy4_tp_sffe_test COMMAND hy4_tp_sffe_test)
+
   add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
   add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
   # maya-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's estimate
@@ -1846,6 +1874,27 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                                                   third_party/ggml)
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads)
+      if(MAYA_ENABLE_CUDA AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+        set(_hy4_sm12x_a "")
+        foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+          string(REGEX REPLACE "-.*$" "" _base "${_a}")
+          if(_base STREQUAL "120" OR _base STREQUAL "120a")
+            list(APPEND _hy4_sm12x_a "120a-real")
+          elseif(_base STREQUAL "121" OR _base STREQUAL "121a")
+            list(APPEND _hy4_sm12x_a "121a-real")
+          endif()
+        endforeach()
+        list(REMOVE_DUPLICATES _hy4_sm12x_a)
+        if(_hy4_sm12x_a)
+          add_library(maya_hy4_sm120a STATIC src/hy4/hy4_sm120a.cu)
+          target_include_directories(maya_hy4_sm120a PRIVATE ${_maya_gpu_include_directories} include src/hy4)
+          set_target_properties(maya_hy4_sm120a PROPERTIES CUDA_ARCHITECTURES "${_hy4_sm12x_a}"
+                                                           POSITION_INDEPENDENT_CODE ON)
+          target_link_libraries(maya-hy4 PRIVATE maya_hy4_sm120a)
+          target_compile_definitions(maya-hy4 PRIVATE MAYA_HY4_HAS_SM120A=1)
+          message(STATUS "Maya: maya-hy4 native Blackwell NVFP4 kernels enabled (CUDA_ARCHITECTURES=${_hy4_sm12x_a})")
+        endif()
+      endif()
       # (DS4_IQ_MIN_FORMS: on AMD the K-quants' minimum term rounded one way in the token and the window kernels -
       #  ds4_iq.cu's kMinG ..; a verify window's rows are then the rows the tokens get one at a time)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)

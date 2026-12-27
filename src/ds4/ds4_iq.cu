@@ -75,6 +75,7 @@ template <> struct Ty<kIQ2_S> { static constexpr int B = 82, TAB = 2048, MIN = 0
 template <> struct Ty<kIQ3_XXS> { static constexpr int B = 98, TAB = 256, MIN = 0; };
 template <> struct Ty<kIQ3_S> { static constexpr int B = 110, TAB = 512, MIN = 0; };
 template <> struct Ty<kIQ4_XS> { static constexpr int B = 136, TAB = 4, MIN = 0; };
+template <> struct Ty<kQ4_0> { static constexpr int B = 18, TAB = 4, MIN = 0; };     // (32 values a block: d, 16 bytes)
 template <> struct Ty<kIQ4_NL> { static constexpr int B = 18, TAB = 4, MIN = 0; };   // (32 values a block: d, 16 bytes)
 template <> struct Ty<kQ4_K> { static constexpr int B = 144, TAB = 0, MIN = 1; };
 template <> struct Ty<kQ5_K> { static constexpr int B = 176, TAB = 0, MIN = 1; };   // (a GGUF's dense weights in Q5_K)
@@ -90,7 +91,7 @@ template <> struct Ty<kQ8_0> { static constexpr int B = 34, TAB = 0, MIN = 0; };
 template <> struct Ty<kNVFP4> { static constexpr int B = 36, TAB = 0, MIN = 0; };
 // MXFP4: a block of 32 E2M1 values, an E8M0 scale then 16 code bytes.
 template <> struct Ty<kMXFP4> { static constexpr int B = 17, TAB = 0, MIN = 0; };
-template <int T> constexpr int kQK = T == kNVFP4 ? 64 : T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL ? 32 : 256;
+template <int T> constexpr int kQK = T == kNVFP4 ? 64 : T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL || T == kQ4_0 ? 32 : 256;
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82 && sizeof(block_iq3_xxs) == 98 &&
                   sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 && sizeof(block_q4_K) == 144 &&
                   sizeof(block_q2_K) == 84 && sizeof(block_q3_K) == 110 && sizeof(block_iq1_s) == 50 &&
@@ -111,6 +112,11 @@ __device__ __forceinline__ void load_tab(uint32_t* tab) {
         if (threadIdx.x < 4) {
             const uint8_t* kv = (const uint8_t*) kvalues_iq4nl + 4 * threadIdx.x;
             tab[threadIdx.x] = (uint32_t) kv[0] | (uint32_t) kv[1] << 8 | (uint32_t) kv[2] << 16 | (uint32_t) kv[3] << 24;
+        }
+    } else if constexpr (T == kQ4_0) {
+        if (threadIdx.x < 4) {
+            constexpr uint32_t words[4] = {0xfbfaf9f8u, 0xfffefdfcu, 0x03020100u, 0x07060504u};
+            tab[threadIdx.x] = words[threadIdx.x];
         }
     } else if constexpr (Ty<T>::TAB > 0) {
         const uint32_t* src = T == kIQ2_XXS                  ? (const uint32_t*) iq2xxs_grid
@@ -362,7 +368,7 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         }
         s.s0 = s.s1 = ls - 32;
         s.d = h2f(b);
-    } else if constexpr (T == kIQ4_NL) {   // a block of 32 (b: block kb): d, then value j's code in byte j's low nibble
+    } else if constexpr (T == kIQ4_NL || T == kQ4_0) {   // a block of 32 (b: block kb): d, then value j's code in byte j's low nibble
         const uint8_t* qs = b + 2;           // (j < 16) or byte j - 16's high one; 18-byte blocks: 2-byte aligned
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
@@ -777,7 +783,7 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, in
         const int8_t* kv = (const int8_t*) tab;
 #pragma unroll
         for (int j = 0; j < 8; ++j) w[j] = dl * (float) kv[p < 2 ? qs[j] & 15 : qs[j] >> 4];
-    } else if constexpr (T == kIQ4_NL) {   // (block kb: 32 values, as IQ4_XS's sub-block)
+    } else if constexpr (T == kIQ4_NL || T == kQ4_0) {   // (block kb: 32 values, as IQ4_XS's sub-block)
         const float dl = h2f(b);
         const uint8_t* qs = b + 2 + 8 * (p & 1);
         const int8_t* kv = (const int8_t*) tab;
@@ -2204,6 +2210,7 @@ bool tc_ok() {
         case kQ3_K: F(kQ3_K); break;       \
         case kIQ1_S: F(kIQ1_S); break;     \
         case kIQ1_M: F(kIQ1_M); break;     \
+        case kQ4_0: F(kQ4_0); break;       \
         case kIQ4_NL: F(kIQ4_NL); break;   \
         case kMXFP4: F(kMXFP4); break;     \
         case kNVFP4: F(kNVFP4); break;     \
@@ -3148,6 +3155,7 @@ int block_bytes(int t) {
         case kQ3_K: return Ty<kQ3_K>::B;
         case kIQ1_S: return Ty<kIQ1_S>::B;
         case kIQ1_M: return Ty<kIQ1_M>::B;
+        case kQ4_0: return Ty<kQ4_0>::B;
         case kIQ4_NL: return Ty<kIQ4_NL>::B;
         case kMXFP4: return Ty<kMXFP4>::B;
         case kNVFP4: return Ty<kNVFP4>::B;
@@ -3171,6 +3179,7 @@ const char* name(int t) {
         case kQ3_K: return "Q3_K";
         case kIQ1_S: return "IQ1_S";
         case kIQ1_M: return "IQ1_M";
+        case kQ4_0: return "Q4_0";
         case kIQ4_NL: return "IQ4_NL";
         case kMXFP4: return "MXFP4";
         case kNVFP4: return "NVFP4";
@@ -3882,6 +3891,55 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
 #undef FR_
     return cudaGetLastError() == cudaSuccess;
 }
+template <int T>
+__global__ void __launch_bounds__(kThreads) f16_rows_experts_batch_kernel(const uint8_t* __restrict__ wbase,
+                                                                          size_t stride, size_t tr0, long long tr1,
+                                                                          F16BatchSlots slots, int k, int n,
+                                                                          uint16_t* __restrict__ dst, int ldd) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    load_tab<T>(tab);
+    __syncthreads();
+    const int mat_idx = (int) blockIdx.y;
+    const int b = tr1 >= 0 ? (mat_idx >> 1) : mat_idx;
+    const size_t tr = (tr1 >= 0 && (mat_idx & 1)) ? (size_t) tr1 : tr0;
+    const uint8_t* w = wbase + (size_t) slots.slot[b] * stride + tr;
+    uint16_t* d = dst + (size_t) mat_idx * (size_t) n * (size_t) ldd;
+    const int nq = k / 8;
+    const size_t rb = row_bytes_t<T>(k);
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < (long long) n * nq;
+         i += (long long) gridDim.x * blockDim.x) {
+        const int r = (int) (i / nq), q = (int) (i % nq);
+        float w8[8];
+        deq8<T>(w + (size_t) r * rb, q >> 2, q & 3, tab, w8);
+        union {
+            uint4 v;
+            uint16_t h[8];
+        } u;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u.h[j] = __half_as_ushort(__float2half_rn(w8[j]));
+        *reinterpret_cast<uint4*>(d + (size_t) r * ldd + (size_t) q * 8) = u.v;
+    }
+}
+bool f16_rows_experts_batch(int type, const uint8_t* wbase, size_t stride, size_t tr0, long long tr1,
+                            F16BatchSlots slots, int count, int k, int n, uint16_t* dst, int ldd, cudaStream_t s) {
+    const int bv = type == kMXFP4 ? 32 : block_values(type);
+    if (count < 1 || count > 8 || k % bv != 0 || k % 32 != 0 || n < 1 || ldd % 8 != 0 || ((uintptr_t) dst & 15) != 0)
+        return false;
+    const unsigned bx = grid_for((long long) n * (k / 8));
+    const unsigned by = (unsigned) (tr1 >= 0 ? 2 * count : count);
+    const dim3 grid(bx, by);
+#define FRB_(T) pdl_launch(f16_rows_experts_batch_kernel<T>, grid, kThreads, 0, s, wbase, stride, tr0, tr1, slots, k, n, dst, ldd)
+    if (type == kMXFP4) {
+        FRB_(kMXFP4);
+    } else {
+        DS4_IQ_SWITCH_EXP(type, FRB_)
+    }
+#undef FRB_
+    return cudaGetLastError() == cudaSuccess;
+}
+
 template <int T>
 __global__ void embed_rows_kernel(const uint8_t* table, size_t stride, const int* ids, int n, int k, int vocab,
                                   float* out) {

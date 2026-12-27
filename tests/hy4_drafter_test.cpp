@@ -104,6 +104,33 @@ template<class Pack> void run(const fs::path& root, bool full) {
     f=fixture(full); f.tensors[0].type=999; fails(f,"unsupported GGUF tensor type");
     if(full) { f=fixture(full); for(auto& k:f.fields) if(k.name.find("target_index_top_k")!=std::string::npos) k.value[0]=1;
         fails(f,"indexer top-k"); }
+    if (!full) {
+        Fixture d = fixture(false);
+        const std::string key = "hy_v4_flash_dfly.", prefix = "model.dfly_layers.";
+        d.text(key+"mtp_fusion", "fuse012");
+        d.number(key+"logit_correction", 1);
+        d.number(key+"confidence_head", 1);
+        d.number(key+"confidence_head_with_lc", 1);
+        d.number(key+"sample_from_anchor", 1);
+        d.tensors.resize(d.tensors.size()-3);  // remove the legacy hidden correction
+        for (const char* gate : {"mtp_fusion.gate1", "mtp_fusion.gate2", "logit_correction.hidden_norm.weight",
+                                 "logit_correction.embed_norm.weight"})
+            d.tensors.push_back({prefix+gate, 0, {256}});
+        const std::string lc = prefix+"logit_correction.";
+        for (const auto& t : std::vector<Item>{
+                 {lc+"gate_proj.weight", 30, {512,256}}, {lc+"up_proj.weight", 30, {512,256}},
+                 {lc+"down_proj.weight", 30, {256,128}}, {lc+"out_proj.weight", 30, {128,1024}},
+                 {lc+"slot_scale", 0, {3}}, {prefix+"confidence_head.proj.weight", 0, {384,1}},
+                 {prefix+"confidence_head.proj.bias", 0, {1}}})
+            d.tensors.push_back(t);
+        d.save(head);
+        Pack p;
+        require(p.load(root.string(),err,head.string()),err);
+        require(p.str("dfly_fusion")=="fuse012" && p.num("dfly_lc_rank")==128 &&
+                p.num("dfly_conf_with_lc")==1 && p.num("dfly_sample_from_anchor")==1,"external DFly2.1");
+        d.tensors.back().dims={2};
+        fails(d,"confidence_head.proj.bias");
+    }
     fixture(full).save(head); fs::resize_file(head, fs::file_size(head)-256);
     Pack truncated; require(!truncated.load(root.string(),err,head.string()) && err.find("past the end")!=std::string::npos, err);
     const auto before=maya::hy4_drafter::identity(head.string());

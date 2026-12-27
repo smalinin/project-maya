@@ -89,8 +89,11 @@ bool replace(Pack& p, const std::string& path, std::string& error) {
                  {"embedding_length", E}, {"attention.q_lora_rank", Q}, {"attention.kv_lora_rank", K}})
             if (number(key + item.first, item.second) != item.second)
                 throw std::runtime_error(item.first + " does not match the model");
-        if (text(key + "mtp_fusion", "slot0") != "slot0" || !number(key + "hidden_correction", 1))
-            throw std::runtime_error("only slot0 fusion with hidden correction is supported");
+        const std::string fusion = text(key + "mtp_fusion", "slot0");
+        const bool lc = number(key + "logit_correction", 0) != 0;
+        const bool hc = number(key + "hidden_correction", !lc) != 0;
+        if ((fusion != "slot0" && fusion != "fuse012") || lc == hc || (full && (lc || fusion != "slot0")))
+            throw std::runtime_error("incompatible DFly2 fusion or correction mode");
         for (int64_t target : targets)
             if (target < 0 || target >= (int64_t) p.num("n_layer") || (size_t) target >= swa.size() ||
                 (size_t) target >= indexer.size() || swa[(size_t) target] || !indexer[(size_t) target])
@@ -159,12 +162,54 @@ bool replace(Pack& p, const std::string& path, std::string& error) {
         shape(top + "mtp_fusion.eh_proj.weight", {2 * E, E});
         shape(top + "mtp_fusion.gate", {E});
         shape(top + "final_norm.weight", {E});
-        const auto gate = tensors.find(top + "hidden_correction.gate_proj.weight");
-        if (gate == tensors.end() || gate->second.ne.size() != 2 || gate->second.n(0) != 2 * E ||
-            gate->second.n(1) < 32 || gate->second.n(1) % 32)
-            throw std::runtime_error("incompatible hidden correction shape");
-        shape(top + "hidden_correction.up_proj.weight", gate->second.ne);
-        shape(top + "hidden_correction.down_proj.weight", {gate->second.n(1), E});
+        std::map<std::string, std::string> flags;
+        if (fusion == "fuse012") {
+            shape(top + "mtp_fusion.gate1", {E});
+            shape(top + "mtp_fusion.gate2", {E});
+            flags["dfly_fusion"] = fusion;
+        }
+        const int64_t vocab = (int64_t) p.num("n_vocab");
+        int64_t rank = 0;
+        if (hc) {
+            const auto gate = tensors.find(top + "hidden_correction.gate_proj.weight");
+            if (gate == tensors.end() || gate->second.ne.size() != 2 || gate->second.n(0) != 2 * E ||
+                gate->second.n(1) < 32 || gate->second.n(1) % 32)
+                throw std::runtime_error("incompatible hidden correction shape");
+            shape(top + "hidden_correction.up_proj.weight", gate->second.ne);
+            shape(top + "hidden_correction.down_proj.weight", {gate->second.n(1), E});
+        } else {
+            const auto corr = top + "logit_correction.";
+            shape(corr + "hidden_norm.weight", {E});
+            shape(corr + "embed_norm.weight", {E});
+            shape(corr + "gate_proj.weight", {2 * E, E});
+            shape(corr + "up_proj.weight", {2 * E, E});
+            const auto down = tensors.find(corr + "down_proj.weight");
+            if (down == tensors.end() || down->second.ne.size() != 2 ||
+                (rank = down->second.n(1)) < 32 || rank % 32)
+                throw std::runtime_error("incompatible logit correction rank");
+            shape(corr + "down_proj.weight", {E, rank});
+            shape(corr + "out_proj.weight", {rank, vocab});
+            flags["dfly_lc"] = "1";
+            flags["dfly_lc_rank"] = std::to_string(rank);
+            const auto scale = tensors.find(corr + "slot_scale");
+            if (scale != tensors.end()) {
+                if (scale->second.ne.size() != 1 || scale->second.n(0) < tokens)
+                    throw std::runtime_error("too few DFly2 logit correction slots");
+                flags["dfly_lc_slots"] = std::to_string(scale->second.n(0));
+            }
+        }
+        if (number(key + "sample_from_anchor", 0)) flags["dfly_sample_from_anchor"] = "1";
+        if (number(key + "has_own_lm_head", 0)) {
+            shape(top + "lm_head.weight", {E, vocab});
+            flags["dfly_own_lm_head"] = "1";
+        }
+        if (number(key + "confidence_head", 0)) {
+            const bool with_lc = number(key + "confidence_head_with_lc", 0) != 0;
+            shape(top + "confidence_head.proj.weight", {E + (with_lc ? rank : 0), 1});
+            shape(top + "confidence_head.proj.bias", {1});
+            flags["dfly_conf_head"] = "1";
+            if (with_lc) flags["dfly_conf_with_lc"] = "1";
+        }
 
         auto all = p.t;
         for (auto it = all.begin(); it != all.end();)
@@ -185,6 +230,11 @@ bool replace(Pack& p, const std::string& path, std::string& error) {
         p.t.swap(all); p.files.swap(used);
         std::string target_list;
         for (int64_t target : targets) target_list += (target_list.empty() ? "" : ",") + std::to_string(target);
+        // A replacement may switch back to a slot0 drafter with hidden correction.
+        for (const char* name : {"dfly_fusion", "dfly_lc", "dfly_lc_rank", "dfly_lc_slots",
+                                 "dfly_sample_from_anchor", "dfly_own_lm_head", "dfly_conf_head", "dfly_conf_with_lc"})
+            p.kv.erase(name);
+        p.kv.insert(flags.begin(), flags.end());
         p.kv["dfly_layers"] = std::to_string(n); p.kv["dfly_heads"] = std::to_string(heads);
         p.kv["dfly_ff"] = std::to_string(ff); p.kv["dfly_targets"] = target_list;
         p.kv["dfly_mask"] = std::to_string(mask); p.kv["dfly_tokens"] = std::to_string(tokens);

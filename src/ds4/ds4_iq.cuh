@@ -21,7 +21,7 @@
 namespace maya::ds4::gguf::iq {
 
 // ggml type ids
-constexpr int kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ1_S = 19,
+constexpr int kQ4_0 = 2, kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ1_S = 19,
               kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kMXFP4 = 39, kNVFP4 = 40;
 // the dense matrices' types (a GGUF's attention, shared experts, output head - maya-mm3's MiniMax quants): the GEMVs
 // (mv), the FP16 rows (f16_rows) and decode_values only - not the routed experts' kernels
@@ -43,7 +43,7 @@ bool down_supported(int type);
 /// Whether the GEMVs and FP16 rows take it (the experts' types and the dense ones: Q8_0, Q6_K).
 bool mv_supported(int type);
 /// Values a block of the type (32: Q8_0, IQ4_NL and MXFP4; 64: NVFP4; 256: the others).
-inline int block_values(int type) { return type == kNVFP4 ? 64 : (type == kQ8_0 || type == kIQ4_NL || type == kMXFP4) ? 32 : 256; }
+inline int block_values(int type) { return type == kNVFP4 ? 64 : (type == kQ4_0 || type == kQ8_0 || type == kIQ4_NL || type == kMXFP4) ? 32 : 256; }
 /// Bytes of a block of the type (0: not one of these).
 int block_bytes(int type);
 /// Bytes of a row of k values (k a multiple of the type's block).
@@ -147,6 +147,12 @@ bool set_down(const SetArgs& a, cudaStream_t s);
 /// apart - as FP16 rows (ldd apart), the values the tensor-core tiles multiply (their loader's, rounded to FP16 the same
 /// way), for the caller's GEMM: the tiles decode an expert's weights again for every 64 of its rows.
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+struct F16BatchSlots {
+    int slot[8];
+};
+bool f16_rows_experts_batch(int type, const uint8_t* wbase, size_t stride, size_t tr0, long long tr1,
+                            F16BatchSlots slots, int count, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+
 /// Device-selected embedding rows, decoded directly to F32. Invalid speculative ids read row zero.
 bool embed_rows(int type, const uint8_t* table, size_t stride, const int* ids, int n, int k, int vocab,
                 float* out, cudaStream_t s);
