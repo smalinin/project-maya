@@ -3683,9 +3683,12 @@ def choose_with_add(a, question: str, intro: list, rows: list, default: int, yes
     """A model-files menu with 0 to link by type or import, then choose from the same list."""
     if yes:
         return choose(question, intro, rows, default, yes)
-    help_text = ("Choose a directory and link the selected files." if family in (NC_FLASH, "glimmer") else
+    hy41 = family == "hy4" and getattr(a, "model", None) == HY41
+    label = "0) Link local GGUF" if hy41 else "0) Add downloaded model"
+    help_text = ("Choose the Hy4.1-Flash GGUF folder. Review the model, optional DFly2.1 and vision files before linking."
+                 if hy41 else "Choose a directory and link the selected files." if family in (NC_FLASH, "glimmer") else
                  "Choose a directory, then link files by model type or import them with full verification.")
-    options = [("0) Add downloaded model", None, help_text)] + rows
+    options = [(label, None, help_text)] + rows
     while True:
         pick = choose(question, intro, options, default if rows else -1, False)
         if pick < len(rows):
@@ -5793,7 +5796,7 @@ def review_downloaded_model(a, src: Path, models: Path, family: str) -> int | di
         if "engram" in found:
             rows.append((f"Engram: {shown('engram')}", None, "Choose a separate PLE table or use the model's own."))
         rows.append(("Link files", None, "Check model type only; create symbolic links without size or SHA-256 checks."))
-        if family != NC_FLASH:  # Flash has no published manifest for a verified import.
+        if family != NC_FLASH and not (family == "hy4" and getattr(a, "model", None) == HY41):
             rows.append(("Import Model", None, "Verify selected published files by size and SHA-256, then move or copy them."))
         pick = choose("Detected model files", [f"Directory: {src}", "Review the files before adding them:"],
                       rows, len(roles), False)

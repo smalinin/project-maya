@@ -216,7 +216,8 @@ class LocalOther(unittest.TestCase):
                 self.assertEqual(cfg["model_name"], f"custom-{family}-q3_k")
 
     def local_setup(self, family, source, *, batch=False, picks=None):
-        a = SimpleNamespace(model=None, model_dir=str(source) if batch else None, models_dir=str(self.models),
+        a = SimpleNamespace(model=maya.HY41 if family == "hy41" else None, model_dir=str(source) if batch else None,
+                            models_dir=str(self.models),
                             yes=batch, check=False, context=4096, backend="cuda",
                             no_vision=False, repack=False, env=[], port=None, host=None, api_key=None)
         n_gpu = 6 if family == "ik2_small" else 1
@@ -234,9 +235,33 @@ class LocalOther(unittest.TestCase):
                 patch.object(maya, "vision_encoder_ready", return_value=True), \
                 patch.object(maya, "ik2_tokenizer_step", return_value=self.root / "tokenizer") as tokenizer, \
                 patch.object(maya, "write_run_script", return_value=self.root / "run-test.sh"):
-            setup = {"hy4": maya.set_up_hy4, "ik2": maya.set_up_ik2, "ik2_small": maya.set_up_ik2_small}[family]
+            setup = {"hy4": maya.set_up_hy4, "hy41": maya.set_up_hy4, "ik2": maya.set_up_ik2, "ik2_small": maya.set_up_ik2_small}[family]
             path = setup(a, {})
         return path, json.loads(path.read_text()), tokenizer
+
+    def test_hy41_links_local_shards_and_drafter_from_the_download_menu(self):
+        (self.root / "tools").symlink_to(Path(maya.__file__).parent / "tools", target_is_directory=True)
+        source = hy4_fixture.indexed(self.root / "hy41")
+        shards = [f.rename(source / f.name.replace("Hy4-flash", "Hy4.1-Flash")) for f in sorted(source.glob("*.gguf"))]
+        drafter = hy4_fixture.drafter(source / "Hy4.1-Flash-drafter.dfly2")
+        vision = hy4_fixture.mmproj(source / "mmproj.gguf")
+
+        def link(question, intro, rows, default, yes, *args):
+            if rows[0][0].startswith("0) "):
+                self.assertEqual(rows[0][0], "0) Link local GGUF")
+                return len(rows) - 1
+            self.assertEqual(rows[default][0], "Link files")
+            self.assertEqual(default, len(rows) - 1)
+            return default
+
+        _, cfg, _ = self.local_setup("hy41", source, picks=link)
+        self.assertEqual(maya.setup_family(cfg), "hy41")
+        self.assertIn("--dfly2", cfg["args"])
+        self.assertEqual(Path(maya.flag_value(cfg["args"], "--drafter")).resolve(), drafter)
+        pack = Path(maya.flag_value(cfg["args"], "--pack"))
+        files = maya.pack_index_files(pack)
+        self.assertTrue(all(f.is_symlink() for f in files))
+        self.assertEqual([f.resolve() for f in files], shards + [vision])
 
     def test_hy4_local_setup_indexes_the_shared_engram_and_selected_companions(self):
         (self.root / "tools").symlink_to(Path(maya.__file__).parent / "tools", target_is_directory=True)
