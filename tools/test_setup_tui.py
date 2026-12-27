@@ -254,7 +254,8 @@ class ModelName(unittest.TestCase):
             S.model_named("GLM-5.3-Flash")
         self.assertEqual(out.getvalue(), "")
 
-    def test_the_setup_names_the_model_before_its_steps(self):
+    @patch("tools.glimmer_link.setup", return_value=None)
+    def test_the_setup_names_the_model_before_its_steps(self, _glimmer_setup):
         for family in maya.FAMILIES:
             with self.subTest(family=family), patch.object(maya, "choose_family", return_value=family), \
                     patch.object(maya, "set_up_ds4", return_value=None), \
@@ -272,7 +273,7 @@ class ModelName(unittest.TestCase):
                     patch.object(maya, "check_pc", side_effect=KeyboardInterrupt), \
                     patch.object(maya, "configs", return_value=[]), patch.object(S, "model_named") as named:
                 try:
-                    maya.set_up(SimpleNamespace(parallel=None, backend="cuda", models_dir=None), {})
+                    maya.set_up(SimpleNamespace(parallel=None, backend="cuda", models_dir=None, model_dir=None), {})
                 except KeyboardInterrupt:                # (GLM's step 1: the test stops there)
                     pass
                 named.assert_called_once_with(maya.FAMILY_TITLE[family])
