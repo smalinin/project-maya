@@ -20,6 +20,19 @@ int main() {
     constexpr int ff = 1536;
     const TpFfeLayer q4{false, 32, 6}, iq4{false, 256, 2}, whole{true, 256, 2};
 
+    // Q8_0 experts have 48 blocks on Hy4.1-Flash. With uneven VRAM,
+    // a member may fit 11 blocks but must take only 10, never 352 rows.
+    const int pair = hy4::tp_expert_tile_blocks(32);
+    CHECK(pair == 2);
+    CHECK(hy4::tp_expert_tile_blocks(64) == 1);
+    CHECK((11 / pair) * pair * 32 == 320);
+    CHECK((ff / 32) % pair == 0);
+    for (int count = pair; count <= ff / 32; count += pair) {
+        const int rows = tp_layer_unit_ffe(ff, q4, 1, 32, count);
+        CHECK(rows % 64 == 0);
+        CHECK(rows == tp_unit_max_ffe(ff, {q4}, 1, 32, count));
+    }
+
     // Q4_0 on four members: 12 of 48 exact blocks, or 6 of 24 paired blocks.
     CHECK(tp_unit_max_ffe(ff, {q4}, 1, 32, 12) == 384);
     CHECK(tp_unit_max_ffe(ff, {q4}, 1) == 384);

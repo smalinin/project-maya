@@ -5,6 +5,12 @@
 
 namespace hy4 {
 
+// The gate/up prefill kernel requires whole 64-row tiles on each GPU. The
+// down matrix can store 32 values per block, so distribute those in pairs.
+constexpr int tp_expert_tile_blocks(int block_values) {
+    return block_values == 32 ? 2 : 1;
+}
+
 struct TpFfeLayer {
     bool unsplit;
     int block_values;   // the down matrix's block width, before the 64-value minimum

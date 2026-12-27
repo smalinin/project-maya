@@ -4160,13 +4160,14 @@ struct Model::Impl {
             for (int il = g.n_dense_lead; uniform_bv && il < g.n_layer; ++il) {
                 const Tensor* td = pk.get("blk." + std::to_string(il) + ".ffn_down_exps.weight");
                 const int bv = td ? iq::block_values(type_id(td->type)) : 0;
-                if (bv < 32 || bv > 64 || g.n_ff_exp % bv != 0) uniform_bv = false;
+                if ((bv != 32 && bv != 64) || g.n_ff_exp % bv != 0) uniform_bv = false;
                 else if (bv0 == 0) bv0 = bv;
                 else if (bv != bv0) uniform_bv = false;
             }
             if (uniform_bv && bv0 > 0) {
                 const int B = g.n_ff_exp / bv0, H = (int) hel.size();
-                if (B >= N && (H > 0 || B % N == 0)) {
+                const int step = tp_expert_tile_blocks(bv0);
+                if (B % step == 0 && B / step >= N && (H > 0 || (B / step) % N == 0)) {
                     double fixed_m = 0;
                     for (int il = 0; il < g.n_layer; ++il) fixed_m += member_bytes(il, false);
                     std::vector<int> cap_m((size_t) N, 0), cap_h((size_t) H, 0);
@@ -4197,11 +4198,11 @@ struct Model::Impl {
                         if (one_blk_active > 0)
                             d_ffn_eq = std::max(1.0, std::min(8.0, 0.55 * fixed_m / one_blk_active));
                     }
-                    // Greedy minimax over all N members + H helpers starting from 1 block/member
-                    std::vector<int> bm_v((size_t) N, 1), bh_v((size_t) H, 0);
+                    // Greedy minimax over all N members + H helpers starting from one whole gate/up tile per member
+                    std::vector<int> bm_v((size_t) N, step), bh_v((size_t) H, 0);
                     bool feas = true;
-                    for (int m = 0; m < N; ++m) if (cap_m[(size_t) m] < 1) feas = false;
-                    int left = B - N;
+                    for (int m = 0; m < N; ++m) if (cap_m[(size_t) m] < step) feas = false;
+                    int left = B - N * step;
                     // Majority NUMA node of TP members (to model cross-NUMA publish latency of helpers)
                     std::map<int, int> m_nodes;
                     for (int m = 0; m < N; ++m) ++m_nodes[gpu_numa_node(G[(size_t) mem[(size_t) m]].dev)];
@@ -4230,107 +4231,21 @@ struct Model::Impl {
                         int best_type = -1, best_idx = -1;
                         double best_c = 1e30;
                         for (int m = 0; m < N; ++m) {
-                            if (bm_v[(size_t) m] >= cap_m[(size_t) m]) continue;
-                            const double c = m_cost(m, bm_v[(size_t) m] + 1);
+                            if (bm_v[(size_t) m] + step > cap_m[(size_t) m]) continue;
+                            const double c = m_cost(m, bm_v[(size_t) m] + step);
                             if (c < best_c - 1e-6) { best_c = c; best_type = 0; best_idx = m; }
                         }
                         for (int h = 0; h < H; ++h) {
-                            if (bh_v[(size_t) h] >= cap_h[(size_t) h]) continue;
-                            const double c = h_cost(h, bh_v[(size_t) h] + 1);
+                            if (bh_v[(size_t) h] + step > cap_h[(size_t) h]) continue;
+                            const double c = h_cost(h, bh_v[(size_t) h] + step);
                             if (c < best_c - 1e-6) { best_c = c; best_type = 1; best_idx = h; }
                         }
                         if (best_type < 0) { feas = false; break; }
-                        if (best_type == 0) ++bm_v[(size_t) best_idx];
-                        else ++bh_v[(size_t) best_idx];
-                        --left;
+                        if (best_type == 0) bm_v[(size_t) best_idx] += step;
+                        else bh_v[(size_t) best_idx] += step;
+                        left -= step;
                     }
                     if (feas && left == 0) {
-                        // Align helper blocks to BN=64 MMA tiles (even number of 32-row blocks) when a member has
-                        // spare room below max(bm_v): eliminates half-empty tail tile on helper with 0% decode cost!
-                        if (bv0 == 32 && H > 0) {
-                            int bmax_m = 0;
-                            for (int m = 0; m < N; ++m) bmax_m = std::max(bmax_m, bm_v[(size_t) m]);
-                            for (int h = 0; h < H; ++h) {
-                                if (bh_v[(size_t) h] >= 3 && (bh_v[(size_t) h] & 1) == 1) {
-                                    int pick_m = -1;
-                                    for (int m = 0; m < N; ++m)
-                                        if (bm_v[(size_t) m] < bmax_m && bm_v[(size_t) m] + 1 <= cap_m[(size_t) m]) {
-                                            pick_m = m;
-                                            break;
-                                        }
-                                    if (pick_m >= 0) {
-                                        --bh_v[(size_t) h];
-                                        ++bm_v[(size_t) pick_m];
-                                    }
-                                }
-                            }
-                        }
-                        // General BN=64 member alignment pass: pair odd-block members (e.g. 5 blocks = 160 rows, which
-                        // suffers a half-empty 32/64 tail tile in BN=64 GU and a half-empty K-iter in BK=64 DOWN!) by
-                        // shifting 1 block (32 rows) from the lowest-compute member to the highest-compute member
-                        // (e.g. (160,160) -> (128,192)): zero half-empty MMA tiles AND relieves sustained-clock stragglers!
-                        static const bool bn64_align =
-                            !(std::getenv("HY4_TP_EX_BN64") && std::atoi(std::getenv("HY4_TP_EX_BN64")) == 0);
-                        if (bn64_align && bv0 == 32 && hetero_m && N >= 2) {
-                            std::vector<int> odd_m;
-                            for (int m = 0; m < N; ++m)
-                                if (bm_v[(size_t) m] >= 5 && (bm_v[(size_t) m] & 1) == 1) odd_m.push_back(m);
-                            std::stable_sort(odd_m.begin(), odd_m.end(), [&](int a, int b) {
-                                const double ca = G[(size_t) mem[(size_t) a]].comp;
-                                const double cb = G[(size_t) mem[(size_t) b]].comp;
-                                return ca < cb - 1e-9;
-                            });
-                            size_t lo_i = 0, hi_i = odd_m.size();
-                            while (lo_i + 1 < hi_i) {
-                                --hi_i;
-                                const int ml = odd_m[lo_i], mh = odd_m[hi_i];
-                                if (bm_v[(size_t) mh] + 1 <= cap_m[(size_t) mh] && bm_v[(size_t) ml] >= 5) {
-                                    --bm_v[(size_t) ml];
-                                    ++bm_v[(size_t) mh];
-                                }
-                                ++lo_i;
-                            }
-                        }
-                        // General extreme-straggler-to-helper MoE rebalancing: when a significantly slower odd-block
-                        // member (rcp < 0.90, e.g. thermally/power-limited GPU at 85% sustained compute with BN=64 tail
-                        // waste) could not offload to another member, offload at most 1 block (32 rows) per helper
-                        // (so helper MoE stays inside the ce_ring overlap window and decode time stays <= member time!).
-                        static const int hrebal_lim =
-                            std::getenv("HY4_TP_EX_HREBAL") ? std::atoi(std::getenv("HY4_TP_EX_HREBAL")) : 0;
-                        if (hrebal_lim > 0 && bv0 == 32 && H > 0 && hetero_m && N >= 2) {
-                            int bmax_m = 0;
-                            for (int m = 0; m < N; ++m) bmax_m = std::max(bmax_m, bm_v[(size_t) m]);
-                            std::vector<int> slow_m;
-                            const double rcp_thr = hrebal_lim >= 2 ? 0.955 : 0.90;
-                            for (int m = 0; m < N; ++m) {
-                                const double rcp = G[(size_t) mem[(size_t) m]].comp / max_comp_m;
-                                if (bm_v[(size_t) m] >= 5 && (bm_v[(size_t) m] & 1) == 1 && rcp < rcp_thr)
-                                    slow_m.push_back(m);
-                            }
-                            std::stable_sort(slow_m.begin(), slow_m.end(), [&](int a, int b) {
-                                return G[(size_t) mem[(size_t) a]].comp < G[(size_t) mem[(size_t) b]].comp - 1e-9;
-                            });
-                            std::vector<int> h_added((size_t) H, 0);
-                            for (int ml : slow_m) {
-                                int best_h = -1;
-                                double best_hc = 1e30;
-                                for (int h = 0; h < H; ++h) {
-                                    if (h_added[(size_t) h] >= hrebal_lim) continue;
-                                    if (bh_v[(size_t) h] + 1 > cap_h[(size_t) h]) continue;
-                                    const int gi = hel[(size_t) h].gi;
-                                    const double h_dec = (double) (bh_v[(size_t) h] + 1) / std::max(1.0, G[(size_t) gi].bw);
-                                    const double m_dec = (double) bmax_m / std::max(1.0, max_bw_m);
-                                    if (h_dec > m_dec * 0.96) continue;
-                                    if (G[(size_t) gi].comp / max_comp_m < 0.80) continue;
-                                    if (h_dec < best_hc) { best_hc = h_dec; best_h = h; }
-                                }
-                                if (best_h >= 0) {
-                                    --bm_v[(size_t) ml];
-                                    ++bh_v[(size_t) best_h];
-                                    ++h_added[(size_t) best_h];
-                                }
-                            }
-                        }
                         std::vector<Helper> kept;
                         std::vector<int> kbh;
                         for (int h = 0; h < H; ++h)
@@ -13291,7 +13206,8 @@ struct Model::Impl {
         iq::MmqRowsScope mmq_scope(b[(size_t) ne], b.data());
 #endif
         if (a.max_rows > 0 && !iq::set_gate_up(a, s)) {
-            err = "layer " + std::to_string(l.il) + ": the experts' gate / up sets did not run";
+            err = "layer " + std::to_string(l.il) + ": the experts' gate / up sets did not run (width " +
+                  std::to_string(a.n_ff) + ", type " + std::to_string(a.tg) + ")";
             return false;
         }
         part(gp, "experts: gate / up sets", T);
