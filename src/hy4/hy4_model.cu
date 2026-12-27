@@ -612,6 +612,7 @@ struct Gpu {
         uint8_t* sf = nullptr;   // Blackwell NVFP4 VEC16_UE4M3 swizzled scale factors
         bool is_fp4 = false;
     };
+    bool borrowed_lt = false;
     cublasLtHandle_t blas_lt = nullptr;
     void* lt_ws = nullptr;
     size_t lt_ws_b = 0;
@@ -4094,6 +4095,10 @@ struct Model::Impl {
             h.w = he ? std::atoi(he) : std::max(1, (int) std::lround(G[i].bw / std::max(1.0, bw_mem)));
             hel.push_back(h);
         }
+        // A smaller GPU may fit several expert tiles but not a full equal share.
+        // Keep the original candidates for the exact solver. The coarse plan is
+        // still the fallback if the model cannot be split into uniform tiles.
+        const auto tile_helpers = hel;
         for (;;) {   // (the units, and each helper's VRAM for its share)
             U = N;
             for (const Helper& h : hel) U += h.w;
@@ -4165,7 +4170,7 @@ struct Model::Impl {
                 else if (bv != bv0) uniform_bv = false;
             }
             if (uniform_bv && bv0 > 0) {
-                const int B = g.n_ff_exp / bv0, H = (int) hel.size();
+                const int B = g.n_ff_exp / bv0, H = (int) tile_helpers.size();
                 const int step = tp_expert_tile_blocks(bv0);
                 if (B % step == 0 && B / step >= N && (H > 0 || (B / step) % N == 0)) {
                     double fixed_m = 0;
@@ -4180,7 +4185,7 @@ struct Model::Impl {
                         cap_m[(size_t) m] = exp_all > 0 ? std::max(0, (int) std::floor(hm / (exp_all / B * 1.03))) : 0;
                     }
                     for (int h = 0; h < H; ++h) {
-                        const int gi = hel[(size_t) h].gi;
+                        const int gi = tile_helpers[(size_t) h].gi;
                         const double hh = free_b[(size_t) gi] - (gi == head_gpu ? head_b0 : 0.0);
                         // Keep comfortable headroom (~1.0 GB beyond --reserve-gb) on head_gpu for drafter/vision/runtime
                         const double safe_hh = gi == head_gpu ? std::max(0.0, hh - 1.0e9) : hh;
@@ -4216,7 +4221,7 @@ struct Model::Impl {
                         return d_ffn_eq / rcp + (double) cnt / rbw;
                     };
                     auto h_cost = [&](int h, int cnt) {
-                        const int gi = hel[(size_t) h].gi;
+                        const int gi = tile_helpers[(size_t) h].gi;
                         static const double h_scale =
                             std::getenv("HY4_TP_H_SCALE") ? std::atof(std::getenv("HY4_TP_H_SCALE")) : 0.85;
                         const double rbw = std::max(0.1, (G[(size_t) gi].bw / max_bw_m) * h_scale);
@@ -4250,7 +4255,7 @@ struct Model::Impl {
                         std::vector<int> kbh;
                         for (int h = 0; h < H; ++h)
                             if (bh_v[(size_t) h] > 0) {
-                                kept.push_back(hel[(size_t) h]);
+                                kept.push_back(tile_helpers[(size_t) h]);
                                 kbh.push_back(bh_v[(size_t) h]);
                             }
                         hel = std::move(kept);
@@ -7904,6 +7909,48 @@ struct Model::Impl {
         return true;
     }
 #endif
+#if !defined(MAYA_USE_HIP)
+    static int prompt_gemm_mode() {
+        static const int gemm_mode = [] {
+            const char* e = std::getenv("HY4_GEMM_MODE");
+            if (e && std::strcmp(e, "fp8") == 0) return 3;
+            if (e && std::strcmp(e, "i8") == 0) return 2;
+            if (e && std::strcmp(e, "f16") == 0) return 1;
+            if (e && std::strcmp(e, "f32") == 0) return 0;
+            return 3;   // auto: FP8 E4M3 on sm_89+, falls back to F16 (16F) on sm_80..86
+        }();
+        return gemm_mode;
+    }
+
+    // Only the owning GPU may create the Lt handle, workspace and device scales.
+    // Prompt views share the owner's stream and borrow these resources.
+    static void init_prompt_lt(Gpu& gp) {
+        if (gp.borrowed_lt) return;
+        if (!gp.blas_lt) {
+            if (cublasLtCreate(&gp.blas_lt) == CUBLAS_STATUS_SUCCESS) {
+                gp.lt_ws_b = 4u << 20;
+                if (cudaMalloc(&gp.lt_ws, gp.lt_ws_b) != cudaSuccess) {
+                    gp.lt_ws = nullptr;
+                    gp.lt_ws_b = 0;
+                }
+                if (cudaMalloc(&gp.fp8_sa, 7 * sizeof(float)) == cudaSuccess) {
+                    gp.fp8_sb = gp.fp8_sa + 1;
+                    gp.fp8_amax = gp.fp8_sa + 2;
+                    gp.fp8_sk = gp.fp8_sa + 3;
+                    gp.fp8_svp = gp.fp8_sa + 4;
+                    gp.fp8_one = gp.fp8_sa + 5;
+                    gp.fp8_sq = gp.fp8_sa + 6;
+                    const float init_sc[7] = {0.125f, 1.0f, 0.0f, 0.5f, 1.0f / 512.0f, 1.0f, 1.0f};
+                    cudaMemcpyAsync(gp.fp8_sa, init_sc, sizeof(init_sc), cudaMemcpyHostToDevice, gp.s);
+                } else {
+                    gp.fp8_sa = nullptr;
+                }
+            }
+        }
+        if (!gp.fp8_algos) gp.fp8_algos = std::make_shared<std::map<Gpu::LtKey, cublasLtMatmulAlgo_t>>();
+    }
+#endif
+
     bool gemm(Gpu& gp, const Mat& M, const float* x, size_t ldx, int T, float* y, size_t ldy, float alpha,
               bool out_bf16 = false, bool out_f16 = false) {
         const float beta = 0.0f;
@@ -8147,41 +8194,13 @@ struct Model::Impl {
         if (M.type == kF16 || !iq::mv_supported(M.type)) return false;
 #if !defined(MAYA_USE_HIP)
         // Prompt dense GEMM precision mode (HY4_GEMM_MODE=fp8|i8|f16|f32; default: fp8 on sm_89+ 170 TFLOPS, f16 on sm_80..86)
-        static const int gemm_mode = [] {
-            const char* e = std::getenv("HY4_GEMM_MODE");
-            if (e && std::strcmp(e, "fp8") == 0) return 3;
-            if (e && std::strcmp(e, "i8") == 0) return 2;
-            if (e && std::strcmp(e, "f16") == 0) return 1;
-            if (e && std::strcmp(e, "f32") == 0) return 0;
-            return 3;   // auto: FP8 E4M3 on sm_89+, falls back to F16 (16F) on sm_80..86
-        }();
+        const int gemm_mode = prompt_gemm_mode();
         static const bool sh_down_fp8 =
             !(std::getenv("HY4_SH_DOWN_FP8") && std::atoi(std::getenv("HY4_SH_DOWN_FP8")) == 0);
         if (gemm_mode == 3 && gp.blas && gp.cc >= 89 && (x != gp.hd || (sh_down_fp8 && M.k <= g.n_lat * 2)) &&
             M.type == iq::kQ8_0 && T >= 64 && (M.k & 31) == 0 && (M.n & 15) == 0 && (ldx & 3) == 0 &&
             (ldy & 3) == 0) {
-            if (!gp.blas_lt) {
-                if (cublasLtCreate(&gp.blas_lt) == CUBLAS_STATUS_SUCCESS) {
-                    gp.lt_ws_b = 4u << 20;
-                    if (cudaMalloc(&gp.lt_ws, gp.lt_ws_b) != cudaSuccess) {
-                        gp.lt_ws = nullptr;
-                        gp.lt_ws_b = 0;
-                    }
-                    if (cudaMalloc(&gp.fp8_sa, 7 * sizeof(float)) == cudaSuccess) {
-                        gp.fp8_sb = gp.fp8_sa + 1;
-                        gp.fp8_amax = gp.fp8_sa + 2;
-                        gp.fp8_sk = gp.fp8_sa + 3;
-                        gp.fp8_svp = gp.fp8_sa + 4;
-                        gp.fp8_one = gp.fp8_sa + 5;
-                        gp.fp8_sq = gp.fp8_sa + 6;
-                        const float init_sc[7] = {0.125f, 1.0f, 0.0f, 0.5f, 1.0f / 512.0f, 1.0f, 1.0f};
-                        cudaMemcpyAsync(gp.fp8_sa, init_sc, sizeof(init_sc), cudaMemcpyHostToDevice, gp.s);
-                    } else {
-                        gp.fp8_sa = nullptr;
-                    }
-                }
-            }
-            if (!gp.fp8_algos) gp.fp8_algos = std::make_shared<std::map<Gpu::LtKey, cublasLtMatmulAlgo_t>>();
+            if (!gp.blas_lt || !gp.fp8_algos) init_prompt_lt(gp);
             if (gp.blas_lt && gp.fp8_sa) {
 #if defined(MAYA_HY4_HAS_SM120A)
                 if (gp.fp8_wcache) {
@@ -18616,8 +18635,17 @@ struct Model::Impl {
     // gp's buffers for the rows [r0, ...) of the chunk: only buffers that live across the two staggered halves
     // (x, cur, post, y, latout, pos/lo/nk, engram, h16/p16) are offset by r0; all transient attn/FFN buffers are
     // sized for one half (Ts) and shared sequentially on gp.s (saves ~380 MB/GPU at --chunk 4096!).
-    Gpu view(const Gpu& gp, int r0, int half, int full_T = 0, bool x_bf16 = false) const {
+    Gpu view(Gpu& gp, int r0, int half, int full_T = 0, bool x_bf16 = false) const {
+#if !defined(MAYA_USE_HIP)
+        // Helpers may have no cached dense weights. Initializing their FP8 GEMM on
+        // a per-layer copy lost a 4 MiB workspace per layer and prefill half.
+        if (full_T >= 64 && gp.blas && gp.cc >= 89 && prompt_gemm_mode() == 3 && (!gp.blas_lt || !gp.fp8_algos))
+            init_prompt_lt(gp);
+#endif
         Gpu v = gp;
+#if !defined(MAYA_USE_HIP)
+        v.borrowed_lt = true;
+#endif
         v.allocs.clear();
         const size_t r = (size_t) r0, E = (size_t) g.n_embd, hc = (size_t) g.hc;
         const size_t lat = (size_t) g.n_lat;
