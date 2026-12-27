@@ -27,7 +27,7 @@ def fixture(path, heads):
         tiny.write_tiny_gguf(path, seed=2, pattern='M-ME*M')
 
 
-def logits(args, path, kv, mqa, indexer, split):
+def logits(args, path, kv, mqa, indexer, split, fused=0):
     out = path.with_suffix('.logits')
     # Cross top-k, start a second chunk and leave a non-tiled tail.
     ids = ','.join(str((i * 13 + i // 7) % 247 + 3) for i in range(1041))
@@ -36,7 +36,7 @@ def logits(args, path, kv, mqa, indexer, split):
            '--kv', kv, '--prefill-chunk', '512']
     env = dict(os.environ, MAYA_NC_TP='1', MAYA_NC_AR_F16='1', MAYA_NC_TP_KV='distributed',
                MAYA_NC_MQA_Q8_H32=str(mqa), MAYA_NC_INDEXER_H8=str(indexer),
-               MAYA_NC_TP_PREFILL_ATTN=str(split))
+               MAYA_NC_TP_PREFILL_ATTN=str(split), MAYA_NC_IDX_FAST=str(fused))
     result = subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True, timeout=90)
     assert 'KV distributed' in result.stderr, result.stderr
@@ -63,6 +63,9 @@ def main():
                     cosine = ref @ fast / (np.linalg.norm(ref) * np.linalg.norm(fast))
                     print(heads, kv, mqa, indexer, 'cosine', cosine, flush=True)
                     assert cosine > 0.999
+                if heads == 16 and kv == "f16":
+                    # Nano: four index heads. Cross top-k and a tail shorter than a warp.
+                    np.testing.assert_array_equal(fast, logits(args, model, kv, 1, 1, 0, fused=1))
                 split = logits(args, model, kv, 1, 1, 1)
                 np.testing.assert_array_equal(fast, split)
 
