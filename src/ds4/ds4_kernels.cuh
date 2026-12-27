@@ -48,7 +48,11 @@ void embed(const uint16_t* rows_bf16, int T, float* h, int dim, int hc, cudaStre
 /// and written back to x, or as BF16 (dst_f16: FP16, __float2half_rn - rows_f16's rounding) to dst + v * dst_stride when
 /// dst is given, or packed (quant > 0: the cache format of that number, kv_row_bytes) to pdst + v * pdst_stride bytes
 /// when pdst is given (x then left as it was).
+#if !defined(MAYA_USE_HIP)
+void set_mtp_pos(int* ptr, int pos, cudaStream_t s);
+#endif
 struct Finish {
+    const int* pos_ptr = nullptr;
     const float* w = nullptr;
     float eps = 1e-20f;
     int rd = 0, pos = 0, inverse = 0, vpp = 1, pos_step = 1;
@@ -67,7 +71,7 @@ struct Finish {
     int8_t* q8 = nullptr;
     float* q8d = nullptr;
 };
-static_assert(sizeof(Finish) == 104, "Finish must have no implicit padding bytes (MAYA_DS4_GRAPHS' audit, #1728)");
+static_assert(sizeof(Finish) == 112, "Finish must have no implicit padding bytes (MAYA_DS4_GRAPHS' audit, #1728)");
 /// a packed FP4 row's bytes (Finish::pdst): len / 2 of codes, a scale byte a group (quant 2: 16 values, quant 3: 32)
 constexpr size_t fp4_row_bytes(int len, int quant) { return (size_t) len / 2 + (size_t) len / (quant == 2 ? 16 : 32); }
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s);

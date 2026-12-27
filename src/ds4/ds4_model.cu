@@ -52,6 +52,8 @@
 #include "../core/vram_late.hpp"
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
+#include "ds4_cpu_prefill_state.hpp"
+#include "ds4_mtp_graph_policy.hpp"
 #include "ds4_path_policy.hpp"
 #include "ds4_place.hpp"
 #include "ds4_prefill_stats.hpp"
@@ -1375,16 +1377,43 @@ struct Model::Impl {
     }
     // a run's early end on device di: the expert reads still in flight land first (they count down items the next run
     // clears), then its streams are idle
+    FirstDrainFault drain_fault;
     bool halt_end(int di, std::string& err) {
         Chunk& c = *chunks[(size_t) di];
-        cudaSetDevice(devs[(size_t) di].id);
+        auto record = [&](const char* stream, DrainFaultKind kind, int code) {
+            DrainFaultInfo info;
+            info.kind = kind;
+            info.cuda_err = code;
+            if (code != 0) {
+                info.cuda_name = cudaGetErrorName((cudaError_t) code);
+                info.cuda_msg = cudaGetErrorString((cudaError_t) code);
+            }
+            info.dev_id = devs[(size_t) di].id;
+            info.chunk_idx = c.at_k.load(std::memory_order_acquire);
+            info.at_layer = c.at_il.load(std::memory_order_acquire);
+            info.stream_label = stream;
+            info.stage = "stop";
+            if (drain_fault.record(info))
+                std::fprintf(stderr, "ds4: first drain fault: %s\n", drain_fault.format().c_str());
+        };
+        const cudaError_t selected = cudaSetDevice(devs[(size_t) di].id);
+        if (selected != cudaSuccess) record("set_device", DrainFaultKind::kCudaError, (int) selected);
         c.at.store("stopping on a Stop: waiting for its expert reads and streams", std::memory_order_relaxed);
         if (c.flow)
             for (size_t i = c.base; i < c.n_read; ++i)
                 while (fit(c, i).left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
-        if (c.cs != nullptr) cudaStreamSynchronize(c.cs);
-        cudaStreamSynchronize(devs[(size_t) di].st);
-        err = kHalted;
+        if (selected == cudaSuccess) {
+            const LabeledStream<cudaStream_t> streams[] = {{c.cs, "copy"}, {devs[(size_t) di].st, "compute"}};
+            drain_labeled_streams_bounded(
+                streams, [](cudaStream_t stream, int& code) {
+                    const cudaError_t status = cudaStreamQuery(stream);
+                    if (status == cudaSuccess) return StreamPollStatus::kDone;
+                    if (status == cudaErrorNotReady) return StreamPollStatus::kPending;
+                    code = (int) status;
+                    return StreamPollStatus::kError;
+                }, [] {}, record, std::chrono::steady_clock::now() + std::chrono::seconds(120), false);
+        }
+        err = drain_fault.has_fault() ? "DeepSeek drain failed: " + drain_fault.format() : kHalted;
         return false;
     }
     // the main thread's place in a request (Model::where, with each device's: the serve watchdog's report)
@@ -1905,6 +1934,13 @@ struct Model::Impl {
     };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
     int sq_bound = 0;
+    bool mtp_graph_capturing = false;
+#if !defined(MAYA_USE_HIP)
+    MtpGraphCache<cudaGraphExec_t> mtp_graphs;
+    int* mtp_pos_d = nullptr;
+    const int* mtp_pos_ptr = nullptr;
+    bool mtp_graph_failed = false;
+#endif
     std::vector<int> sq_base;
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
     std::vector<uint32_t> prof;       // [nl][n_exp] routed-expert hits
@@ -2490,6 +2526,9 @@ struct Model::Impl {
     const int recent_need = std::max(1, (int) env_f("DS4_RECENT_NEED", 2.0f));
     const int recent_win = std::max(1, (int) env_f("DS4_RECENT_WIN", 8.0f));
     std::vector<cudaStream_t> rc_cs;            // a device's copy stream for the fills
+    std::vector<cudaEvent_t> swap_go;           // (every device's swap fence: recorded on devs[di].st after tick_flush)
+    std::vector<uint8_t> swap_go_rec;           // (whether swap_go[di] has been recorded at least once)
+    std::mutex swap_ev_mu;                      // (leaf lock guarding swap_go event record vs stream wait)
     std::vector<cudaEvent_t> rc_go;             // (the fills after the main stream's work so far)
     // the fills off the windows' way: a thread of their own issues each fill's copies (on rc_cs, after rc_go) and
     // marks it done (rc_done[layer's rc_off + slot] = the fill's gen) once its copies are; a tick's table entries go
@@ -2522,6 +2561,24 @@ struct Model::Impl {
     }
     void copy_after_idle(int di, cudaStream_t cs) {   // (di's device current)
         if (!idle_ev.empty()) cudaStreamWaitEvent(cs, idle_ev[(size_t) di], 0);
+    }
+    bool wait_swap_turn(int di, unsigned win, cudaStream_t cs) {   // (di's device current; false: quitting or wait error)
+        while (!copy_open(di, win)) {
+            if (quit.load()) return false;
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        {
+            std::lock_guard<std::mutex> lk(swap_ev_mu);
+            if ((size_t) di < swap_go.size() && swap_go[(size_t) di] != nullptr &&
+                (size_t) di < swap_go_rec.size() && swap_go_rec[(size_t) di] != 0) {
+                if (cudaStreamWaitEvent(cs, swap_go[(size_t) di], 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+            }
+        }
+        copy_after_idle(di, cs);
+        return true;
     }
     static constexpr int kRcUpd = 8192;
     std::mutex rc_mu;
@@ -2891,6 +2948,12 @@ struct Model::Impl {
     }
 
     ~Impl() {
+#if !defined(MAYA_USE_HIP)
+        if (mtp_graphs.active_count() && d_dev >= 0 && (size_t) d_dev < devs.size()) {
+            cudaSetDevice(devs[(size_t) d_dev].id);
+            mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
+        }
+#endif
         if (rf_pre.joinable()) rf_pre.join();
         blas_skip.store(true);
         if (blas_th.joinable()) blas_th.join();   // (it uses the cuBLAS handles destroyed below)
@@ -2971,6 +3034,10 @@ struct Model::Impl {
         }
         rc_cv.notify_all();
         if (rc_th.joinable()) rc_th.join();
+        for (size_t i = 0; i < swap_go.size(); ++i) {
+            cudaSetDevice(devs[i].id);
+            if (swap_go[i]) cudaEventDestroy(swap_go[i]);
+        }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
@@ -7166,6 +7233,19 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&c.ar_done, cudaEventDisableTiming));
             d.prompt += d.scratch - s0;
             d.scratch = s0;
+        }
+        // A TP group must stream equal batch counts on links with unequal bandwidth.
+        for (const Group& group : groups) {
+            if (group.mem.size() < 2) continue;
+            int common = 0;
+            for (int di : group.mem) {
+                const auto& c = chunks[(size_t) di];
+                if (c && c->ring_n > 0) common = common ? std::min(common, c->ring_n) : c->ring_n;
+            }
+            for (int di : group.mem) {
+                auto& c = chunks[(size_t) di];
+                if (c && c->ring_n > 0) c->ring_n = common;
+            }
         }
         return true;
     }
@@ -15400,12 +15480,7 @@ struct Model::Impl {
                 continue;
             }
             auto off_turn = [&](int di, cudaStream_t cs) {   // (false: quitting)
-                while (!copy_open(di, sw.win)) {
-                    if (quit.load()) return false;
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
-                }
-                copy_after_idle(di, cs);
-                return true;
+                return wait_swap_turn(di, sw.win, cs);
             };
             if (direct_packed && l.packed_host && NH == 1 && !file_experts && l.nm == 2 &&
                 member(l, 0).hblob == member(l, 1).hblob) {
@@ -15839,85 +15914,129 @@ struct Model::Impl {
     bool tab_bufs() {
         if (!rc_upd.empty()) return true;
         std::string e0;
-        rc_go.assign(devs.size(), nullptr);
-        tab_ev.assign(devs.size() * kTabIn, nullptr);
-        tab_next.assign(devs.size(), 0);
-        rc_upd.assign(devs.size(), nullptr);
+        std::vector<cudaEvent_t> new_rc_go(devs.size(), nullptr);
+        std::vector<cudaEvent_t> new_swap_go(devs.size(), nullptr);
+        std::vector<cudaEvent_t> new_tab_ev(devs.size() * kTabIn, nullptr);
+        std::vector<unsigned long long*> new_rc_upd(devs.size(), nullptr);
+        auto cleanup_partial = [&]() {
+            for (size_t i = 0; i < devs.size(); ++i) {
+                if (cudaSetDevice(devs[i].id) != cudaSuccess) continue;
+                if (new_rc_go[i] != nullptr) (void) cudaEventDestroy(new_rc_go[i]);
+                if (new_swap_go[i] != nullptr) (void) cudaEventDestroy(new_swap_go[i]);
+                for (int k = 0; k < kTabIn; ++k) {
+                    const size_t idx = i * (size_t) kTabIn + (size_t) k;
+                    if (new_tab_ev[idx] != nullptr) (void) cudaEventDestroy(new_tab_ev[idx]);
+                }
+            }
+        };
         for (size_t di = 0; di < devs.size(); ++di) {
-            cudaSetDevice(devs[di].id);
-            cudaEventCreateWithFlags(&rc_go[di], cudaEventDisableTiming);
+            if (cudaSetDevice(devs[di].id) != cudaSuccess ||
+                cudaEventCreateWithFlags(&new_rc_go[di], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&new_swap_go[di], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cleanup_partial();
+                return false;
+            }
             for (int k = 0; k < kTabIn; ++k)
-                if (cudaEventCreateWithFlags(&tab_ev[di * kTabIn + (size_t) k], cudaEventDisableTiming) != cudaSuccess) {
+                if (cudaEventCreateWithFlags(&new_tab_ev[di * kTabIn + (size_t) k], cudaEventDisableTiming) != cudaSuccess) {
                     (void) cudaGetLastError();
-                    rc_upd.clear();
+                    cleanup_partial();
                     return false;
                 }
-            if (!hmap(rc_upd[di], (size_t) kTabIn * 2 * kRcUpd, e0)) {
-                rc_upd.clear();
+            if (!hmap(new_rc_upd[di], (size_t) kTabIn * 2 * kRcUpd, e0)) {
+                cleanup_partial();
                 return false;
             }
         }
+        {
+            std::lock_guard<std::mutex> lk(swap_ev_mu);
+            swap_go.swap(new_swap_go);
+            swap_go_rec.assign(devs.size(), 0);
+        }
+        rc_go.swap(new_rc_go);
+        tab_ev.swap(new_tab_ev);
+        tab_next.assign(devs.size(), 0);
+        rc_upd.swap(new_rc_upd);
         return true;
     }
-    void tick_flush() {
+    void tick_flush(bool record_swap_go = false) {
         const std::vector<RcJob>& jobs = tick_jobs;
-        bool any = !jobs.empty();
+        bool any = record_swap_go || !jobs.empty();
         for (const auto& u : tick_upd) any = any || !u.empty();
         if (!any || !tab_bufs()) return;
-        for (size_t di = 0; di < devs.size(); ++di) {
+        std::vector<char> has_job(devs.size(), 0);
+        for (const RcJob& j : jobs) {
+            const Layer& l = L[(size_t) j.layer];
+            for (int m = 0; m < l.nm; ++m) has_job[(size_t) member(l, m).dev] = 1;
+        }
+        auto flush_dev = [&](size_t di) {
             const std::vector<unsigned long long>& u = tick_upd[di];
-            if (u.empty() && jobs.empty()) continue;
             cudaSetDevice(devs[di].id);
-            // (every pair, kRcUpd a launch: MAYA_MIXED_HELPER's lead writes each change into its decode table too, so a
-            //  tick can hold more pairs than one launch takes - the rest were dropped, the tables left stale)
             for (size_t done = 0; done < u.size() / 2; done += (size_t) kRcUpd) {
-            const int n = (int) std::min<size_t>(u.size() / 2 - done, (size_t) kRcUpd);
-            if (n > 0) {
-                // tab_set reads its host-mapped input only when it eventually executes. The head GPU's: before every
-                // overwrite, all earlier work on its stream finished (in particular back-to-back cache_drain /
-                // rc_drain flushes) - after a window's end, which waited for that stream, a no-op; kept as it was, so
-                // one GPU runs exactly the code it ran before.
-                if ((int) di == head_dev) {
-                    const cudaError_t update_sync = cudaStreamSynchronize(devs[di].st);
-                    if (update_sync != cudaSuccess) {
-                        std::fprintf(stderr, "ds4: table-input predecessor sync: %s - the expert tables are unknown\n",
-                                     cudaGetErrorString(update_sync));
+                const int n = (int) std::min<size_t>(u.size() / 2 - done, (size_t) kRcUpd);
+                if (n > 0) {
+                    if ((int) di == head_dev) {
+                        const cudaError_t update_sync = cudaStreamSynchronize(devs[di].st);
+                        if (update_sync != cudaSuccess) {
+                            std::fprintf(stderr, "ds4: table-input predecessor sync: %s - the expert tables are unknown\n",
+                                         cudaGetErrorString(update_sync));
+                            std::abort();
+                        }
+                        std::memcpy(rc_upd[di], u.data() + done * 2, (size_t) n * 16);
+                        tab_set(rc_upd[di], n, devs[di].st);
+                        continue;
+                    }
+                    cudaError_t te = cudaSuccess;
+                    cudaEvent_t* ev = &tab_ev[di * kTabIn];
+                    const int k = take_table_input(tab_next[di], kTabIn, [&](int i) {
+                        te = cudaEventQuery(ev[i]);
+                        return te == cudaSuccess ? 0 : te == cudaErrorNotReady ? 1 : -1;
+                    }, [&](int i) {
+                        te = cudaEventSynchronize(ev[i]);
+                        return te == cudaSuccess;
+                    });
+                    if (k < 0) {
+                        std::fprintf(stderr, "ds4: table-input predecessor wait: %s - the expert tables are unknown\n",
+                                     cudaGetErrorString(te));
                         std::abort();
                     }
-                    std::memcpy(rc_upd[di], u.data() + done * 2, (size_t) n * 16);
-                    tab_set(rc_upd[di], n, devs[di].st);
-                    continue;   // (rc_go: recorded once after every launch, below)
-                }
-                // another GPU of a layer split, whose stream the window's end never waits for: no wait for the whole
-                // stream - on two AMD GPUs that sync hung with nothing left to run (#1086, #1027; --no-expert-cache
-                // never got here). An input is overwritten only once the tab_set that last read it is done (its own
-                // event: a tick after a window finds it done; back-to-back drains wait for that one tab_set)
-                cudaError_t te = cudaSuccess;
-                cudaEvent_t* ev = &tab_ev[di * kTabIn];
-                const int k = take_table_input(tab_next[di], kTabIn, [&](int i) {
-                    te = cudaEventQuery(ev[i]);
-                    return te == cudaSuccess ? 0 : te == cudaErrorNotReady ? 1 : -1;
-                }, [&](int i) {
-                    te = cudaEventSynchronize(ev[i]);
-                    return te == cudaSuccess;
-                });
-                if (k < 0) {
-                    std::fprintf(stderr, "ds4: table-input predecessor wait: %s - the expert tables are unknown\n",
-                                 cudaGetErrorString(te));
-                    std::abort();
-                }
-                unsigned long long* in = rc_upd[di] + (size_t) k * 2 * kRcUpd;
-                std::memcpy(in, u.data() + done * 2, (size_t) n * 16);
-                tab_set(in, n, devs[di].st);
-                te = cudaEventRecord(ev[k], devs[di].st);
-                if (te != cudaSuccess) {
-                    std::fprintf(stderr, "ds4: table-input event: %s - the expert tables are unknown\n",
-                                 cudaGetErrorString(te));
-                    std::abort();
+                    unsigned long long* in = rc_upd[di] + (size_t) k * 2 * kRcUpd;
+                    std::memcpy(in, u.data() + done * 2, (size_t) n * 16);
+                    tab_set(in, n, devs[di].st);
+                    te = cudaEventRecord(ev[k], devs[di].st);
+                    if (te != cudaSuccess) {
+                        std::fprintf(stderr, "ds4: table-input event: %s - the expert tables are unknown\n",
+                                     cudaGetErrorString(te));
+                        std::abort();
+                    }
                 }
             }
+            if (has_job[di]) cudaEventRecord(rc_go[di], devs[di].st);
+            if (record_swap_go && di < swap_go.size() && swap_go[di] != nullptr) {
+                std::lock_guard<std::mutex> lk(swap_ev_mu);
+                const cudaError_t se = cudaEventRecord(swap_go[di], devs[di].st);
+                if (se != cudaSuccess) {
+                    std::fprintf(stderr, "ds4: swap-fence event on CUDA%d: %s - the expert tables are unknown\n",
+                                 devs[di].id, cudaGetErrorString(se));
+                    std::abort();
+                }
+                swap_go_rec[di] = 1;
             }
-            cudaEventRecord(rc_go[di], devs[di].st);
+        };
+        if (par && workers.size() == devs.size()) {
+            std::vector<size_t> active;
+            active.reserve(devs.size());
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (tick_upd[di].empty() && !has_job[di] && !record_swap_go) continue;
+                active.push_back(di);
+                workers[di]->submit([&, di] { flush_dev(di); });
+            }
+            for (size_t di : active) workers[di]->wait();
+        } else {
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (tick_upd[di].empty() && !has_job[di] && !record_swap_go) continue;
+                flush_dev(di);
+            }
         }
         if (!jobs.empty()) {
             {
@@ -15952,6 +16071,7 @@ struct Model::Impl {
             const Layer& x = member(l, m);
             if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess) return false;
             cudaStream_t cs = copy_st[(size_t) x.dev];
+            if (!wait_swap_turn(x.dev, sw.win, cs)) return false;
             if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
             return cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
                                    cudaMemcpyHostToDevice, cs) == cudaSuccess &&
@@ -16028,7 +16148,7 @@ struct Model::Impl {
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
         swap_tick(T);
-        tick_flush();
+        tick_flush(o.expert_cache && !cache_ths.empty());
     }
     // (DS4_COPY_SWAP) the moves read in, switched while nothing reads the copies (between windows)
     void cs_switch() {
@@ -16113,7 +16233,7 @@ struct Model::Impl {
         }
         tick_begin();
         cache_switch();
-        tick_flush();
+        tick_flush(true);
     }
     // the moves that landed, switched in (between windows: nothing reads the tables or the tier meanwhile)
     void cache_switch() {
@@ -21612,84 +21732,206 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, d.st));
-        embed(d.emb_rows, T, d.h, D, H, d.st);
-        init_pre(d.pre, T, d.st);
-        WinPlan dp;   // (window attention alone: the mailbox seqs)
-        dp.async = !sync_decode && T <= async_max_t;
-        for (int i = 0; i < g.n_mtp && dp.async; ++i) {
-            const int il = g.nl + i;
-            dp.seq[il] = 0;
-            if (host_free(L[(size_t) il])) continue;
-            dp.seq[il] = ++seq_issued;
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
-        }
-        // (DS4_HELPER_DRAFT: a block with experts in the helper's pool - its requests to the helper's thread, as a
-        //  trunk window's; without them the service thread waited for a helper that was never asked)
-        if (helper_n > 0 && dp.async) helper_window(T, dp, g.nl, g.nl + g.n_mtp);
+        int cur = d_dev;
         const size_t hs = (size_t) T * H * D, rs = (size_t) g.win * g.hd;
-        if (dump_d != nullptr && h_dump == nullptr &&
-            (!halloc(h_dump, (size_t) g.n_mtp * kWin * H * D, err) || !halloc(h_dump_ring, (size_t) g.n_mtp * rs, err)))
-            return false;
-        int cur = d_dev;   // the device the block's rows are on
-        std::vector<char> handed(devs.size(), 0);   // (DS4_DECODE_TRIM 8: a device's one block hand-off region)
-        for (int i = 0; i < g.n_mtp; ++i) {
-            Layer& l = L[(size_t) (g.nl + i)];
-            if (l.dev != cur && (decode_trim & 8) && !handed[(size_t) cur] && devs[(size_t) cur].dhand != nullptr) {
-                // (DS4_DECODE_TRIM 8: h, then pre, through the device's host-mapped rows and its flag - xfer_put on
-                //  the block's card, xfer_get on the next's, no runtime copy or event)
-                Dev& a = devs[(size_t) cur];
-                Dev& b = devs[(size_t) l.dev];
-                const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4;
-                const unsigned sq = ++d_xseq;
-                Xfer px, gx;
-                px.n = gx.n = 2;
-                px.src[0] = a.h;
-                px.dst[0] = a.dhand;
-                px.bytes[0] = gx.bytes[0] = nh;
-                px.src[1] = a.pre;
-                px.dst[1] = a.dhand + nh;
-                px.bytes[1] = gx.bytes[1] = np;
-                gx.src[0] = a.dhand;
-                gx.dst[0] = b.h;
-                gx.src[1] = a.dhand + nh;
-                gx.dst[1] = b.pre;
-                cudaSetDevice(a.id);
-                xfer_put(px, a.dhand_flag, sq, a.xcnt, a.st);
-                cudaSetDevice(b.id);
-                xfer_get(gx, a.dhand_flag, sq, b.st);
-                handed[(size_t) cur] = 1;
-                cur = l.dev;
-            }
-            if (l.dev != cur) {   // (DS4_DRAFT_DEV: the next block on another card - its rows through pinned host memory,
-                Dev& a = devs[(size_t) cur];   //  as a layer split's groups hand theirs: h, then pre)
-                Dev& b = devs[(size_t) l.dev];
-                const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4;
-                cudaSetDevice(a.id);
-                CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaEventRecord(a.ev_out, a.st));
-                cudaSetDevice(b.id);
-                CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
-                cur = l.dev;
-            }
-            Dev& db = devs[(size_t) cur];
-            if (dump_d != nullptr) {   // (stream order: the ring the block reads - as BF16 rows - the stream it leaves)
-                cudaSetDevice(db.id);
-                ring_to_ext(l.win, db.ext, g.win, g.win, g.hd, db.st);
-                CK(cudaMemcpyAsync(h_dump_ring + (size_t) i * rs, db.ext, rs * 2, cudaMemcpyDeviceToHost, db.st));
-            }
-            if (!layer(l, 0, p0, T, dp, err)) return false;
-            if (dump_d != nullptr) {
-                cudaSetDevice(db.id);
-                CK(cudaMemcpyAsync(h_dump + (size_t) i * hs, db.h, hs * 4, cudaMemcpyDeviceToHost, db.st));
+        bool mtp_graphed = false;
+#if !defined(MAYA_USE_HIP)
+        static const bool mtp_graph_on = [] {
+            const char* e = ds4_env("DS4_MTP_GRAPH");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        static const bool trace_mtp = [] {
+            const char* e = ds4_env("DS4_MTP_GRAPH_TRACE");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        MtpGraphGateInput mg_in{};
+        mg_in.enabled = mtp_graph_on;
+        mg_in.failed = mtp_graph_failed;
+        mg_in.p0 = p0;
+        mg_in.win = g.win;
+        mg_in.T = T;
+        mg_in.n_mtp = g.n_mtp;
+        mg_in.d_dev = d_dev;
+        mg_in.mtp_chain_prefix = 0;   // this runtime drafts the complete block
+        mg_in.has_dump = (dump_d != nullptr || dump_l != nullptr);
+        mg_in.prof_window = prof_window;
+        mg_in.graphs_on = graphs_on;
+        mg_in.ablate_loaded = (!abl_on.empty());
+        mg_in.prior_zero = (prior_now == 0.0f);
+        for (int i = 0; i < g.n_mtp && i < kMaxMtpGraphLayers; ++i) {
+            const Layer& ml = L[(size_t) (g.nl + i)];
+            mg_in.layers[(size_t) i] = {ml.dev, ml.nm, ml.eg, ml.k_exp, host_free(ml), ml.win};
+        }
+        if (trace_mtp && mtp_graph_on && !mtp_graph_eligible(mg_in)) {
+            static std::atomic_bool reported{false};
+            if (!reported.exchange(true)) {
+                std::fprintf(stderr, "ds4: MTP graph gated: slot=%d pos=%d win=%d rows=%d device=%d layers=%d "
+                             "failed=%d dump=%d prof=%d graphs=%d ablate=%d prior_zero=%d\n",
+                             sqs.empty() ? 0 : sq_bound, (int) p0, g.win, T, d_dev, g.n_mtp, (int) mg_in.failed,
+                             (int) mg_in.has_dump, (int) mg_in.prof_window, (int) mg_in.graphs_on,
+                             (int) mg_in.ablate_loaded, (int) mg_in.prior_zero);
+                for (int i = 0; i < g.n_mtp && i < kMaxMtpGraphLayers; ++i) {
+                    const auto& l = mg_in.layers[(size_t)i];
+                    std::fprintf(stderr, "ds4: MTP graph block %d device=%d members=%d engram=%d resident=%d ring=%d\n",
+                                 i, l.dev, l.nm, l.eg, (int) l.host_free, (int) (l.win != nullptr));
+                }
             }
         }
-        pp_mark(6);
-        Dev& dl = devs[(size_t) cur];   // the last block's device: the drafts' rows
-        cudaSetDevice(dl.id);
-        hc_pre_norm(dl.h, dl.pre, nullptr, D, H, T, g.eps, dl.x, dl.st);   // (the confidence head reads it before the norm)
+        if (mtp_graph_eligible(mg_in)) {
+            if (mtp_pos_d == nullptr) {
+                if (!dalloc(d, mtp_pos_d, 1, err)) return false;
+            }
+            set_mtp_pos(mtp_pos_d, (int) p0, d.st);
+            CK(cudaGetLastError());
+            const bool dp_async = !sync_decode && T <= async_max_t;
+            const int bound_seq = sqs.empty() ? 0 : sq_bound;
+            const MtpGraphKey gkey = make_mtp_graph_key(bound_seq, T, dp_async, d.h, d.h2, mg_in);
+            cudaGraphExec_t exec = mtp_graphs.lookup(gkey);
+            bool captured_now = false;
+            auto fail_mtp_graphs = [&]() {
+                mtp_graph_failed = true;
+                mtp_graphs.clear([](cudaGraphExec_t old_exec) { cudaGraphExecDestroy(old_exec); });
+            };
+            if (exec == nullptr) {
+                WinPlan dp;
+                dp.async = dp_async;
+                for (int i = 0; i < g.n_mtp; ++i) dp.seq[g.nl + i] = 0;
+                float *const h_save = d.h, *const h2_save = d.h2;
+                const int64_t exp_save = st.experts, dexp_save = st.draft_experts;
+                cudaGraph_t gr = nullptr;
+                cudaError_t ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
+                if (ce == cudaSuccess) {
+                    mtp_graph_capturing = true;
+                    mtp_pos_ptr = mtp_pos_d;
+                    embed(d.emb_rows, T, d.h, D, H, d.st);
+                    init_pre(d.pre, T, d.st);
+                    bool cok = true;
+                    for (int i = 0; i < g.n_mtp && cok; ++i)
+                        cok = layer(L[(size_t) (g.nl + i)], 0, p0, T, dp, err);
+                    if (cok) hc_pre_norm(d.h, d.pre, nullptr, D, H, T, g.eps, d.x, d.st);
+                    mtp_pos_ptr = nullptr;
+                    mtp_graph_capturing = false;
+                    cudaError_t ee = cudaStreamEndCapture(d.st, &gr);
+                    if (cok && ee == cudaSuccess && gr != nullptr) {
+                        cudaError_t ie = cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0);
+                        cudaGraphDestroy(gr);
+                        if (ie == cudaSuccess && exec != nullptr) {
+                            mtp_graphs.store(gkey, exec, [](cudaGraphExec_t old_exec) {
+                                cudaGraphExecDestroy(old_exec);
+                            });
+                            captured_now = true;
+                        } else {
+                            exec = nullptr;
+                            d.h = h_save;
+                            d.h2 = h2_save;
+                            st.experts = exp_save;
+                            st.draft_experts = dexp_save;
+                            fail_mtp_graphs();
+                        }
+                    } else {
+                        if (gr != nullptr) cudaGraphDestroy(gr);
+                        d.h = h_save;
+                        d.h2 = h2_save;
+                        st.experts = exp_save;
+                        st.draft_experts = dexp_save;
+                        fail_mtp_graphs();
+                        err.clear();
+                    }
+                } else {
+                    fail_mtp_graphs();
+                }
+            }
+            if (exec != nullptr) {
+                if (trace_mtp)
+                    std::fprintf(stderr, "ds4: MTP graph %s slot=%d pos=%d rows=%d\n",
+                                 captured_now ? "capture" : "replay", bound_seq, (int) p0, T);
+                CK(cudaGraphLaunch(exec, d.st));
+                const int64_t add_exp = mtp_graph_replay_experts(captured_now, T, mg_in);
+                st.experts += add_exp;
+                st.draft_experts += add_exp;
+                mtp_graphed = true;
+            }
+        }
+#endif
+        if (!mtp_graphed) {
+            embed(d.emb_rows, T, d.h, D, H, d.st);
+            init_pre(d.pre, T, d.st);
+            WinPlan dp;   // (window attention alone: the mailbox seqs)
+            dp.async = !sync_decode && T <= async_max_t;
+            for (int i = 0; i < g.n_mtp && dp.async; ++i) {
+                const int il = g.nl + i;
+                dp.seq[il] = 0;
+                if (host_free(L[(size_t) il])) continue;
+                dp.seq[il] = ++seq_issued;
+                layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            }
+            // (DS4_HELPER_DRAFT: a block with experts in the helper's pool - its requests to the helper's thread, as a
+            //  trunk window's; without them the service thread waited for a helper that was never asked)
+            if (helper_n > 0 && dp.async) helper_window(T, dp, g.nl, g.nl + g.n_mtp);
+            if (dump_d != nullptr && h_dump == nullptr &&
+                (!halloc(h_dump, (size_t) g.n_mtp * kWin * H * D, err) || !halloc(h_dump_ring, (size_t) g.n_mtp * rs, err)))
+                return false;
+            std::vector<char> handed(devs.size(), 0);   // (DS4_DECODE_TRIM 8: a device's one block hand-off region)
+            for (int i = 0; i < g.n_mtp; ++i) {
+                Layer& l = L[(size_t) (g.nl + i)];
+                if (l.dev != cur && (decode_trim & 8) && !handed[(size_t) cur] && devs[(size_t) cur].dhand != nullptr) {
+                    // (DS4_DECODE_TRIM 8: h, then pre, through the device's host-mapped rows and its flag - xfer_put on
+                    //  the block's card, xfer_get on the next's, no runtime copy or event)
+                    Dev& a = devs[(size_t) cur];
+                    Dev& b = devs[(size_t) l.dev];
+                    const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4;
+                    const unsigned sq = ++d_xseq;
+                    Xfer px, gx;
+                    px.n = gx.n = 2;
+                    px.src[0] = a.h;
+                    px.dst[0] = a.dhand;
+                    px.bytes[0] = gx.bytes[0] = nh;
+                    px.src[1] = a.pre;
+                    px.dst[1] = a.dhand + nh;
+                    px.bytes[1] = gx.bytes[1] = np;
+                    gx.src[0] = a.dhand;
+                    gx.dst[0] = b.h;
+                    gx.src[1] = a.dhand + nh;
+                    gx.dst[1] = b.pre;
+                    cudaSetDevice(a.id);
+                    xfer_put(px, a.dhand_flag, sq, a.xcnt, a.st);
+                    cudaSetDevice(b.id);
+                    xfer_get(gx, a.dhand_flag, sq, b.st);
+                    handed[(size_t) cur] = 1;
+                    cur = l.dev;
+                }
+                if (l.dev != cur) {   // (DS4_DRAFT_DEV: the next block on another card - its rows through pinned host memory,
+                    Dev& a = devs[(size_t) cur];   //  as a layer split's groups hand theirs: h, then pre)
+                    Dev& b = devs[(size_t) l.dev];
+                    const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4;
+                    cudaSetDevice(a.id);
+                    CK(cudaMemcpyAsync(a.bounce, a.h, nh, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaMemcpyAsync(a.bounce + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
+                    CK(cudaEventRecord(a.ev_out, a.st));
+                    cudaSetDevice(b.id);
+                    CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                    CK(cudaMemcpyAsync(b.h, a.bounce, nh, cudaMemcpyHostToDevice, b.st));
+                    CK(cudaMemcpyAsync(b.pre, a.bounce + nh, np, cudaMemcpyHostToDevice, b.st));
+                    cur = l.dev;
+                }
+                Dev& db = devs[(size_t) cur];
+                if (dump_d != nullptr) {   // (stream order: the ring the block reads - as BF16 rows - the stream it leaves)
+                    cudaSetDevice(db.id);
+                    ring_to_ext(l.win, db.ext, g.win, g.win, g.hd, db.st);
+                    CK(cudaMemcpyAsync(h_dump_ring + (size_t) i * rs, db.ext, rs * 2, cudaMemcpyDeviceToHost, db.st));
+                }
+                if (!layer(l, 0, p0, T, dp, err)) return false;
+                if (dump_d != nullptr) {
+                    cudaSetDevice(db.id);
+                    CK(cudaMemcpyAsync(h_dump + (size_t) i * hs, db.h, hs * 4, cudaMemcpyDeviceToHost, db.st));
+                }
+            }
+            pp_mark(6);
+            Dev& last = devs[(size_t) cur];   // the last block's device: the drafts' rows
+            cudaSetDevice(last.id);
+            hc_pre_norm(last.h, last.pre, nullptr, D, H, T, g.eps, last.x, last.st);   // (the confidence head reads it before the norm)
+        }
+        Dev& dl = devs[(size_t) cur];
         Dev& hd = devs[(size_t) head_dev];
         // (through the host to the head's device, and to the head group's other members - the last block's device can
         // be the head group's lead itself, a group of every GPU, or one of its other members; DS4_DECODE_TRIM 8: by
@@ -26190,6 +26432,10 @@ struct Model::Impl {
         //  this thread only waits for the devices meanwhile)
         const bool ahead_next = whole != nullptr && !run_end && !part_srv;
         // (a front: the run's plan and tokens to the part before the devices start; each chunk's rows follow)
+        if (drain_fault.has_fault()) {
+            err = "DeepSeek drain failed: " + drain_fault.format();
+            return false;
+        }
         const bool part_run = part_link();
         const double trc_go = now_ms();
         if (part_run && !part_chunks_begin(fp, whole != nullptr, k0, k1, tk, n, logits_rows, snap_slot, after, inner,
@@ -28237,6 +28483,9 @@ struct Model::Impl {
         fk.eps = g.eps;
         fk.rd = g.rd;
         fk.pos = (int) p0;
+#if !defined(MAYA_USE_HIP)
+        if (l.mtp) fk.pos_ptr = mtp_pos_ptr;
+#endif
         fk.freqs = freqs;
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
@@ -28283,6 +28532,9 @@ struct Model::Impl {
         Finish fo;
         fo.rd = g.rd;
         fo.pos = (int) p0;
+#if !defined(MAYA_USE_HIP)
+        if (l.mtp) fo.pos_ptr = mtp_pos_ptr;
+#endif
         fo.vpp = NHL;
         fo.freqs = freqs;
         fo.inverse = 1;
@@ -28312,6 +28564,9 @@ struct Model::Impl {
         fk.eps = g.eps;
         fk.rd = g.rd;
         fk.pos = (int) p0;
+#if !defined(MAYA_USE_HIP)
+        if (l.mtp) fk.pos_ptr = mtp_pos_ptr;
+#endif
         fk.freqs = freqs;
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
@@ -28357,6 +28612,9 @@ struct Model::Impl {
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) p0;
+#if !defined(MAYA_USE_HIP)
+            if (l.mtp) fo.pos_ptr = mtp_pos_ptr;
+#endif
             fo.vpp = NHL;
             fo.freqs = freqs;
             fo.inverse = 1;
@@ -28688,7 +28946,7 @@ struct Model::Impl {
         // (DS4_HC_FUSE: a decoded token's split and norm in one launch on st, so its mixes are not beside it; =2 a
         // window's rows too)
         const bool fuse = hc_fuse && !l.mtp && (T == 1 || (hc_fuse_win && T <= kWin));
-        const bool hs = hc_side() && !fuse;   // (the mixes on st2)
+        const bool hs = hc_side() && !fuse && !mtp_graph_capturing;   // (the mixes on st2)
         cudaStream_t hcs = hs ? d.st2 : s;
         const bool ms = !fuse && hc_mix_split_on(hs, T);   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
         unsigned* hcc = d.hc_cnt + (hs ? kWin : 0);         // (its counters: the stream's own)
@@ -28801,6 +29059,9 @@ struct Model::Impl {
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) p0;
+#if !defined(MAYA_USE_HIP)
+            if (l.mtp) fr.pos_ptr = mtp_pos_ptr;
+#endif
             fr.vpp = NHL;
             fr.freqs = freqs;
             if (wp.nrow == 0) {
