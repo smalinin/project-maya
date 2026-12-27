@@ -37,13 +37,6 @@
 #endif
 
 namespace maya::ds4 {
-#if !defined(MAYA_USE_HIP)
-__global__ void mtp_position_kernel(int* dst, int pos) { *dst = pos; }
-void set_mtp_pos(int* ptr, int pos, cudaStream_t s) {
-    mtp_position_kernel<<<1, 1, 0, s>>>(ptr, pos);
-}
-#endif
-
 
 // ---------------------------------------------------------------- MAYA_DS4_GRAPHS: the launch journal
 // (ds4_pdl.cuh tells the story; this is the hooks' storage - the entries and journals the model reads are declared
@@ -430,7 +423,7 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
         const long long T = (long long) gridDim.x / f.vpp;
         dv = (gi * T + tok) * hpg + hi;
     }
-    finish_vec<kPack>(x + v * stride, len, f, f.rd > 0 ? (f.pos_ptr ? *f.pos_ptr : f.pos) + (int) (blockIdx.x / f.vpp) * f.pos_step : 0,
+    finish_vec<kPack>(x + v * stride, len, f, f.rd > 0 ? f.pos + (int) (blockIdx.x / f.vpp) * f.pos_step : 0,
                       f.dst != nullptr ? f.dst + dv * f.dst_stride : nullptr, v);
 }
 // (DS4_MULTI_ATTN) vector v is row v / vpp's: that row's position, its dst row (finish_rows)
@@ -3229,7 +3222,7 @@ __global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16
     ring_row_to_ext(ring, ext + (size_t) r * d, p0 - n + r, n, d);
     if (r >= T) return;
     __syncthreads();   // (the ring's row r read before it is replaced)
-    finish_vec<false>(x + (long long) r * stride, len, f, f.rd > 0 ? (f.pos_ptr ? *f.pos_ptr : f.pos) + (r / f.vpp) * f.pos_step : 0,
+    finish_vec<false>(x + (long long) r * stride, len, f, f.rd > 0 ? f.pos + (r / f.vpp) * f.pos_step : 0,
                       f.dst != nullptr ? f.dst + (long long) r * f.dst_stride : nullptr, r);
     __syncthreads();   // (ext row n + r written before it is read)
     ext_row_to_ring(ext + (size_t) (n + r) * d, ring, p0, n, T, r, d, backup);

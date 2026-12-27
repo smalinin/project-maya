@@ -43,7 +43,12 @@ bool down_supported(int type);
 /// Whether the GEMVs and FP16 rows take it (the experts' types and the dense ones: Q8_0, Q6_K).
 bool mv_supported(int type);
 /// Values a block of the type (32: Q8_0, IQ4_NL and MXFP4; 64: NVFP4; 256: the others).
-inline int block_values(int type) { return type == kNVFP4 ? 64 : (type == kQ4_0 || type == kQ8_0 || type == kIQ4_NL || type == kMXFP4) ? 32 : 256; }
+inline int block_values(int type) {
+#ifdef MAYA_DS4_IQ_ONLY
+    if (type == kQ4_0) return 32;
+#endif
+    return type == kNVFP4 ? 64 : (type == kQ8_0 || type == kIQ4_NL || type == kMXFP4) ? 32 : 256;
+}
 /// Bytes of a block of the type (0: not one of these).
 int block_bytes(int type);
 /// Bytes of a row of k values (k a multiple of the type's block).
@@ -147,11 +152,13 @@ bool set_down(const SetArgs& a, cudaStream_t s);
 /// apart - as FP16 rows (ldd apart), the values the tensor-core tiles multiply (their loader's, rounded to FP16 the same
 /// way), for the caller's GEMM: the tiles decode an expert's weights again for every 64 of its rows.
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+#ifdef MAYA_DS4_IQ_ONLY
 struct F16BatchSlots {
     int slot[8];
 };
 bool f16_rows_experts_batch(int type, const uint8_t* wbase, size_t stride, size_t tr0, long long tr1,
                             F16BatchSlots slots, int count, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+#endif
 
 /// Device-selected embedding rows, decoded directly to F32. Invalid speculative ids read row zero.
 bool embed_rows(int type, const uint8_t* table, size_t stride, const int* ids, int n, int k, int vocab,

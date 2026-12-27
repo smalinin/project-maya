@@ -2196,6 +2196,12 @@ bool tc_ok() {
 
 // ---------------------------------------------------------------- dispatch
 // F(T) for the type t at run time; false when it is not one of these
+// Hy4 links these IQ kernels separately. Keep the DeepSeek expert dispatch unchanged.
+#ifdef MAYA_DS4_IQ_ONLY
+#define DS4_IQ_Q40_CASE(F) case kQ4_0: F(kQ4_0); break;
+#else
+#define DS4_IQ_Q40_CASE(F)
+#endif
 #define DS4_IQ_SWITCH(t, F)          \
     switch (t) {                     \
         case kIQ2_XXS: F(kIQ2_XXS); break; \
@@ -2210,7 +2216,7 @@ bool tc_ok() {
         case kQ3_K: F(kQ3_K); break;       \
         case kIQ1_S: F(kIQ1_S); break;     \
         case kIQ1_M: F(kIQ1_M); break;     \
-        case kQ4_0: F(kQ4_0); break;       \
+        DS4_IQ_Q40_CASE(F)                 \
         case kIQ4_NL: F(kIQ4_NL); break;   \
         case kMXFP4: F(kMXFP4); break;     \
         case kNVFP4: F(kNVFP4); break;     \
@@ -3155,7 +3161,9 @@ int block_bytes(int t) {
         case kQ3_K: return Ty<kQ3_K>::B;
         case kIQ1_S: return Ty<kIQ1_S>::B;
         case kIQ1_M: return Ty<kIQ1_M>::B;
+#ifdef MAYA_DS4_IQ_ONLY
         case kQ4_0: return Ty<kQ4_0>::B;
+#endif
         case kIQ4_NL: return Ty<kIQ4_NL>::B;
         case kMXFP4: return Ty<kMXFP4>::B;
         case kNVFP4: return Ty<kNVFP4>::B;
@@ -3179,7 +3187,9 @@ const char* name(int t) {
         case kQ3_K: return "Q3_K";
         case kIQ1_S: return "IQ1_S";
         case kIQ1_M: return "IQ1_M";
+#ifdef MAYA_DS4_IQ_ONLY
         case kQ4_0: return "Q4_0";
+#endif
         case kIQ4_NL: return "IQ4_NL";
         case kMXFP4: return "MXFP4";
         case kNVFP4: return "NVFP4";
@@ -3891,6 +3901,7 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
 #undef FR_
     return cudaGetLastError() == cudaSuccess;
 }
+#ifdef MAYA_DS4_IQ_ONLY
 template <int T>
 __global__ void __launch_bounds__(kThreads) f16_rows_experts_batch_kernel(const uint8_t* __restrict__ wbase,
                                                                           size_t stride, size_t tr0, long long tr1,
@@ -3939,6 +3950,7 @@ bool f16_rows_experts_batch(int type, const uint8_t* wbase, size_t stride, size_
 #undef FRB_
     return cudaGetLastError() == cudaSuccess;
 }
+#endif
 
 template <int T>
 __global__ void embed_rows_kernel(const uint8_t* table, size_t stride, const int* ids, int n, int k, int vocab,
