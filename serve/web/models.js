@@ -845,18 +845,24 @@ function nemochonkFields(m, d, s, ch, gpus) {
 // context token, on each GPU of a tensor-parallel group: 13 layers keep every position (maya.py's HY4_KV_BYTES)
 // (... and in the smaller rows the engine takes by itself where these do not fit: serve/models.py's kv_small_from;
 //  at a context KV streaming takes - kv_streamed: {ram: bytes a token, win: positions in VRAM} - the line counts RAM)
-const HY4_KV_BYTES = 16640, HY4_KV_SMALL_BYTES = 9568;
+const HY4_KV_BYTES = 16640, HY4_KV_SMALL_BYTES = 9568, HY4_KV_4BIT_BYTES = 6864;
 function hy4Fields(m, d, s, ch, images, gpus) {
   const mtp = m.choices.draft.includes("mtp"), dfly = m.choices.draft.includes("dfly2");
   const tpIds = [...new Set(["auto", 0].concat([s.tp, d.tp].filter((t) => t !== "auto" && t != null).map(Number)))];
+  const kvSmall = d.kv === "q8" || (m.kv_small_from && Number(d.context) >= m.kv_small_from);
+  const bytes = d.kv === "nvfp4" || d.kv === "rq4" ? HY4_KV_4BIT_BYTES : kvSmall ? HY4_KV_SMALL_BYTES : HY4_KV_BYTES;
+  const par = Math.max(1, Number(d.parallel) || 1);
+  const stream = (m.kv_streamed || {})[String(d.context)];
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, (m.kv_streamed || {})[String(d.context)] ||
-        {vram: d.kv === "q8" || (m.kv_small_from && Number(d.context) >= m.kv_small_from) ? HY4_KV_SMALL_BYTES : HY4_KV_BYTES}, ["kv"], null,
+      contextRow(m, d, ch, stream ? {ram: par * stream.ram, win: stream.win} : {vram: par * bytes}, ["kv", "parallel"], null,
         m.context_more ? "A larger context needs more VRAM than this model's GPUs have." : null),
+      d.parallel != null && html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Every active conversation needs its own KV cache.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
       html`<${Row} label="Drafting" flag=${d.draft === "auto" ? "--drafting auto" : d.draft === "dfly2" ? "--dfly2" : "--mtp"} changed=${ch("draft")}
         hint=${mtp || dfly ? (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answers, about twice as fast on code. " : "") +
-            (dfly ? "DFly2, the model's small drafter (under 1 GB of VRAM, one GPU), drafts several tokens in one pass for the model to check: the same answers. " : "") +
+            (dfly ? "DFly2, the model's small drafter (on the lead GPU), drafts several tokens in one pass for the model to check: the same answers. " : "") +
             "Off decodes token by token, every byte of VRAM for the experts. Auto: measured once on this PC at the first start - whichever of these decodes fastest here is kept (another choice plans the VRAM otherwise and may word an answer slightly differently)."
           : "This pack names no MTP block."}>
         <${Seg} label="Drafting" value=${d.draft} options=${[...(mtp || dfly ? [{id: "auto", label: "Auto"}] : []), ...(mtp ? [{id: "mtp", label: "MTP"}] : []), ...(dfly ? [{id: "dfly2", label: "DFly2"}] : []), {id: "none", label: "Off"}]}
@@ -875,7 +881,7 @@ function hy4Fields(m, d, s, ch, images, gpus) {
         <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
         hint="Auto, the default: F16 rows where the context fits with them, 8-bit rows only where it needs them. 8-bit: the smaller rows at every context - on a small card they leave room for the DFly2 drafter (the setup's --fast-drafting on): faster drafting, slightly different wording than the default.">
-        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []), {id: "q8", label: "8-bit"}]}
+        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []), {id: "q8", label: "8-bit"}, ...(d.parallel != null ? [{id: "nvfp4", label: "NVFP4"}, {id: "rq4", label: "RQ4"}] : [])]}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}

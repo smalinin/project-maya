@@ -96,7 +96,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual(MANIFEST["repo"], "peasantsmith/Hy4-Flash-Maya-GGUF")
         self.assertIn("LICENSE.hy4-flash", MANIFEST["license"])
         self.assertTrue((ROOT / "LICENSE.hy4-flash").is_file())
-        self.assertEqual(sorted(MANIFEST["quants"]), sorted(maya.HY4_QUANTS.values()))   # (every size has its entry)
+        self.assertEqual(sorted(MANIFEST["quants"]), sorted((v for k, v in maya.HY4_QUANTS.items() if not maya.hy4_is_41(k))))   # (every size has its entry)
         files = dict(XS["files"], **XS["layouts"]["8gb"]["files"], **MANIFEST["ngram"])
         self.assertEqual(len(files), 3)
         for name, (size, sha) in files.items():
@@ -113,7 +113,7 @@ class Manifest(unittest.TestCase):
 
     def test_names_and_defaults(self):
         self.assertEqual(maya.HY4, "Hy4-Flash")
-        self.assertEqual(maya.HY4_QUANTS, {"maya-xs": "Hy4-Flash-Maya-XS", "maya-s": "Hy4-Flash-Maya-S",
+        self.assertEqual({k: v for k, v in maya.HY4_QUANTS.items() if not maya.hy4_is_41(k)}, {"maya-xs": "Hy4-Flash-Maya-XS", "maya-s": "Hy4-Flash-Maya-S",
                                            "maya-m": "Hy4-Flash-Maya-M", "maya-l": "Hy4-Flash-Maya-L"})
         self.assertEqual(maya.HY4_CONTEXTS, [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576])   # (up to the model's 1M)
         self.assertEqual((maya.HY4_MIN_CC, maya.HY4_TESTED_CONTEXT, maya.HY4_MODEL_NAME), (70, 32768, "hy4-flash"))
@@ -164,13 +164,13 @@ class Published(unittest.TestCase):
 
     def test_nothing_until_the_revision_is_pinned(self):
         with with_manifest(MANIFEST):
-            self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)], [])
+            self.assertEqual([k for k in maya.HY4_QUANTS if not maya.hy4_is_41(k) and maya.hy4_published(k)], [])
 
     def test_as_committed(self):
         """The table of this release: Maya-XS, S, M and L on, at one pinned commit of the repo; the 8 GB-card layout
         at the same commit (the Hub is not asked)."""
         self.assertRegex(TABLE["revision"], r"^[0-9a-f]{40}$")
-        self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)], ["maya-xs", "maya-s", "maya-m", "maya-l"])
+        self.assertEqual([k for k in maya.HY4_QUANTS if not maya.hy4_is_41(k) and maya.hy4_published(k)], ["maya-xs", "maya-s", "maya-m", "maya-l"])
         q = TABLE["quants"]
         self.assertFalse(any("published" in v for v in q.values()))   # (no size switched off)
         self.assertEqual({n[-1]: list(q["Hy4-Flash-Maya-" + n]["files"].items()) for n in ("S", "M", "L")}, {
@@ -243,7 +243,7 @@ class Published(unittest.TestCase):
         with with_manifest(manifest(only=None, hub=False, **{"Hy4-Flash-Maya-S": empty})):
             self.assertFalse(maya.hy4_published("maya-s"))            # (no size and sha256)
         with with_manifest(manifest("d" * 40, only=None, hub=False)):
-            self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)],
+            self.assertEqual([k for k in maya.HY4_QUANTS if not maya.hy4_is_41(k) and maya.hy4_published(k)],
                              ["maya-xs", "maya-s", "maya-m", "maya-l"])
             e = maya.hy4_entry("maya-s")
             trunk = "Hy4-Flash-Maya-S-IQ2_S-00001-of-00002.gguf"
@@ -312,12 +312,12 @@ class Published(unittest.TestCase):
 
     def test_with_a_revision(self):
         with with_manifest(manifest()):
-            self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)], ["maya-xs"])
+            self.assertEqual([k for k in maya.HY4_QUANTS if not maya.hy4_is_41(k) and maya.hy4_published(k)], ["maya-xs"])
             self.assertTrue(maya.hy4_published("maya-xs", "8gb"))
             self.assertFalse(maya.hy4_published("maya-xs", "4gb"))
         s = {"about": "x", "memory_gb": 80, "files": {"Maya-S/Hy4-Flash-Maya-S-00001-of-00002.gguf": [7, "a" * 64]}}
         with with_manifest(manifest(**{"Hy4-Flash-Maya-S": s})):      # (a size switched on by the table alone)
-            self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)], ["maya-xs", "maya-s"])
+            self.assertEqual([k for k in maya.HY4_QUANTS if not maya.hy4_is_41(k) and maya.hy4_published(k)], ["maya-xs", "maya-s"])
             self.assertEqual(maya.hy4_entry("maya-s")["dir"], "Hy4-Flash-Maya-S")
         s["files"] = {"Maya-S/x.gguf": [7, ""]}                       # (no sha256 yet: not offered)
         with with_manifest(manifest(**{"Hy4-Flash-Maya-S": s})):
@@ -326,7 +326,7 @@ class Published(unittest.TestCase):
     def test_the_servers_view(self):
         """serve/model_pull.py lists maya.hy4_entry(k) of the published sizes, with their download_gb."""
         with with_manifest(manifest()):
-            got = {k: maya.hy4_entry(k) for k in maya.HY4_QUANTS if maya.hy4_published(k)}
+            got = {k: maya.hy4_entry(k) for k in maya.HY4_QUANTS if not maya.hy4_is_41(k) and maya.hy4_published(k)}
         self.assertEqual(list(got), ["maya-xs"])
         self.assertAlmostEqual(got["maya-xs"]["download_gb"], 108.1, places=1)
 
@@ -390,15 +390,15 @@ class Picker(unittest.TestCase):
     def test_local_setup_is_listed_before_publication(self):
         with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
             got = self.rows()
-        self.assertEqual([row for row in got["rows"] if row not in ("Ling-3.2-air", "Step-5-Preview", "Ergo")][-4:],
-                         ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
+        self.assertEqual([row for row in got["rows"] if row not in ("Ling-3.2-air", "Step-5-Preview", "Ergo") if row != "Muse-Glimmer-1.5-30B"][-5:],
+                         ["Hy4-Flash", "Hy4.1-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
         self.assertIn("Qwen4-35B-A3B", got["rows"])
         self.assertEqual(got["family"], "glm")
 
     def test_listed_once_published(self):
         got = self.rows(man=manifest())
-        self.assertEqual([row for row in got["rows"] if row not in ("Ling-3.2-air", "Step-5-Preview", "Ergo")][-4:],
-                         ["Hy4-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
+        self.assertEqual([row for row in got["rows"] if row not in ("Ling-3.2-air", "Step-5-Preview", "Ergo") if row != "Muse-Glimmer-1.5-30B"][-5:],
+                         ["Hy4-Flash", "Hy4.1-Flash", "Hy4", maya.IK2, maya.IK2_SMALL])
         about = got["about"]["Hy4-Flash"]
         for part in ("Tencent's Hy4-flash", "Hy4-Flash-Maya-XS (108 GB)", "NVIDIA from V100 on", "Linux or Windows",
                      "pictures (its vision tower", "thinking High or Off", "tool calls", "Tencent's own Q4_K_M (AngelSlim",
@@ -455,10 +455,26 @@ class Picker(unittest.TestCase):
         named.assert_called_once_with("Hy4-Flash")
         steps.assert_called_once()
 
-    def test_parallel_is_refused(self):
-        with patch.object(maya, "fail", fail), self.assertRaisesRegex(Failed, "Hy4-Flash serves one request at a time"):
-            maya.check_parallel(args(parallel=2), "hy4")
-        maya.check_parallel(args(), "hy4")                            # (not asked: nothing)
+    def test_flash_parallel_and_full(self):
+        for family in ("hy4", "hy41"):
+            maya.check_parallel(args(parallel=2), family)
+        self.assertFalse(maya.parallel_ok(args(), "hy4_full"))
+
+    def test_hy41_downloads_are_separate(self):
+        for key in maya.Q.HY41_QUANTS:
+            self.assertTrue(maya.hy4_published(key))
+            entry = maya.hy4_entry(key)
+            self.assertEqual(len(entry["shared"]), 2)
+            self.assertIn(entry["ngram"], entry["shared"])
+            self.assertTrue(any(f.endswith("-scales.bf16") for f in entry["shared"]))
+            self.assertTrue(entry["dir"].startswith("Hy4.1-Flash-"))
+            self.assertEqual(maya.hy4_dfly2_entry(key)["name"], "Hy4.1-Flash-drafter.dfly2")
+        self.assertTrue(maya.hy4_entry("maya-xs")["dir"].startswith("Hy4-Flash-"))
+
+    def test_hy41_local_selection(self):
+        self.assertTrue(maya.hy4_is_41_local({"general.name": "Hy4.1-flash"}, Path("model.gguf")))
+        self.assertFalse(maya.hy4_is_41_local({"general.name": "Hy4 Flash"}, Path("model.gguf")))
+        self.assertEqual(maya.choose_family(args(model=maya.HY41), {}), "hy41")
 
 
 class Gate(unittest.TestCase):
@@ -1544,7 +1560,7 @@ class Steps(unittest.TestCase):
                 self.assertRaises(SystemExit):
             maya.main()
         text = " ".join(out.getvalue().split())
-        self.assertIn("--hy4-quant {maya-xs,maya-s,maya-m,maya-l,q4_k_m}", text)
+        self.assertIn("--hy4-quant {41-maya-xs,41-maya-s,41-maya-m,41-maya-l,maya-xs,maya-s,maya-m,maya-l,q4_k_m}", text)
         self.assertIn("hy4-flash-maya-xs", text)
         self.assertIn("Hy4-Flash serve one request at a time", text)
 
@@ -2707,7 +2723,7 @@ class Dashboard(unittest.TestCase):
                              ["--pack", str(M.pack_of(cfg)), "--max-context", "262144"])
             back = M.apply(out, {"draft": "mtp", "tp": "auto", "reserve_gb": None, "prefill_chunk": None})
             self.assertEqual(back["args"], ["--pack", str(M.pack_of(cfg)), "--max-context", "131072", "--mtp"])
-            for bad in ({"kv": "int8"}, {"parallel": 2}, {"images": True}, {"expert_cache": 100}):
+            for bad in ({"kv": "int8"}, {"parallel": 9}, {"images": True}, {"expert_cache": 100}):
                 with self.assertRaises(ValueError, msg=bad):
                     M.apply(cfg, bad)
             with self.assertRaises(ValueError):

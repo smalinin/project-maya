@@ -99,7 +99,7 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
-HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
+HY4_KEYS = ("parallel", "context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
 # (... and its longer ones, up to the model's 1M, where the cache in the engine's smaller rows is at most this share of
@@ -107,11 +107,12 @@ HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the set
 HY4_Q4_LONG, HY4_Q4_LONG_SHARE = [524288, 1048576], 0.25
 HY4_KV_Q8_BYTES = 13 * (512 + 512 // 32 * 2 + 64 * 2 + 128 * 2 // 4)
 # (KV streaming: the RAM a context token takes - the 13 global layers' rows, F16 or 8-bit - maya.py's hy4_stream_ram_gib)
-HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2)}
+HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2),
+                         "nvfp4": 13 * 400, "rq4": 13 * 400}
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
 HY4_OFF = {"parallel": 1, "kv_streaming": False}
-HY4_NOT_YET = {"parallel": "Answers at once: Hy4-Flash answers one request at a time for now",
+HY4_NOT_YET = {"parallel": "Answers at once: full Hy4 answers one request at a time",
                "kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
                "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
                "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
@@ -881,6 +882,8 @@ def settings_of(cfg: dict) -> dict:
         return out
     if family(cfg) == "hy4":                           # (maya-hy4's own defaults where the config names none)
         tp = flag(args, "--tp", "auto")
+        if not hy4_full(cfg):
+            out["parallel"] = _int(flag(args, "--parallel"), 1)
         out.update(images=flag(args, "--vision") != "off" and hy4_has_vision(cfg),
                    draft=hy4_draft_of(args),
                    tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
@@ -1062,7 +1065,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         known += tuple(NEMOCHONK_NOT_YET)
     if fam == "hy4":
         not_yet = sorted(k for k in set(settings) & set(HY4_NOT_YET)
-                         if settings[k] not in (None, "") and settings[k] != HY4_OFF.get(k))
+                         if (k != "parallel" or hy4_full(cfg)) and settings[k] not in (None, "")
+                         and settings[k] != HY4_OFF.get(k))
         if not_yet:
             raise ValueError(HY4_NOT_YET[not_yet[0]])
         known += tuple(HY4_NOT_YET)
@@ -1320,6 +1324,14 @@ def apply(cfg: dict, settings: dict) -> dict:
         elif not s.get("images") and out.get("vision"):
             out["vision_off"] = out.pop("vision")
     elif fam == "hy4":
+        if not hy4_full(cfg):
+            count = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+            if count > 1 and (flag(args, "--kv-spill") not in (None, "off", "0") or
+                              _int(flag(args, "--snap-every"), 0) > 0 or
+                              flag(args, "--gpu-fetch") not in (None, "off", "0")):
+                raise ValueError("Answers at once: disable KV spill, snapshots and GPU fetch first")
+            if count != _int(flag(args, "--parallel"), 1):
+                args = set_flag(args, "--parallel", count) if count > 1 else drop_flag(args, "--parallel")
         # (maya-hy4: --max-context above, the GPUs, drafting, tensor parallel, the VRAM kept free, the prompt chunk and
         #  the CPU lane's threads - empty: the engine's own.  --gpus counts the cards the config picks, in their order:
         #  the server shows the engine only those)
@@ -1349,8 +1361,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         #  setup's opt-in faster drafting: the DFly2 drafter's room on a small card; slightly different wording than
         #  the default) --kv q8; a config's own --kv f16 stays offered as it is)
         kv = str(s.get("kv") or "auto")
-        if kv not in ("auto", "q8") and not (kv == "f16" and flag(cfg.get("args") or [], "--kv") == "f16"):
-            raise ValueError("KV cache: auto or 8-bit")
+        formats = ("auto", "q8") if hy4_full(cfg) else ("auto", "q8", "nvfp4", "rq4")
+        if kv not in formats and not (kv == "f16" and flag(cfg.get("args") or [], "--kv") == "f16"):
+            raise ValueError("KV cache: auto or 8-bit" if hy4_full(cfg) else "KV cache: auto or 8-bit, NVFP4 or RQ4")
         args = drop_flag(args, "--kv") if kv == "auto" else set_flag(args, "--kv", kv)
         # (images: on is the engine's default when the pack has the tower - no flag; off gives its room to the model.
         #  On a card with no room for a picture beside the model the engine itself starts text only and says so)
@@ -1707,6 +1720,8 @@ def describe(path: Path, running: str | None) -> dict:
                    max(hy4_fits) < (HY4_Q4_LONG if hy4_plain(cfg) else HY4_CONTEXTS)[-1])
         if hy4_full(cfg):
             own["shown"] = "Hy4"
+        elif (cfg.get("installer") or {}).get("hy4_release") == "4.1":
+            own["shown"] = "Hy4.1-Flash"
     if ik2:
         # (Inkling-2-Mini: whether each context keeps every expert in VRAM on its card, by the cache's format; the
         #  page says where the engine would run its slower path)
@@ -1985,19 +2000,27 @@ def hy4_room(cfg: dict) -> dict | None:
         mtp = hy4_has_mtp(cfg)
         dfly2 = hy4_has_dfly2(cfg) and (len(set(gpus)) == 1 or "--dfly2" in [str(x) for x in args])
 
-        def one(ctx: int, q8: bool):
+        parallel = max(1, _int(flag(args, "--parallel"), 1))
+        def one(ctx: int, kv_fmt: bool | str):
             return maya.hy4_config_need_gib(inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx,
                                             chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
-                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=q8, mtp=mtp, dfly2=dfly2)
+                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=kv_fmt, mtp=mtp,
+                                            dfly2=dfly2, parallel=parallel)
 
         def need_vram(ctx: int):
-            if kv in ("f16", "q8") or one(ctx, False) is None:
-                return one(ctx, kv == "q8")
-            return min(one(ctx, False), one(ctx, True))
+            if kv in ("f16", "q8", "nvfp4", "rq4") or one(ctx, "f16") is None:
+                return one(ctx, kv if kv in ("f16", "q8", "nvfp4", "rq4") else "f16")
+            return min(one(ctx, "f16"), one(ctx, "q8"))
         if need_vram(HY4_CONTEXTS[0]) is None:
             return None
         usable = maya.hy4_usable_gib([cards[i] for i in gpus], hy4_used(gpus))
-        rows = {c: maya.hy4_kv_rows(one(c, False), one(c, True), usable, kv) for c in HY4_CONTEXTS}
+
+        def rows_for(c: int) -> str | None:
+            if kv in ("f16", "q8", "nvfp4", "rq4"):
+                n = one(c, kv)
+                return kv if n is not None and n <= usable else None
+            return maya.hy4_kv_rows(one(c, "f16"), one(c, "q8"), usable, None)
+        rows = {c: rows_for(c) for c in HY4_CONTEXTS}
         # (KV streaming, the engine's --kv-streaming auto: a context the VRAM holds only with the global layers' older
         #  rows in RAM, where this PC's RAM holds them - as the setup's hy4_fit offers it)
         ram = None if flag(args, "--kv-streaming") == "off" else maya.hy4_ram_for_rows(
@@ -2009,7 +2032,7 @@ def hy4_room(cfg: dict) -> dict | None:
                 streamed[ctx] = maya.hy4_config_stream(
                     inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx, usable, ram,
                     chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
-                    reserve_gb=_float(flag(args, "--reserve-gb")), mtp=mtp, kv=kv)
+                    reserve_gb=_float(flag(args, "--reserve-gb")), mtp=mtp, kv=kv, parallel=parallel)
             return streamed[ctx]
 
         def need(ctx: int):
@@ -2064,7 +2087,7 @@ def hy4_refit(new: dict) -> dict | None:
     --no-vision.  None where it cannot be worked out, or where the context does not fit (hy4_context_check says so)."""
     inst, args, gpus = new.get("installer") or {}, new.get("args") or [], gpus_of(new)
     cards = hy4_cards(new, machine_gpus(new.get("backend") or "cuda"))
-    if hy4_plain(new) or not gpus or any(not (cards.get(i) or {}).get("vram_gb") for i in gpus):
+    if hy4_full(new) or hy4_plain(new) or not gpus or any(not (cards.get(i) or {}).get("vram_gb") for i in gpus):
         return None
     try:
         maya, plan = _hy4_plan(new)
@@ -2079,7 +2102,8 @@ def hy4_refit(new: dict) -> dict | None:
                            layout=inst.get("layout") or maya.HY4_STANDARD,
                            pictures=flag(args, "--vision") != "off" and hy4_has_vision(new),
                            drafter=maya.hy4_dfly2_gib(inst.get("hy4_quant") or "") if dfly else 0.0,
-                           kv=flag(args, "--kv"))      # (the config's own rows: --kv q8, the faster drafting's)
+                           kv=flag(args, "--kv"),      # (the config's own rows: --kv q8, the faster drafting's)
+                           parallel=max(1, _int(flag(args, "--parallel"), 1)))
     except Exception:  # noqa: BLE001
         return None
     return None if fit.get("error") else fit

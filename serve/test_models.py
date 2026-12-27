@@ -636,7 +636,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.family(cfg), "hy4")
         self.assertEqual(M.family({"exe": "C:/b/maya-hy4.exe", "args": ["--pack", "/p"]}), "hy4")   # (no installer)
         self.assertEqual(M.settings_of(cfg), {"context": 32768, "gpus": [0, 1], "env": {}, "ablate": False,
-                                              "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
+                                              "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12, "parallel": 1,
                                               "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto"})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
                                           "ablate": {"available": False, "why": "not available for this model"}})
@@ -674,7 +674,14 @@ class Settings(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "KV cache: auto or 8-bit"):
                 M.apply(cfg, {"kv": bad})
         # what the engine does not have yet: a plain no, nothing written
-        for key, value, why in (("parallel", 2, "one request at a time"), ("draft", "mtp", "this pack has no MTP block"),
+        for fmt in ("nvfp4", "rq4"):
+            other = M.apply(cfg, {"kv": fmt})
+            self.assertEqual(M.settings_of(other)["kv"], fmt)
+            self.assertEqual(M.apply(other, {"kv": "auto"})["args"], before)
+        multi = M.apply(cfg, {"parallel": 4})
+        self.assertEqual(M.settings_of(multi)["parallel"], 4)
+        self.assertEqual(M.apply(multi, {"parallel": 1})["args"], before)
+        for key, value, why in (("parallel", 9, "Answers at once"), ("draft", "mtp", "this pack has no MTP block"),
                                 ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "auto or 8-bit"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),

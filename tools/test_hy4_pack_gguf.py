@@ -604,6 +604,26 @@ def drafter(path: pathlib.Path, targets=(0, 2), kv_over: dict | None = None, t_o
 
 
 class DrafterFileTest(unittest.TestCase):
+    def test_hy41_split_and_hyphen_engram_scales(self):
+        """Hy4.1-Flash split naming (trunk + shared Hy4.1-Flash-engram-00002-of-00002.gguf +
+        Hy4.1-Flash-engram-scales.bf16 + mmproj-Hy4.1-Flash.gguf) packs cleanly."""
+        d = pathlib.Path(self.tmp.name) / "hy41"
+        model(d)
+        (d / "Hy4-flash-Q4_K_M-00001-of-00002.gguf").rename(d / "Hy4.1-Flash-Maya-XS-IQ2_XXS-00001-of-00002.gguf")
+        (d / "Hy4-flash-Q4_K_M-00002-of-00002.gguf").rename(d / "Hy4.1-Flash-engram-00002-of-00002.gguf")
+        (d / "Hy4.1-Flash-engram-scales.bf16").write_bytes(b"\x00\x3f" * ROWS)
+        mmproj(d / "mmproj-Hy4.1-Flash.gguf")
+        r = pack(d, "--files", "Hy4.1-Flash-Maya-XS-IQ2_XXS-00001-of-00002.gguf",
+                 "Hy4.1-Flash-engram-00002-of-00002.gguf")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        geo = dict(line.split(" ", 1) for line in (d / "maya-hy4" / "hy4.txt").read_text().splitlines())
+        files = [ln.split()[2] for ln in (d / "maya-hy4" / "tensors.txt").read_text().splitlines()
+                 if ln.startswith("file ")]
+        self.assertEqual(geo["engram_scales"], "Hy4.1-Flash-engram-scales.bf16")
+        self.assertEqual(files, ["Hy4.1-Flash-Maya-XS-IQ2_XXS-00001-of-00002.gguf",
+                                 "Hy4.1-Flash-engram-00002-of-00002.gguf", "mmproj-Hy4.1-Flash.gguf"])
+
+
     NAME = "Hy4-Flash-drafter.gguf"
 
     def setUp(self):
@@ -708,8 +728,8 @@ class DrafterFileTest(unittest.TestCase):
         for over, words in (({"embedding_length": (4, 2 * D)}, "not this model's drafter"),
                             ({"attention.kv_lora_rank": (4, 32)}, "not this model's drafter"),
                             ({"mask_token_id": (4, 100000)}, "mask token 100000"),
-                            ({"mtp_fusion": (8, "all")}, "slot0 fusion"),
-                            ({"hidden_correction": (7, False)}, "slot0 fusion")):
+                            ({"mtp_fusion": (8, "all")}, "slot0 or fuse012"),
+                            ({"hidden_correction": (7, False)}, "slot0 or fuse012")):
             drafter(self.root / self.NAME, kv_over=over)
             self.refused(words)
 

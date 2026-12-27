@@ -419,6 +419,10 @@ QUANTS = (
     ("deepseek", "maya-m", "Maya-M", "deepseek-maya-m"),
     ("minimax", "gguf-xs", "Maya-XS", "minimax-maya-xs"),
     ("minimax", "gguf-s", "Maya-S", "minimax-maya-s"),
+    ("hy4", "41-maya-xs", "Maya-XS", "hy4.1-flash-maya-xs"),
+    ("hy4", "41-maya-s", "Maya-S", "hy4.1-flash-maya-s"),
+    ("hy4", "41-maya-m", "Maya-M", "hy4.1-flash-maya-m"),
+    ("hy4", "41-maya-l", "Maya-L", "hy4.1-flash-maya-l"),
     ("hy4", "maya-xs", "Maya-XS", "hy4-flash-maya-xs"),
     ("hy4", "maya-s", "Maya-S", "hy4-flash-maya-s"),
     ("hy4", "maya-m", "Maya-M", "hy4-flash-maya-m"),
@@ -488,9 +492,14 @@ DS4_1017_RETIRED = ("gguf-q8", "gguf-q4", "gguf-iq1_s", "gguf-iq1_m", "gguf-iq2_
 DS4_1214_RETIRED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
                     "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl")
 DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
-MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s"): DS4_1214,
+HY41 = "Hy4.1-Flash"
+HY41_QUANTS = ("41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l")
+HY4_LEGACY_QUANTS = ("maya-xs", "maya-s", "maya-m", "maya-l")
+MODEL_KEY = {**{("hy4", k): HY41 for k in HY41_QUANTS},
+             ("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s"): DS4_1214,
              ("deepseek", "1214-maya-m"): DS4_1214}
-SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
+SHOWN_KEY = {**{("hy4", k): HY41 for k in HY41_QUANTS},
+             ("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-s"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-m"): DS4_1214_SHOWN,
              ("deepseek", "1214-gguf"): DS4_1214_SHOWN,

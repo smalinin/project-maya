@@ -92,7 +92,7 @@ class ChatTemplate:
         # gets the nearest level it knows.  Every other model renders exactly as before.
         self.glm_dsa = bool(glm_dsa)
         self.dialect = effort_dialect(self.source)
-        # Hy4-flash (Tencent's own template, the GGUF's): every tag carries the template's suffix (HYTK, ':6124c78e' -
+        # Hy4.1-Flash (tencent/Hy4.1-flash template, the GGUF's): every tag carries the template's suffix (HYTK, ':opensource' -
         # <think:6124c78e>, <tool_call:6124c78e>, <｜hy_end:6124c78e｜>), reasoning_effort no_think / low / high / max
         # beside a reasoning_mode token, tool calls in GLM's form (NAME<arg_key>K</arg_key><arg_value>V...) inside a
         # <tool_calls> wrapper.  The pack's tokenizer names each suffixed tag token by GLM's spelling (its aliases), so
@@ -161,13 +161,13 @@ class ChatTemplate:
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
-        """Whether a rendered prompt ends in an open thinking block (Hy4-flash: its suffixed <think:..>)."""
+        """Whether a rendered prompt ends in an open thinking block (Hy4.1-Flash: its suffixed <think:..>)."""
         end = prompt.rstrip()
         return end.endswith("<think>") or (self.hy4 and end.endswith("<think%s>" % self.hy4_tag)) or \
             (self.ergo and end.endswith("<ctrl1>"))
 
     def hy4_call_open(self, name: str = "") -> str:
-        """Hy4-flash: a tool call's opening as its template writes one (the wrapper, the call, the tool's name) - what
+        """Hy4.1-Flash: a tool call's opening as its template writes one (the wrapper, the call, the tool's name) - what
         a required call's prompt ends with.  (The parser reads the same opening in GLM's spelling, CALL_START + name.)"""
         return "<tool_calls%s><tool_call%s>%s" % (self.hy4_tag, self.hy4_tag, name or "")
 
@@ -267,8 +267,9 @@ class ChatTemplate:
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
         if self.hy4:
-            # Hy4-flash thinks at one level, high, or not at all (no_think): thinking off is no_think, every other level
-            # (low, max ... - the template would take them, the model is not made for them) and none named are high.
+            # Hy4.1-Flash (tencent/Hy4.1-flash) thinks at one level, high, or not at all (no_think); its official
+            # template strictly rejects anything outside ['no_think', 'high']. Thinking off is no_think; every other
+            # level (low, medium, high, xhigh, max, auto) and none named clamp to high.
             # Its template reads tool['function'] where a tool has one.
             off = kwargs.pop("enable_thinking", None) is False
             level = kwargs.pop("reasoning_effort", None)
