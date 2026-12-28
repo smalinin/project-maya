@@ -225,6 +225,32 @@ int main() {
         }
     });
 
+    // A block for the other half can be ready already. Epochs wrap, and
+    // cancellation must not pass through as a published route.
+    {
+        std::atomic<bool> abort{false};
+        unsigned epoch = 0xfffffffeu;
+        CHECK(hy4::tp_wait_prompt([&] { return ++epoch; }, 0u, abort));
+        CHECK(epoch == 0u);
+        CHECK(hy4::tp_wait_prompt([] { return 0u; }, 0xffffffffu, abort));
+        CHECK(!hy4::tp_wait_prompt([&] { abort.store(true); return 42u; }, 42u, abort));
+        abort.store(false);
+        std::atomic<int> waiting{0}, consumed{0};
+        hy4::Crew readers(3);
+        readers.start([&](int i) {
+            bool first = true;
+            if (hy4::tp_wait_prompt([&] {
+                    if (first) { first = false; ++waiting; }
+                    return 11u;
+                }, 12u + (i & 1), abort))
+                ++consumed;
+        });
+        while (waiting.load() != readers.size()) std::this_thread::yield();
+        abort.store(true);
+        readers.wait();
+        CHECK(consumed.load() == 0);
+    }
+
     // Large enough to trigger multi-helper dispatch (kPerThread default is 3072).
     constexpr size_t kN = 16384;
     constexpr int kParts = 4;

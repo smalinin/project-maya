@@ -1221,6 +1221,12 @@ struct Model::Impl {
     unsigned tp_seq = 0, tp_xseq = 0;
     bool tp_broken = false;
     std::atomic<bool> tp_abort{false};
+    // CUDA can synchronize a device while cuBLASLt loads a kernel for a new
+    // prompt shape. A device waiting for another member (which needs the same
+    // cuBLASLt lock) can then deadlock. In host-reduced prompt windows, wait
+    // on the submitting threads instead. The host reducer owns the timeout.
+    bool tp_host_wait = false;
+    std::atomic<unsigned> tp_block_ready[kBlk]{};
     std::unique_ptr<Crew> crew;
     std::unique_ptr<Summer> summer;
     bool head_member() const { return tp > 1 && head_gpu == mem[0]; }
@@ -18462,7 +18468,7 @@ struct Model::Impl {
         if (rows && blocked && gp.s2 && n > (size_t) W * E && n % E == 0) {
             publish_blocks(m, gp, buf, (int) (n / E), v);
             if (gp.defer) {   // (a staggered half: its read-back queued now on s3, waited for by its own later step)
-                if (gp.s3 && !pull_main) {
+                if (gp.s3 && !pull_main && !tp_host_wait) {
                     cudaStreamWaitEvent(gp.s3, gp.ev2, 0);   // (after its partial is made - and packed)
                     Gpu q = gp;
                     q.s = gp.s3;
@@ -18513,12 +18519,20 @@ struct Model::Impl {
     }
     // a prompt chunk's sum read back into buf block by block, each once the host has summed it
     void pull_blocks(Gpu& gp, float* buf, int T, unsigned v) {
+        auto ready = [&](int b) {
+            if (!tp_host_wait) {
+                k::wait_flag(tp_bin + (size_t) b * kLine, v, gp.s);
+                return true;
+            }
+            // B may have been summed already. A and B have disjoint rows.
+            return tp_wait_prompt([&] { return tp_block_ready[b].load(std::memory_order_acquire); }, v, tp_abort);
+        };
         const size_t E = (size_t) g.n_embd, base = (size_t) gp.row0;
         const int R = blk_rows();
         if (f16_sums && gp.p16) {   // (the F16 sum in by blocks, unpacked once)
             for (int b = 0; b * R < T; ++b) {
                 const size_t r0 = (size_t) b * R, nr = (size_t) std::min(R, T - b * R);
-                k::wait_flag(tp_bin + (size_t) b * kLine, v, gp.s);
+                if (!ready(b)) return;
                 if (!skip_copy &&
                     (cudaMemcpyAsync(gp.p16 + r0 * E, tp_sum16 + (base + r0) * E, nr * E * 2, cudaMemcpyHostToDevice,
                                      gp.s) != cudaSuccess ||
@@ -18531,7 +18545,7 @@ struct Model::Impl {
         }
         for (int b = 0; b * R < T; ++b) {
             const size_t r0 = (size_t) b * R, nr = (size_t) std::min(R, T - b * R);
-            k::wait_flag(tp_bin + (size_t) b * kLine, v, gp.s);
+            if (!ready(b)) return;
             if (!skip_copy && cudaMemcpyAsync(buf + r0 * E, tp_sum + (base + r0) * E, nr * E * sizeof(float), cudaMemcpyHostToDevice,
                                 gp.s) !=
                 cudaSuccess)
@@ -18740,13 +18754,23 @@ struct Model::Impl {
             cudaEventCreate(&stg_ev.back().second);
         }
         if (on) cudaEventRecord(stg_ev[stg_n].first, gv.s);
-        if (gv.s3 && !pull_main) cudaStreamWaitEvent(gv.s, gv.evh, 0);   // (queued on s3 when it was published)
-        else pull_blocks(gv, gv.y, T, v);
+        if (gv.s3 && !pull_main) {
+            if (tp_host_wait) {
+                // Both halves have now been submitted. Copy the completed
+                // blocks beside the other half's work, before consuming them.
+                Gpu q = gv;
+                q.s = gv.s3;
+                pull_blocks(q, gv.y, T, v);
+                cudaEventRecord(gv.evh, gv.s3);
+            }
+            cudaStreamWaitEvent(gv.s, gv.evh, 0);
+        } else pull_blocks(gv, gv.y, T, v);
         if (on) cudaEventRecord(stg_ev[stg_n++].second, gv.s);
     }
     bool attn_in_ffn_out(Layer& l, Gpu& gv, int T, unsigned v_in, unsigned v_out, std::string& err, int m = -1,
                          bool x_bf16 = false) {
         stg_pull(m, gv, T, v_in);
+        if (tp_abort.load(std::memory_order_relaxed)) return false;
         float* am_xf =
 #if !defined(MAYA_USE_HIP)
             (T >= 64 && gv.cc >= 89 && gv.fp8_amax) ? gv.fp8_amax : nullptr;
@@ -18874,6 +18898,7 @@ struct Model::Impl {
     bool ffn_in_attn_out(Layer& l, Layer* nl, Gpu& gv, int T, int64_t p0, int r0, unsigned v_in, unsigned v_out,
                          std::string& err, int m = -1, bool x_bf16 = false) {
         stg_pull(m, gv, T, v_in);
+        if (tp_abort.load(std::memory_order_relaxed)) return false;
         const float* y_add = nullptr;
         const bool y_bf16 = x_bf16 && gv.cur_is_bf16 && !l.dense && tp_sh_rep &&
                             p2p_ring_active(gv.ring_full_T > 0 ? gv.ring_full_T : T * 2);
@@ -19286,6 +19311,11 @@ struct Model::Impl {
         CK(cudaSetDevice(gp.dev));
         const int lat = g.n_lat, N = tp;
         const bool ring_on = p2p_ring_active(T);
+        // The sender publishes each half after its route D2H. Never queue a
+        // read of the previous layer's expert IDs on timeout or cancellation.
+        auto route_ready = [&](const volatile unsigned* flag, unsigned v) {
+            return !tp_host_wait || tp_wait_prompt([&] { return *flag; }, v, tp_abort);
+        };
         auto ring_send_helper = [&](const float* src, size_t n_el, int q, unsigned v, cudaStream_t sh,
                                     cudaEvent_t ev_quant_done = nullptr) {
             const size_t hb = ring_hpkt_bytes(n_el);
@@ -19375,6 +19405,7 @@ struct Model::Impl {
                 const int Th = q ? T - hA : hA;
                 Gpu gv = view(gp, q ? hA : 0, q, T);
                 const unsigned v = v0 + 4u * (unsigned) il + 3u + (unsigned) q;
+                if (!route_ready(q ? tp_froute2 : tp_froute, v)) return false;
                 const size_t nrh = (size_t) Th * 16;
                 float* rt = q ? gp.route2 : gp.route;
                 Layer& l = hp.L[0][(size_t) il];
@@ -19472,6 +19503,7 @@ struct Model::Impl {
                     return false;
                 }
                 const unsigned v = base_v + 2u * (unsigned) il + 2u;
+                if (!route_ready(tp_froute, v)) return false;
                 Layer& l = hp.L[0][(size_t) il];
                 bool lat_pre = false;
                 bool rq8 = false;
@@ -19595,6 +19627,11 @@ struct Model::Impl {
         const int hA = half_rows(T);
         const double tp_t0 = now_s();
         tp_abort.store(false);
+#if !defined(MAYA_USE_HIP)
+        tp_host_wait = T > W && blocked && model_sum && !p2p_ring_active(T);
+        if (tp_host_wait)
+            for (auto& ready : tp_block_ready) ready.store(v0, std::memory_order_relaxed);
+#endif
         if (tp_ev && evs.empty()) {
             CK(cudaSetDevice(G[(size_t) mem[(size_t) ev_m]].dev));
             evs.resize((size_t) g.n_layer * 7);
@@ -19721,7 +19758,8 @@ struct Model::Impl {
                         summer->sum(tp_sum + r0 * E, tp_part + r0 * E, N, stride, nr * E, moe ? H : 0, nr * E);
                     }
                     std::atomic_thread_fence(std::memory_order_seq_cst);
-                    *(volatile unsigned*) (tp_bin + (size_t) b * kLine) = v;
+                    if (tp_host_wait) tp_block_ready[b].store(v, std::memory_order_release);
+                    else *(volatile unsigned*) (tp_bin + (size_t) b * kLine) = v;
                     tw += now_s() - ts;
                 }
                 if (tp_prof) {
@@ -19795,7 +19833,11 @@ struct Model::Impl {
             tp_eg_s[pq] += eg_last_s;
         }
         if (!ok) {   // (every wait let go, so the members' queues drain; the state is no longer the model's)
-            *(volatile unsigned*) tp_froute = v0 + 0x40000000u;
+            tp_abort.store(true, std::memory_order_release);
+            if (!tp_host_wait) {
+                *(volatile unsigned*) tp_froute = v0 + 0x40000000u;
+                *(volatile unsigned*) tp_froute2 = v0 + 0x40000000u;
+            }
             *(volatile unsigned*) tp_fin = v0 + 0x40000000u;
             for (int b = 0; b < kBlk; ++b) *(volatile unsigned*) (tp_bin + (size_t) b * kLine) = v0 + 0x40000000u;
             *(volatile unsigned*) tp_fx = xv + 0x40000000u;

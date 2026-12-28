@@ -18,6 +18,24 @@
 
 namespace hy4 {
 
+// Counters wrap modulo 2^32. The reducer cancels all waiters together if
+// a member fails or misses the deadline. Never treat cancellation as data.
+template<class Read>
+inline bool tp_wait_prompt(Read read, unsigned target, const std::atomic<bool>& abort) {
+    for (unsigned spin = 0; !abort.load(std::memory_order_acquire); ++spin) {
+        if (static_cast<int>(read() - target) >= 0) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return !abort.load(std::memory_order_acquire);
+        }
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+        if ((spin & 4095u) == 4095u) std::this_thread::yield();
+    }
+    return false;
+}
+
+
 /// n threads, each running f(i) when started: start() returns at once, wait() when every one is done.  spin_s: how long
 /// a thread watches for the next start before it sleeps (0: it sleeps at once) - a token window's threads are started
 /// again a few milliseconds after their last (HY4_CREW_SPIN_MS overrides it).
